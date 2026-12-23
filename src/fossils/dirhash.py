@@ -1,0 +1,152 @@
+"""Go dirhash (Hash1 / h1:) streaming calculation and path safety validation."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import stat
+from pathlib import Path
+
+from fossils.git import Repo, VerificationError, hash_blobs_batch, ls_tree_recursive
+
+_CHUNK_SIZE = 65536
+_ALLOWED_BLOB_MODES = frozenset({"100644", "100755"})
+
+
+def validate_path(raw_path: bytes, seen_casefold: set[str]) -> bytes:
+    """Validate a relative file path against Fossils v1 path safety rules."""
+    if not raw_path:
+        raise VerificationError("empty file path is not allowed")
+
+    if any(byte < 0x20 or byte == 0x7F for byte in raw_path):
+        raise VerificationError(f"control character not allowed in path: {raw_path!r}")
+
+    try:
+        text = raw_path.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise VerificationError(f"path is not valid UTF-8: {raw_path!r}") from exc
+
+    if text.startswith("/") or text.endswith("/"):
+        raise VerificationError(f"leading or trailing '/' not allowed in path: {text!r}")
+
+    segments = text.split("/")
+    for segment in segments:
+        if segment in ("", ".", ".."):
+            raise VerificationError(f"invalid path segment {segment!r} in path: {text!r}")
+        if segment.casefold() == ".git":
+            raise VerificationError(f"reserved '.git' path component not allowed: {text!r}")
+
+    folded_parts = [segment.casefold() for segment in segments]
+    folded = "/".join(folded_parts)
+    parent_prefixes = ["/".join(folded_parts[:i]) for i in range(1, len(folded_parts))]
+
+    # File entries are stored without trailing '/'; directory prefixes with trailing '/'.
+    # This detects file-vs-file, file-vs-dir, and dir-vs-file collisions regardless of order.
+    if folded in seen_casefold or f"{folded}/" in seen_casefold:
+        raise VerificationError(f"case-folding path collision: {text!r}")
+    for prefix in parent_prefixes:
+        if prefix in seen_casefold:
+            raise VerificationError(f"case-folding path collision: {text!r}")
+
+    seen_casefold.add(folded)
+    for prefix in parent_prefixes:
+        seen_casefold.add(f"{prefix}/")
+
+    return raw_path
+
+
+def hash_directory(root: Path) -> bytes:
+    """Compute the 32-byte Go dirhash.Hash1 raw digest for a local directory."""
+    if root.is_symlink() or not root.is_dir():
+        raise VerificationError(f"expected non-symlink directory: {root}")
+
+    seen_casefold: set[str] = set()
+    files: list[tuple[bytes, Path]] = []
+    pending: list[tuple[bytes, Path]] = [(b"", root)]
+
+    while pending:
+        prefix, current_dir = pending.pop()
+        with os.scandir(current_dir) as it:
+            for entry in it:
+                name_bytes = os.fsencode(entry.name)
+                rel_bytes = name_bytes if not prefix else prefix + b"/" + name_bytes
+                entry_path = Path(entry.path)
+
+                if entry.is_symlink():
+                    raise VerificationError(f"symlink not allowed: {rel_bytes!r}")
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append((rel_bytes, entry_path))
+                elif entry.is_file(follow_symlinks=False):
+                    validated = validate_path(rel_bytes, seen_casefold)
+                    files.append((validated, entry_path))
+                else:
+                    raise VerificationError(f"unsupported non-regular file: {rel_bytes!r}")
+
+    files.sort(key=lambda item: item[0])
+
+    summary = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    for rel_bytes, file_path in files:
+        file_hash = hashlib.sha256()
+        try:
+            fd = os.open(file_path, flags)
+        except OSError as exc:
+            raise VerificationError(f"cannot open regular file {rel_bytes!r}: {exc}") from exc
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise VerificationError(f"unsupported non-regular file: {rel_bytes!r}")
+            while chunk := handle.read(_CHUNK_SIZE):
+                file_hash.update(chunk)
+        summary.update(file_hash.hexdigest().encode("ascii") + b"  " + rel_bytes + b"\n")
+
+    return summary.digest()
+
+
+def hash_tree(
+    repo: Repo,
+    treeish: str,
+    *,
+    allowed_modes: frozenset[str] = _ALLOWED_BLOB_MODES,
+) -> bytes:
+    """Compute the 32-byte Go dirhash.Hash1 raw digest directly from a Git tree."""
+    entries = ls_tree_recursive(repo, treeish)
+    seen_casefold: set[str] = set()
+    validated: list[tuple[bytes, str]] = []
+
+    for entry in entries:
+        if entry.mode == "120000":
+            raise VerificationError(f"symlink not allowed in Git tree: {entry.path!r}")
+        if entry.mode == "160000" or entry.obj_type == "commit":
+            raise VerificationError(f"submodule not allowed in Git tree: {entry.path!r}")
+        if entry.obj_type != "blob" or entry.mode not in allowed_modes:
+            raise VerificationError(
+                f"unsupported Git tree entry ({entry.mode} {entry.obj_type}): {entry.path!r}"
+            )
+        rel_bytes = validate_path(entry.path, seen_casefold)
+        validated.append((rel_bytes, entry.oid))
+
+    # Re-sort explicitly by full relative path UTF-8 bytes rather than trusting Git tree order.
+    validated.sort(key=lambda item: item[0])
+
+    blob_hashes = hash_blobs_batch(repo, [oid for _, oid in validated])
+
+    summary = hashlib.sha256()
+    for rel_bytes, oid in validated:
+        summary.update(blob_hashes[oid].encode("ascii") + b"  " + rel_bytes + b"\n")
+
+    return summary.digest()
+
+
+def format_h1(raw_digest: bytes) -> bytes:
+    """Encode a 32-byte raw digest into the 48-byte `digest.h1` wire format."""
+    if len(raw_digest) != 32:
+        raise VerificationError(f"expected 32-byte digest, got {len(raw_digest)} bytes")
+    return b"h1:" + base64.b64encode(raw_digest) + b"\n"
+
+
+def digest_hex(raw_digest: bytes) -> str:
+    """Encode a 32-byte raw digest into its 64-character lowercase hex path key `H`."""
+    if len(raw_digest) != 32:
+        raise VerificationError(f"expected 32-byte digest, got {len(raw_digest)} bytes")
+    return raw_digest.hex()

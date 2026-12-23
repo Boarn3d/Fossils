@@ -1,0 +1,181 @@
+"""Unit tests for fossils.crypto (real `age` streaming + `.part` chunking via Git blobs)."""
+
+from __future__ import annotations
+
+import io
+import os
+from pathlib import Path
+
+import pytest
+from conftest import make_age_keypair
+
+from fossils.age import (
+    decrypt_git_blobs_to_file,
+    encrypt_stream_to_tree,
+    ordered_part_items,
+)
+from fossils.git import (
+    ConfigError,
+    Repo,
+    VerificationError,
+    find_repo,
+    hash_file_write,
+    hash_object_write,
+)
+
+
+def _store_output_blobs(repo: Repo, enc_path: Path) -> list[str]:
+    if enc_path.is_file():
+        return [hash_file_write(repo, enc_path)]
+    parts = ordered_part_items(((p.name, p) for p in enc_path.iterdir()), str(enc_path))
+    return [hash_file_write(repo, part) for part in parts]
+
+
+def test_single_file_encrypt_decrypt_roundtrip(
+    tmp_path: Path,
+    tmp_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    recipient, identity = age_keypair
+    repo = find_repo(tmp_git_repo)
+    plaintext = b"Fossils encrypted bundle test payload\n" * 100
+
+    out_dir = tmp_path / "outer"
+    encrypt_stream_to_tree(
+        io.BytesIO(plaintext),
+        out_dir,
+        "base.age",
+        recipients=[recipient],
+        chunk_size_bytes=1024 * 1024,
+    )
+    enc_path = out_dir / "base.age"
+    assert enc_path.is_file()
+
+    blob_oids = _store_output_blobs(repo, enc_path)
+    dec_path = tmp_path / "restored.bin"
+    decrypt_git_blobs_to_file(repo, blob_oids, dec_path, identities=[str(identity)])
+    assert dec_path.read_bytes() == plaintext
+
+
+def test_chunked_multipart_roundtrip_and_multi_recipient(
+    tmp_path: Path,
+    tmp_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    rec1, id1 = age_keypair
+    rec2, id2 = make_age_keypair(tmp_path, "age2.key")
+    repo = find_repo(tmp_git_repo)
+
+    # 200 KiB incompressible random payload split at 64 KiB -> at least 4 parts.
+    plaintext = os.urandom(200 * 1024)
+    out_dir = tmp_path / "outer"
+    encrypt_stream_to_tree(
+        io.BytesIO(plaintext),
+        out_dir,
+        "base.age",
+        recipients=[rec1, rec2],
+        chunk_size_bytes=64 * 1024,
+    )
+
+    chunk_dir = out_dir / "base.age"
+    assert chunk_dir.is_dir()
+    parts = sorted(p.name for p in chunk_dir.iterdir())
+    assert parts[:3] == ["000001.part", "000002.part", "000003.part"]
+    assert len(parts) >= 4
+    assert all((chunk_dir / name).stat().st_size > 0 for name in parts)
+
+    blob_oids = _store_output_blobs(repo, chunk_dir)
+    for idx, identity in enumerate((id1, id2), 1):
+        dec_path = tmp_path / f"restored-{idx}.bin"
+        decrypt_git_blobs_to_file(repo, blob_oids, dec_path, identities=[str(identity)])
+        assert dec_path.read_bytes() == plaintext
+
+
+def test_ordered_parts_validation_and_tampered_blob_decryption(
+    tmp_path: Path,
+    tmp_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    recipient, identity = age_keypair
+    repo = find_repo(tmp_git_repo)
+    plaintext = os.urandom(150 * 1024)
+
+    out_dir = tmp_path / "outer"
+    encrypt_stream_to_tree(
+        io.BytesIO(plaintext),
+        out_dir,
+        "base.age",
+        recipients=[recipient],
+        chunk_size_bytes=64 * 1024,
+    )
+    chunk_dir = out_dir / "base.age"
+    part_paths = ordered_part_items(((p.name, p) for p in chunk_dir.iterdir()), "base.age")
+
+    # 1. Extra unexpected filename rejected.
+    with pytest.raises(VerificationError, match="unexpected file"):
+        ordered_part_items([("000001.part", "a"), ("README.txt", "b")], "base.age")
+
+    # 2. Missing middle part (gap) rejected.
+    with pytest.raises(VerificationError, match="consecutively"):
+        ordered_part_items([("000001.part", "a"), ("000003.part", "c")], "base.age")
+
+    # 3. Not starting at 000001.part rejected.
+    with pytest.raises(VerificationError, match="consecutively"):
+        ordered_part_items([("000002.part", "b"), ("000003.part", "c")], "base.age")
+
+    # 4. Empty list rejected.
+    with pytest.raises(VerificationError, match="consecutively"):
+        ordered_part_items([], "base.age")
+
+    # 5. Tampered ciphertext blob fails decryption and cleans up dest file.
+    blob_oids = [hash_file_write(repo, p) for p in part_paths]
+    tampered = bytearray(part_paths[1].read_bytes())
+    tampered[len(tampered) // 2] ^= 0xFF
+    blob_oids[1] = hash_object_write(repo, bytes(tampered))
+
+    dec_path = tmp_path / "out.bin"
+    with pytest.raises(VerificationError, match="decryption failed"):
+        decrypt_git_blobs_to_file(repo, blob_oids, dec_path, identities=[str(identity)])
+    assert not dec_path.exists()
+
+
+def test_crypto_config_validation_errors(
+    tmp_path: Path,
+    tmp_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    recipient, identity = age_keypair
+    repo = find_repo(tmp_git_repo)
+    dummy_oid = hash_object_write(repo, b"not-real")
+
+    with pytest.raises(ConfigError):
+        encrypt_stream_to_tree(
+            io.BytesIO(b"x"),
+            tmp_path,
+            "base.age",
+            recipients=[],
+            chunk_size_bytes=1024,
+        )
+
+    with pytest.raises(ConfigError):
+        encrypt_stream_to_tree(
+            io.BytesIO(b"x"),
+            tmp_path,
+            "base.age",
+            recipients=[recipient],
+            chunk_size_bytes=0,
+        )
+
+    with pytest.raises(VerificationError):
+        decrypt_git_blobs_to_file(repo, [], tmp_path / "out", identities=[str(identity)])
+
+    with pytest.raises(ConfigError):
+        decrypt_git_blobs_to_file(repo, [dummy_oid], tmp_path / "out", identities=[])
+
+    with pytest.raises(ConfigError):
+        decrypt_git_blobs_to_file(
+            repo,
+            [dummy_oid],
+            tmp_path / "out",
+            identities=[str(tmp_path / "missing.key")],
+        )

@@ -1,0 +1,310 @@
+"""Unit tests for fossils.status and fossils.cli."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from fossils import __version__
+from fossils.cli import main
+from fossils.git import ConfigError, find_repo, resolve_ref, update_refs_atomic
+from fossils.status import collect_status, format_status
+
+
+def _git(repo_dir: Path, *args: str, input_bytes: bytes | None = None) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo_dir,
+        input=input_bytes,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout.decode("ascii").strip()
+
+
+def _commit(repo_dir: Path, filename: str, content: str, msg: str) -> str:
+    (repo_dir / filename).write_text(content, encoding="utf-8")
+    _git(repo_dir, "add", filename)
+    _git(repo_dir, "commit", "-m", msg)
+    return _git(repo_dir, "rev-parse", "HEAD")
+
+
+def _make_records_commit(repo_dir: Path, proof_keys: list[tuple[str, str]]) -> str:
+    """Create an orphan commit with `proofs/h1/<H>/<proof-id>/digest.h1` entries."""
+    blob_oid = _git(repo_dir, "hash-object", "-w", "--stdin", input_bytes=b"h1:stub\n")
+
+    by_hash: dict[str, list[str]] = {}
+    for h_hex, proof_id in proof_keys:
+        by_hash.setdefault(h_hex, []).append(proof_id)
+
+    h_entries: list[str] = []
+    for h_hex, proof_ids in sorted(by_hash.items()):
+        pid_entries: list[str] = []
+        for pid in sorted(proof_ids):
+            leaf_tree = _git(
+                repo_dir,
+                "mktree",
+                input_bytes=f"100644 blob {blob_oid}\tdigest.h1\n".encode(),
+            )
+            pid_entries.append(f"040000 tree {leaf_tree}\t{pid}\n")
+        h_tree = _git(repo_dir, "mktree", input_bytes="".join(pid_entries).encode())
+        h_entries.append(f"040000 tree {h_tree}\t{h_hex}\n")
+
+    h1_tree = _git(repo_dir, "mktree", input_bytes="".join(h_entries).encode())
+    proofs_tree = _git(repo_dir, "mktree", input_bytes=f"040000 tree {h1_tree}\th1\n".encode())
+    root_tree = _git(
+        repo_dir,
+        "mktree",
+        input_bytes=f"040000 tree {proofs_tree}\tproofs\n".encode(),
+    )
+    return _git(repo_dir, "commit-tree", root_tree, "-m", "synthetic records")
+
+
+def test_status_outside_git_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    outside = tmp_path / "plain_dir"
+    outside.mkdir()
+
+    report = collect_status(outside)
+    assert report.in_repo is False
+    assert len(report.tools) == 4
+
+    rendered = format_status(report)
+    assert "not inside a Git repository" in rendered
+
+    monkeypatch.chdir(outside)
+    assert main(["status"]) == 0
+    captured = capsys.readouterr()
+    assert "not inside a Git repository" in captured.out
+
+
+def test_status_unconfigured_repo_is_strictly_readonly(tmp_git_repo: Path) -> None:
+    report = collect_status(tmp_git_repo)
+    assert report.in_repo is True
+    assert report.proof_count == 0
+    assert report.pending_ids == ()
+    assert report.effective_trusted_fingerprints == ()
+    assert report.work_sync is not None and report.work_sync.state == "not_synced"
+    assert report.records_sync is not None and report.records_sync.state == "not_synced"
+
+    # Must not create refs/fossils/records or .git/fossils/.
+    repo = find_repo(tmp_git_repo)
+    assert resolve_ref(repo, "refs/fossils/records") is None
+    assert not (repo.common_dir / "fossils").exists()
+
+
+def test_status_missing_tools_degrade_gracefully(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _git(tmp_git_repo, "config", "--local", "fossils.otsBin", "nonexistent-ots-binary-xyz")
+    _git(tmp_git_repo, "config", "--local", "fossils.ageBin", "nonexistent-age-binary-xyz")
+
+    report = collect_status(tmp_git_repo)
+    by_name = {t.name: t for t in report.tools}
+    assert by_name["git"].available is True
+    assert by_name["ots"].available is False
+    assert by_name["age"].available is False
+
+    # Simulate missing ssh-keygen too.
+    orig_which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda cmd: None if cmd == "ssh-keygen" else orig_which(cmd),
+    )
+    report2 = collect_status(tmp_git_repo)
+    by_name2 = {t.name: t for t in report2.tools}
+    assert by_name2["ssh-keygen"].available is False
+    assert "missing" in format_status(report2)
+
+
+def test_status_synthetic_records_pending_and_trusted_dedup(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    repo = find_repo(tmp_git_repo)
+
+    # Generate a real temporary Ed25519 key to verify `ssh-keygen -lf` fingerprint resolution.
+    key_path = tmp_path / "id_ed25519"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-q"],
+        check=True,
+        capture_output=True,
+    )
+    fp_out = subprocess.run(
+        ["ssh-keygen", "-lf", str(key_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    key_fp = fp_out.split()[1]
+
+    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(key_path))
+    # Duplicate signingKey's own fingerprint and duplicate an extra fingerprint.
+    _git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", key_fp)
+    _git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:extra")
+    _git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:extra")
+
+    # Synthetic records commit with 3 proofs across 2 content hashes.
+    records_oid = _make_records_commit(
+        tmp_git_repo,
+        [
+            ("a" * 64, "p" * 64),
+            ("a" * 64, "q" * 64),
+            ("b" * 64, "r" * 64),
+        ],
+    )
+    update_refs_atomic(repo, [("refs/fossils/records", records_oid, None)])
+
+    # Synthetic pending directories (plus a non-dir file that should be ignored).
+    pending_root = repo.common_dir / "fossils" / "pending"
+    (pending_root / "req-2").mkdir(parents=True)
+    (pending_root / "req-1").mkdir(parents=True)
+    (pending_root / "stray.tmp").write_text("ignore", encoding="utf-8")
+
+    report = collect_status(tmp_git_repo)
+    assert report.signing_key_exists is True
+    assert report.signing_key_fingerprint == key_fp
+    assert report.effective_trusted_fingerprints == (key_fp, "SHA256:extra")
+    assert report.proof_count == 3
+    assert report.pending_ids == ("req-1", "req-2")
+
+    rendered = format_status(report)
+    assert key_fp in rendered
+    assert "total trusted fingerprints: 2" in rendered
+    assert "formal proofs: 3" in rendered
+    assert "pending:       2" in rendered
+    assert "req-1" in rendered and "req-2" in rendered
+
+
+def test_status_missing_signing_key_file(tmp_git_repo: Path) -> None:
+    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", "/no/such/key")
+    report = collect_status(tmp_git_repo)
+    assert report.signing_key_exists is False
+    assert report.signing_key_fingerprint is None
+    assert "(missing)" in format_status(report)
+
+
+def test_status_encrypted_key_prefers_pub_and_never_hangs(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    key_path = tmp_path / "id_ed25519_enc"
+    subprocess.run(
+        [
+            "ssh-keygen",
+            "-t",
+            "ed25519",
+            "-N",
+            "secretpass",
+            "-f",
+            str(key_path),
+            "-q",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    pub_path = tmp_path / "id_ed25519_enc.pub"
+    expected_fp = subprocess.run(
+        ["ssh-keygen", "-lf", str(pub_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()[1]
+
+    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(key_path))
+
+    # With companion .pub present, fingerprint is resolved cleanly without prompting.
+    report_with_pub = collect_status(tmp_git_repo)
+    assert report_with_pub.signing_key_exists is True
+    assert report_with_pub.signing_key_fingerprint == expected_fp
+
+    # Without .pub on an encrypted Ed25519 key, must fail fast (no /dev/tty hang).
+    pub_path.unlink()
+    report_without_pub = collect_status(tmp_git_repo)
+    assert report_without_pub.signing_key_exists is True
+    assert report_without_pub.signing_key_fingerprint is None
+    assert "fingerprint unavailable" in format_status(report_without_pub)
+
+
+def test_status_sync_states_synced_ahead_behind_diverged(tmp_git_repo: Path) -> None:
+    c1 = _commit(tmp_git_repo, "w.txt", "1", "c1")
+    c2 = _commit(tmp_git_repo, "w.txt", "2", "c2")
+    _git(tmp_git_repo, "checkout", "-b", "side", c1)
+    c_side = _commit(tmp_git_repo, "s.txt", "side", "side")
+    _git(tmp_git_repo, "checkout", "main")
+
+    repo = find_repo(tmp_git_repo)
+
+    # Synced (main == remote/work == c2).
+    update_refs_atomic(repo, [("refs/fossils/remote/work", c2, None)])
+    r_synced = collect_status(tmp_git_repo)
+    assert r_synced.work_sync is not None
+    assert r_synced.work_sync.state == "synced"
+    assert "synced" in format_status(r_synced)
+
+    # Ahead (main == c2, remote/work == c1).
+    update_refs_atomic(repo, [("refs/fossils/remote/work", c1, c2)])
+    r_ahead = collect_status(tmp_git_repo)
+    assert r_ahead.work_sync is not None
+    assert (r_ahead.work_sync.state, r_ahead.work_sync.ahead) == ("ahead", 1)
+    assert "ahead 1" in format_status(r_ahead)
+
+    # Diverged (main == c2, remote/work == c_side).
+    update_refs_atomic(repo, [("refs/fossils/remote/work", c_side, c1)])
+    r_div = collect_status(tmp_git_repo)
+    assert r_div.work_sync is not None
+    assert (r_div.work_sync.state, r_div.work_sync.ahead, r_div.work_sync.behind) == (
+        "diverged",
+        1,
+        1,
+    )
+    assert "diverged (+1/-1)" in format_status(r_div)
+
+    # Behind (records == c1, remote/records == c2).
+    update_refs_atomic(
+        repo,
+        [
+            ("refs/fossils/records", c1, None),
+            ("refs/fossils/remote/records", c2, None),
+        ],
+    )
+    r_behind = collect_status(tmp_git_repo)
+    assert r_behind.records_sync is not None
+    assert (r_behind.records_sync.state, r_behind.records_sync.behind) == ("behind", 1)
+    assert "behind 1" in format_status(r_behind)
+
+
+def test_cli_version_status_and_error_exit_code(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--version"]) == 0
+    assert f"fossils {__version__}" in capsys.readouterr().out
+
+    monkeypatch.chdir(tmp_git_repo)
+    assert main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert f"Fossils {__version__}" in out
+    assert "Tools:" in out
+    assert "Sync:" in out
+
+    # No subcommand returns exit code 2.
+    assert main([]) == 2
+    capsys.readouterr()
+
+    # FossilsError subclass maps cleanly to its exit code on stderr.
+    def _boom():
+        raise ConfigError("broken config")
+
+    monkeypatch.setattr("fossils.cli.collect_status", _boom)
+    assert main(["status"]) == 2
+    assert "broken config" in capsys.readouterr().err

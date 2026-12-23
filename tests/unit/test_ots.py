@@ -1,0 +1,229 @@
+"""Unit tests for fossils.ots CLI backend (`ots info`, `stamp`, `upgrade`, `verify`)."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from conftest import (
+    BITCOIN_ATTESTATION_TAG,
+    OTS_HEADER_MAGIC,
+    OTS_OP_SHA256,
+    encode_varuint,
+    make_fake_ots_proof,
+    make_pending_ots_proof,
+)
+
+from fossils.git import FossilsError, VerificationError
+from fossils.ots import CliOtsBackend, OtsResult, PendingOtsError
+
+
+def _info_stdout(signed_bytes: bytes, *heights: int, include_pending: bool = False) -> bytes:
+    digest_hex = hashlib.sha256(signed_bytes).hexdigest()
+    lines = [f"File sha256 hash: {digest_hex}", "Timestamp:"]
+    if include_pending:
+        lines.append(" pending verify PendingAttestation('https://calendar.example')")
+    for h in heights:
+        lines.append(f" verify BitcoinBlockHeaderAttestation({h})")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def test_cli_ots_backend_inspect_structure_via_ots_info(monkeypatch: pytest.MonkeyPatch) -> None:
+    signed = b"h1:digest\n-----BEGIN SSH SIGNATURE-----\n"
+    expected_sha256 = hashlib.sha256(signed).digest()
+    fake_ots = make_fake_ots_proof(signed, block_height=850000)
+
+    # Multiple Bitcoin attestations -> picks minimum block height.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_k: subprocess.CompletedProcess(
+            cmd, 0, _info_stdout(signed, 850010, 849999, 850020, include_pending=True), b""
+        ),
+    )
+    backend = CliOtsBackend("ots")
+    assert backend.inspect_structure(fake_ots, expected_signed_sha256=expected_sha256) == OtsResult(
+        849999
+    )
+
+    # Wrong root digest rejected.
+    with pytest.raises(VerificationError, match="root digest"):
+        backend.inspect_structure(fake_ots, expected_signed_sha256=b"\x00" * 32)
+
+    # Pending-only receipt raises PendingOtsError (even if calendar URI tries spoofing a height!).
+    spoofed_pending = (
+        f"File sha256 hash: {expected_sha256.hex()}\n"
+        "Timestamp:\n"
+        " pending verify PendingAttestation('https://evil/verify BitcoinBlockHeaderAttestation(1)')\n"
+    ).encode("utf-8")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0, spoofed_pending, b""),
+    )
+    with pytest.raises(PendingOtsError):
+        backend.inspect_structure(fake_ots, expected_signed_sha256=expected_sha256)
+
+    # Non-SHA256 OTS v1 header (e.g. OpSHA1 = 0x02) rejected BEFORE invoking `ots`!
+    sha1_ots = OTS_HEADER_MAGIC + b"\x01\x02" + (b"\x00" * 32)
+    with pytest.raises(VerificationError, match="v1 SHA-256 header"):
+        backend.inspect_structure(sha1_ots, expected_signed_sha256=expected_sha256)
+    with pytest.raises(VerificationError, match="v1 SHA-256 header"):
+        backend.verify_strict(signed, sha1_ots)
+
+    # Non-SHA256 file hash rejected.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_k: subprocess.CompletedProcess(
+            cmd, 0, b"File sha1 hash: " + b"0" * 40 + b"\n", b""
+        ),
+    )
+    with pytest.raises(VerificationError, match="SHA-256"):
+        backend.inspect_structure(fake_ots, expected_signed_sha256=expected_sha256)
+
+    # Non-zero exit from `ots info` (corrupt/malformed proof) raises VerificationError.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_k: subprocess.CompletedProcess(cmd, 1, b"", b"Invalid timestamp"),
+    )
+    with pytest.raises(VerificationError, match="ots info failed"):
+        backend.inspect_structure(fake_ots, expected_signed_sha256=expected_sha256)
+
+    # Empty bytes rejected without running subprocess.
+    with pytest.raises(VerificationError, match="empty OTS proof"):
+        backend.inspect_structure(b"")
+
+
+def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    signed = b"signed-material"
+    valid_ots = make_fake_ots_proof(signed, block_height=820000)
+    calls: list[tuple[list[str], dict[str, str] | None, Path | None]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        env = kwargs.get("env")
+        cwd = kwargs.get("cwd")
+        calls.append((cmd, env if isinstance(env, dict) else None, cwd if isinstance(cwd, Path) else None))
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=b"",
+            stderr=(
+                b"Success! Bitcoin block 820005 attests existence as of 2024-01-01\n"
+                b"Success! Bitcoin block 820000 attests existence as of 2024-01-01\n"
+            ),
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    backend = CliOtsBackend("/usr/local/bin/ots")
+    result = backend.verify_strict(signed, valid_ots)
+    assert result == OtsResult(block_height=820000)
+    # Single subprocess per proof: calls `ots verify` directly without redundant `ots info`.
+    assert len(calls) == 1
+    cmd, env, cwd = calls[0]
+    assert cmd[0] == "/usr/local/bin/ots"
+    assert "--no-cache" not in cmd
+    assert "--no-default-whitelist" in cmd
+    assert "verify" in cmd
+    assert env is not None and cwd is not None
+    assert env["XDG_CACHE_HOME"] == str(cwd / "cache")
+    assert env.get("HOME") == os.environ.get("HOME")
+
+    # Pending-only output from `ots verify` maps cleanly to PendingOtsError.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_k: subprocess.CompletedProcess(
+            cmd, 0, b"", b"Pending confirmation in Bitcoin blockchain\n"
+        ),
+    )
+    with pytest.raises(PendingOtsError):
+        backend.verify_strict(signed, make_pending_ots_proof(signed))
+
+    # Missing ots binary raises FossilsError (exit 1), not VerificationError.
+    def _raise_fnf(*_a: object, **_k: object) -> subprocess.CompletedProcess[bytes]:
+        raise FileNotFoundError("ots")
+
+    monkeypatch.setattr(subprocess, "run", _raise_fnf)
+    with pytest.raises(FossilsError) as exc_fnf:
+        backend.verify_strict(signed, valid_ots)
+    assert not isinstance(exc_fnf.value, VerificationError)
+
+    # Non-zero exit from `ots verify` raises VerificationError.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_k: subprocess.CompletedProcess(
+            cmd, 1, b"", b"Could not connect to bitcoind"
+        ),
+    )
+    with pytest.raises(VerificationError):
+        backend.verify_strict(signed, valid_ots)
+
+
+def test_cli_ots_backend_stamp_and_upgrade(monkeypatch: pytest.MonkeyPatch) -> None:
+    signed = b"signed-for-cli"
+    pending_bytes = make_pending_ots_proof(signed)
+    upgraded_bytes = make_fake_ots_proof(signed, block_height=810000)
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[1] == "stamp":
+            Path(f"{cmd[2]}.ots").write_bytes(pending_bytes)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        if cmd[1] == "upgrade":
+            Path(cmd[2]).write_bytes(upgraded_bytes)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    backend = CliOtsBackend("ots")
+    assert backend.stamp(signed) == pending_bytes
+    assert backend.upgrade(pending_bytes) == (upgraded_bytes, True)
+
+
+def test_real_ots_binary_cli_contract() -> None:
+    """Verify real `ots` CLI flags and `CliOtsBackend.inspect_structure` when `ots` is installed."""
+    ots_bin = shutil.which("ots")
+    if ots_bin is None:
+        pytest.skip("ots binary not installed in this environment")
+
+    help_top = subprocess.run([ots_bin, "--help"], capture_output=True, text=True, check=True)
+    assert "--no-default-whitelist" in help_top.stdout
+    help_verify = subprocess.run(
+        [ots_bin, "verify", "--help"], capture_output=True, text=True, check=True
+    )
+    assert "-f" in help_verify.stdout
+
+    backend = CliOtsBackend(ots_bin)
+    signed = b"real-ots-boundary-check"
+    expected_sha256 = hashlib.sha256(signed).digest()
+
+    valid_ots = make_fake_ots_proof(signed, block_height=812345)
+    assert backend.inspect_structure(valid_ots, expected_signed_sha256=expected_sha256) == OtsResult(
+        812345
+    )
+
+    with pytest.raises(PendingOtsError):
+        backend.inspect_structure(
+            make_pending_ots_proof(signed), expected_signed_sha256=expected_sha256
+        )
+
+    # Malformed proof with duplicate OpSHA256 at the same timestamp node is rejected by real `ots`.
+    leaf = b"\x00" + BITCOIN_ATTESTATION_TAG + encode_varuint(3) + encode_varuint(800001)
+    bad_ots = (
+        OTS_HEADER_MAGIC
+        + encode_varuint(1)
+        + bytes([OTS_OP_SHA256])
+        + expected_sha256
+        + bytes([0xFF, OTS_OP_SHA256])
+        + leaf
+        + bytes([OTS_OP_SHA256])
+        + leaf
+    )
+    with pytest.raises(VerificationError):
+        backend.inspect_structure(bad_ots, expected_signed_sha256=expected_sha256)
