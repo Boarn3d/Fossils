@@ -729,8 +729,6 @@ def _epull_locked(
     cache = _OuterCache(repo)
     synced_oid = cache.synced_head(object_format=remote_fmt)
     synced_work_branch = cache.synced_work_branch(object_format=remote_fmt)
-    synced_recipients = cache.synced_recipients(object_format=remote_fmt)
-    targets_digest = _encryption_targets_digest(config.age_recipients, identity_paths)
 
     if (
         synced_oid == outer_head
@@ -862,7 +860,7 @@ def _epull_locked(
 
     if strict:
         if records_status == "untrusted_pending":
-            fps = ", ".join(untrusted_fingerprints)
+            fps = ", ".join(untrusted_fps)
             raise VerificationError(
                 f"strict epull failed: remote records contain untrusted signing key(s) ({fps}); "
                 f"work status={work_status}"

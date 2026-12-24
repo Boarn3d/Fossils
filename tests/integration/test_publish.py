@@ -288,7 +288,14 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
     raced = {"done": False}
     push_attempts = {"count": 0}
 
-    def _racy_push_ref(self: Repo, remote_url: str, refspec: str, *, context: str = "remote"):
+    def _racy_push_ref(
+        self: Repo,
+        remote_url: str,
+        refspec: str,
+        *,
+        lease: tuple[str, str | None] | None = None,
+        context: str = "remote",
+    ):
         push_attempts["count"] += 1
         if not raced["done"]:
             raced["done"] = True
@@ -303,7 +310,7 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
                 ots_backend=backend,
             )
             monkeypatch.setattr(Repo, "push_ref", _racy_push_ref)
-        return real_push_ref(self, remote_url, refspec, context=context)
+        return real_push_ref(self, remote_url, refspec, lease=lease, context=context)
 
     monkeypatch.setattr(Repo, "push_ref", _racy_push_ref)
     with pytest.raises(ConflictError) as exc_conflict:

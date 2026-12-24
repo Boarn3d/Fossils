@@ -448,4 +448,4 @@ def test_push_ref_with_lease_enforces_exact_expected_remote_tip(
     with pytest.raises(ConflictError) as exc_del:
         repo.push_ref(str(bare), f"{c3}:{ref}", lease=(ref, c1))
     assert exc_del.value.exit_code == 4
-    assert git(bare, "show-ref") == ""
+    assert ls_remote_head(str(bare), "main") is None
