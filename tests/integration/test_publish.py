@@ -280,9 +280,9 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
     c3 = _commit_file(dev_a, "c3.md", b"third\n", "c3")
     h3, pid3 = _admit_commit(dev_a, c3, ssh_ed25519_key, backend, block_height=870003)
 
-    from fossils import publish as pub_mod
+    from fossils import git as git_mod
 
-    real_run_git = pub_mod.run_git
+    real_run_git = git_mod.run_git
     raced = {"done": False}
     push_attempts = {"count": 0}
 
@@ -292,7 +292,7 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
             if not raced["done"]:
                 raced["done"] = True
                 # Device B pushes c2 to the same branch right before Device A's first push lands!
-                monkeypatch.setattr(pub_mod, "run_git", real_run_git)
+                monkeypatch.setattr(git_mod, "run_git", real_run_git)
                 publish_proofs(
                     repo_b,
                     load_config(repo_b),
@@ -301,10 +301,10 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
                     branch="proofs",
                     ots_backend=backend,
                 )
-                monkeypatch.setattr(pub_mod, "run_git", _racy_run_git)
+                monkeypatch.setattr(git_mod, "run_git", _racy_run_git)
         return real_run_git(args, **kwargs)
 
-    monkeypatch.setattr(pub_mod, "run_git", _racy_run_git)
+    monkeypatch.setattr(git_mod, "run_git", _racy_run_git)
     with pytest.raises(ConflictError) as exc_conflict:
         publish_proofs(
             repo_a,
@@ -318,7 +318,7 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
     assert push_attempts["count"] == 1
 
     # Rerunning publish cleanly merges all three proofs without force-pushing.
-    monkeypatch.setattr(pub_mod, "run_git", real_run_git)
+    monkeypatch.setattr(git_mod, "run_git", real_run_git)
     res_a = publish_proofs(
         repo_a,
         load_config(repo_a),

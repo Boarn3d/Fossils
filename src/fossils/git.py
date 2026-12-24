@@ -730,6 +730,33 @@ def ls_remote_head(remote_url: str, branch: str) -> str | None:
     return None
 
 
+def push_branch(
+    repo: Repo,
+    remote_url: str,
+    commit_oid: str,
+    branch: str,
+    *,
+    conflict_prefix: str,
+    error_prefix: str,
+) -> None:
+    """Push `commit_oid` to `refs/heads/<branch>` on `remote_url`, classifying conflicts."""
+    _validate_remote_url(remote_url)
+    _validate_oid(commit_oid, "commit")
+    if not branch or branch.startswith("-") or any(ch in branch for ch in ("\x00", "\n", "\r")):
+        raise FossilsError(f"invalid remote branch name: {branch!r}")
+    proc = run_git(
+        ["push", "--no-verify", "--", remote_url, f"{commit_oid}:refs/heads/{branch}"],
+        cwd=repo.toplevel,
+        check=False,
+    )
+    if proc.returncode == 0:
+        return
+    stderr = redact_url(proc.stderr.decode("utf-8", errors="replace").strip())
+    if any(tok in stderr.lower() for tok in ("rejected", "non-fast-forward", "fetch first")):
+        raise ConflictError(f"{conflict_prefix}: {stderr}")
+    raise FossilsError(f"{error_prefix}: {stderr}")
+
+
 def detect_remote_object_format(remote_url: str, known_oid: str | None = None) -> str:
     """Detect whether `remote_url` uses `sha1` or `sha256` without downloading repository data."""
     if known_oid is not None:

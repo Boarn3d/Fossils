@@ -11,7 +11,6 @@ from fossils.git import (
     Config,
     ConfigError,
     ConflictError,
-    FossilsError,
     Repo,
     TreeEntry,
     VerificationError,
@@ -22,6 +21,7 @@ from fossils.git import (
     ls_remote_head,
     ls_tree,
     mktree,
+    push_branch,
     redact_url,
     resolve_ref,
     resolve_remote_url,
@@ -366,22 +366,19 @@ def publish_proofs(
 
         parents = [remote_head] if remote_head is not None else []
         new_commit = commit_tree(pub_repo, new_root_tree, parents, "fossils: publish proofs")
-        push_proc = run_git(
-            ["push", "--no-verify", "--", target_url, f"{new_commit}:refs/heads/{target_branch}"],
-            cwd=pub_repo.toplevel,
-            check=False,
+        push_branch(
+            pub_repo,
+            target_url,
+            new_commit,
+            target_branch,
+            conflict_prefix="public branch push rejected (concurrent update)",
+            error_prefix="git push to public branch failed",
         )
-        if push_proc.returncode == 0:
-            return PublishResult(
-                remote_url=redact_url(target_url),
-                branch=target_branch,
-                commit_oid=new_commit,
-                published_paths=tuple(newly_added),
-                nothing_to_publish=False,
-                remote_display=remote_display,
-            )
-
-        stderr = redact_url(push_proc.stderr.decode("utf-8", errors="replace").strip())
-        if any(tok in stderr.lower() for tok in ("rejected", "non-fast-forward", "fetch first")):
-            raise ConflictError(f"public branch push rejected (concurrent update): {stderr}")
-        raise FossilsError(f"git push to public branch failed: {stderr}")
+        return PublishResult(
+            remote_url=redact_url(target_url),
+            branch=target_branch,
+            commit_oid=new_commit,
+            published_paths=tuple(newly_added),
+            nothing_to_publish=False,
+            remote_display=remote_display,
+        )

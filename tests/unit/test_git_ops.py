@@ -16,6 +16,8 @@ from fossils.git import (
     bundle_verify,
     find_repo,
     hash_blobs_batch,
+    init_isolated_repo,
+    push_branch,
     resolve_ref,
     update_refs_atomic,
 )
@@ -287,4 +289,142 @@ def test_bundle_list_heads_rejects_malformed_lines(
     with pytest.raises(VerificationError) as exc_info:
         bundle_list_heads(repo, tmp_path / "dummy.bundle")
     assert exc_info.value.exit_code == 3
+
+
+def test_push_branch_fast_forward_and_non_fast_forward_conflict(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """push_branch succeeds on fast-forward and raises ConflictError (exit 4) on non-ff."""
+    c1 = _commit(tmp_git_repo, "a.txt", "1", "c1")
+    c2 = _commit(tmp_git_repo, "a.txt", "2", "c2")
+    _git(tmp_git_repo, "checkout", "-b", "side", c1)
+    c_side = _commit(tmp_git_repo, "side.txt", "side", "c_side")
+    _git(tmp_git_repo, "checkout", "main")
+
+    repo = find_repo(tmp_git_repo)
+    remote_dir = tmp_path / "remote.git"
+    remote_repo = init_isolated_repo(remote_dir, bare=True)
+
+    push_branch(
+        repo,
+        str(remote_dir),
+        c1,
+        "main",
+        conflict_prefix="conflict",
+        error_prefix="push failed",
+    )
+    assert resolve_ref(remote_repo, "refs/heads/main") == c1
+
+    push_branch(
+        repo,
+        str(remote_dir),
+        c2,
+        "main",
+        conflict_prefix="conflict",
+        error_prefix="push failed",
+    )
+    assert resolve_ref(remote_repo, "refs/heads/main") == c2
+
+    with pytest.raises(ConflictError) as exc_info:
+        push_branch(
+            repo,
+            str(remote_dir),
+            c_side,
+            "main",
+            conflict_prefix="remote push rejected",
+            error_prefix="push failed",
+        )
+    assert exc_info.value.exit_code == 4
+    assert "remote push rejected:" in str(exc_info.value)
+    assert resolve_ref(remote_repo, "refs/heads/main") == c2
+
+
+def test_push_branch_generic_error_and_redacts_url_credentials(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Generic push failure raises FossilsError (exit 1) and redacts embedded URL credentials."""
+    from fossils import git as git_mod
+
+    c1 = _commit(tmp_git_repo, "a.txt", "1", "c1")
+    repo = find_repo(tmp_git_repo)
+
+    # Real generic failure against a nonexistent local remote path.
+    missing_remote = tmp_path / "does-not-exist.git"
+    with pytest.raises(FossilsError) as exc_info:
+        push_branch(
+            repo,
+            str(missing_remote),
+            c1,
+            "main",
+            conflict_prefix="conflict",
+            error_prefix="git push failed",
+        )
+    assert not isinstance(exc_info.value, ConflictError)
+    assert exc_info.value.exit_code == 1
+    assert "git push failed:" in str(exc_info.value)
+
+    # Invalid commit OID is rejected before invoking git.
+    with pytest.raises(FossilsError) as bad_oid_exc:
+        push_branch(
+            repo,
+            str(missing_remote),
+            "not-an-oid",
+            "main",
+            conflict_prefix="conflict",
+            error_prefix="git push failed",
+        )
+    assert not isinstance(bad_oid_exc.value, ConflictError)
+    assert bad_oid_exc.value.exit_code == 1
+
+    # Credential redaction in both generic and conflict error messages.
+    secret = "super-secret-token"
+    monkeypatch.setattr(
+        git_mod,
+        "run_git",
+        lambda args, **kwargs: subprocess.CompletedProcess(
+            args,
+            1,
+            b"",
+            f"fatal: unable to access 'https://alice:{secret}@example.com/repo.git/': 403\n".encode(),
+        ),
+    )
+    with pytest.raises(FossilsError) as cred_err:
+        push_branch(
+            repo,
+            f"https://alice:{secret}@example.com/repo.git",
+            c1,
+            "main",
+            conflict_prefix="conflict",
+            error_prefix="git push failed",
+        )
+    assert not isinstance(cred_err.value, ConflictError)
+    assert secret not in str(cred_err.value)
+    assert "https://***@example.com/repo.git/" in str(cred_err.value)
+
+    monkeypatch.setattr(
+        git_mod,
+        "run_git",
+        lambda args, **kwargs: subprocess.CompletedProcess(
+            args,
+            1,
+            b"",
+            f"To https://alice:{secret}@example.com/repo.git\n ! [rejected] main -> main (fetch first)\n".encode(),
+        ),
+    )
+    with pytest.raises(ConflictError) as cred_conflict:
+        push_branch(
+            repo,
+            f"https://alice:{secret}@example.com/repo.git",
+            c1,
+            "main",
+            conflict_prefix="push rejected",
+            error_prefix="git push failed",
+        )
+    assert cred_conflict.value.exit_code == 4
+    assert secret not in str(cred_conflict.value)
+    assert "https://***@example.com/repo.git" in str(cred_conflict.value)
+
 

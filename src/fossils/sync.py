@@ -38,6 +38,7 @@ from fossils.git import (
     ls_tree_recursive,
     merge_ff_only,
     mktree,
+    push_branch,
     redact_url,
     resolve_commit,
     resolve_ref,
@@ -529,16 +530,14 @@ def _epush_locked(
         outer_repo, new_outer_tree, parents, f"fossils: sync ({mode}) {pkg_display}"
     )
 
-    push_proc = run_git(
-        ["push", "--no-verify", "--", remote_url, f"{new_outer_oid}:refs/heads/{remote_branch}"],
-        cwd=outer_repo.toplevel,
-        check=False,
+    push_branch(
+        outer_repo,
+        remote_url,
+        new_outer_oid,
+        remote_branch,
+        conflict_prefix="remote push rejected (concurrent update)",
+        error_prefix="git push to encrypted remote failed",
     )
-    if push_proc.returncode != 0:
-        stderr = redact_url(push_proc.stderr.decode("utf-8", errors="replace").strip())
-        if any(tok in stderr.lower() for tok in ("rejected", "non-fast-forward", "fetch first")):
-            raise ConflictError(f"remote push rejected (concurrent update): {stderr}")
-        raise FossilsError(f"git push to encrypted remote failed: {stderr}")
 
     new_remote_records = local_records if push_records else remote_records
     assert new_remote_records is not None
