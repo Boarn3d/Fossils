@@ -129,7 +129,7 @@ class _OuterCache:
         return outer.objects_exist([e.oid for e in entries])
 
     def fetch_head(self, remote_url: str, branch: str, outer_head: str) -> Repo:
-        """Fetch outer tip into bare cache repo, self-healing if any cached object is missing."""
+        """Fetch outer tip into bare cache repo, self-healing non-destructively on failure."""
         fmt = _oid_object_format(outer_head)
         outer = self.open(object_format=fmt)
         if self._has_readable_head(outer, outer_head):
@@ -143,15 +143,35 @@ class _OuterCache:
             if self._has_readable_head(outer, outer_head):
                 return outer
 
-        rebuilt = self.open(object_format=fmt, rebuild=True)
-        rebuilt.fetch_ref(remote_url, refspec, depth=1)
-        if rebuilt.resolve_ref(outer_ref) != outer_head:
-            raise ConflictError("remote encrypted branch moved during fetch; retry sync")
-        if not self._has_readable_head(rebuilt, outer_head):
-            raise VerificationError(
-                "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".tmp-cache-", dir=self.path.parent) as tmpdir:
+            tmp_root = Path(tmpdir)
+            staged_path = tmp_root / "outer_cache.git"
+            staged = Repo.open_bare(
+                staged_path,
+                object_format=fmt,
+                git_config=_OUTER_CACHE_CONFIG,
+                rebuild=True,
             )
-        return rebuilt
+            staged.fetch_ref(remote_url, refspec, depth=1)
+            if staged.resolve_ref(outer_ref) != outer_head:
+                raise ConflictError("remote encrypted branch moved during fetch; retry sync")
+            if not self._has_readable_head(staged, outer_head):
+                raise VerificationError(
+                    "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
+                )
+            backup_path = tmp_root / "prev_cache.git"
+            moved_old = False
+            if self.path.exists():
+                self.path.replace(backup_path)
+                moved_old = True
+            try:
+                staged_path.replace(self.path)
+            except BaseException:
+                if moved_old and backup_path.exists() and not self.path.exists():
+                    backup_path.replace(self.path)
+                raise
+        return self.open(object_format=fmt)
 
 
 def _is_valid_pkg_entry(entry: TreeEntry) -> bool:
