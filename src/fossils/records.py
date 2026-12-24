@@ -786,6 +786,8 @@ def sync_pulled_records(
 ) -> tuple[str, tuple[str, ...], str | None]:
     """Verify and merge pulled `remote_records` into local `refs/fossils/records`."""
     local_records = repo.resolve_ref(RECORDS_REF)
+    if local_records is not None and local_records == remote_records:
+        return "synced", (), None
 
     try:
         remote_rmap = load_records_map(repo, remote_records)
@@ -838,7 +840,7 @@ def sync_pulled_records(
             remote_map=remote_rmap,
         )
         if merged_oid == local_records:
-            return ("synced" if local_records == remote_records else "ahead"), (), None
+            return "ahead", (), None
         repo.update_refs_atomic([(RECORDS_REF, merged_oid, local_records)])
         return ("fast_forwarded" if merged_oid == remote_records else "merged"), (), None
     except ConflictError:
