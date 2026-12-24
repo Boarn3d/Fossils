@@ -38,7 +38,7 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     (tmp_git_repo / "bin").mkdir()
     script = tmp_git_repo / "bin" / "run.sh"
     script.write_bytes(b"#!/bin/sh\necho ok\n")
-    os.chmod(script, 0o755)
+    script.chmod(0o755)
     _git(tmp_git_repo, "add", "-A")
     _git(tmp_git_repo, "commit", "-m", "v1")
     v1_oid = _git(tmp_git_repo, "rev-parse", "HEAD")

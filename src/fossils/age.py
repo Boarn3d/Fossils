@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import re
 import shutil
 import subprocess
@@ -133,7 +132,7 @@ def encrypt_stream_to_tree(
                     out_file.close()
                     if not chunked:
                         tmp_dir.mkdir()
-                        os.replace(tmp_single, tmp_dir / "000001.part")
+                        tmp_single.replace(tmp_dir / "000001.part")
                         chunked = True
                     part_num += 1
                     out_file = (tmp_dir / f"{part_num:06d}.part").open("wb")
@@ -161,7 +160,7 @@ def encrypt_stream_to_tree(
             shutil.rmtree(target)
         elif target.exists() or target.is_symlink():
             target.unlink()
-        os.replace(tmp_dir if chunked else tmp_single, target)
+        (tmp_dir if chunked else tmp_single).replace(target)
     except BaseException:
         if out_file is not None:
             out_file.close()
