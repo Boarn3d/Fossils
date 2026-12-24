@@ -24,6 +24,7 @@ from fossils.git import (
 from fossils.ots import CliOtsBackend, OtsBackend, PendingOtsError
 from fossils.records import (
     PROOF_FILENAMES,
+    PROOF_MAX_SIZES,
     RECORDS_REF,
     ProofMaterials,
     commit_admitted_proof,
@@ -99,6 +100,13 @@ def _read_pending_dir(req_dir: Path) -> tuple[dict[str, str], ProofMaterials]:
         fpath = req_dir / fname
         if not fpath.is_file():
             raise VerificationError(f"missing {fname} in pending directory: {req_dir.name}")
+        max_bytes = PROOF_MAX_SIZES[fname]
+        size = fpath.stat().st_size
+        if size > max_bytes:
+            raise VerificationError(
+                f"pending proof file {fname!r} size {size} exceeds maximum allowed "
+                f"{max_bytes} bytes"
+            )
         raw[fname] = fpath.read_bytes()
 
     return cleaned_meta, ProofMaterials(
