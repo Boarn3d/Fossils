@@ -10,7 +10,7 @@ import contextlib
 import hashlib
 import re
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -713,7 +713,6 @@ def _epull_locked(
 ) -> PullResult:
     remote_url = repo.resolve_sync_remote_url(target_remote)
     work_ref = f"refs/heads/{work_branch}"
-    allowed_refs = {work_ref, RECORDS_REF}
 
     outer_head = ls_remote_head(remote_url, remote_branch)
     if outer_head is None:
@@ -788,44 +787,19 @@ def _epull_locked(
         with tempfile.TemporaryDirectory(prefix=".tmp-epull-", dir=stage_parent) as tmpdir:
             tmp_root = Path(tmpdir)
             try:
-                for idx, (label, entry) in enumerate(replay_entries):
-                    bundle_path = tmp_root / f"pkg-{idx}.bundle"
-                    decrypt_git_blobs_to_file(
-                        outer_repo,
-                        _entry_blob_oids(outer_repo, entry, label),
-                        bundle_path,
-                        identities=identity_paths,
-                        age_bin=config.age_bin,
-                    )
-                    repo.bundle_verify(bundle_path)
-                    heads = repo.bundle_list_heads(bundle_path)
-                    if not heads:
-                        raise VerificationError(f"empty bundle head list in {label}")
-
-                    seen_refs: set[str] = set()
-                    refspecs: list[str] = []
-                    for oid, refname in heads:
-                        if refname not in allowed_refs or refname in seen_refs:
-                            raise VerificationError(
-                                f"unexpected or duplicate ref in bundle {label}: {refname!r}"
-                            )
-                        seen_refs.add(refname)
-                        if refname == work_ref:
-                            refspecs.append(f"+{work_ref}:{_TMP_WORK_REF}")
-                            tmp_work = oid
-                        else:
-                            refspecs.append(f"+{RECORDS_REF}:{_TMP_RECORDS_REF}")
-                            tmp_records = oid
-                    repo.bundle_fetch(bundle_path, refspecs)
-                    bundle_path.unlink(missing_ok=True)
-
-                if tmp_work is None or tmp_records is None:
-                    raise VerificationError("replayed bundles did not yield both work and records")
-                if (
-                    repo.resolve_commit(tmp_work) != tmp_work
-                    or repo.resolve_commit(tmp_records) != tmp_records
-                ):
-                    raise VerificationError("replayed OIDs are not direct commit objects")
+                tmp_work, tmp_records = _replay_encrypted_bundles(
+                    outer_repo,
+                    repo,
+                    replay_entries,
+                    tmp_root=tmp_root,
+                    work_ref=work_ref,
+                    stage_work_ref=_TMP_WORK_REF,
+                    stage_records_ref=_TMP_RECORDS_REF,
+                    identity_paths=identity_paths,
+                    age_bin=config.age_bin,
+                    initial_work_oid=tmp_work,
+                    initial_records_oid=tmp_records,
+                )
 
                 atomic_updates: list[tuple[str, str | None, str | None]] = [
                     (REMOTE_WORK_REF, tmp_work, cur_remote_work),
@@ -885,6 +859,75 @@ def _epull_locked(
     )
 
 
+def _replay_encrypted_bundles(
+    outer_repo: Repo,
+    target_repo: Repo,
+    entries: Sequence[tuple[str, TreeEntry | Path]],
+    *,
+    tmp_root: Path,
+    work_ref: str,
+    stage_work_ref: str,
+    stage_records_ref: str,
+    identity_paths: Sequence[str],
+    age_bin: str,
+    initial_work_oid: str | None = None,
+    initial_records_oid: str | None = None,
+) -> tuple[str, str]:
+    """Decrypt, verify, allowlist-check, and fetch encrypted bundles into staging refs."""
+    allowed_refs = {work_ref, RECORDS_REF}
+    work_oid = initial_work_oid
+    records_oid = initial_records_oid
+    updated_work = False
+    updated_records = False
+
+    for idx, (label, source) in enumerate(entries):
+        if isinstance(source, Path):
+            bundle_path = source
+        else:
+            bundle_path = tmp_root / f"pkg-{idx}.bundle"
+            decrypt_git_blobs_to_file(
+                outer_repo,
+                _entry_blob_oids(outer_repo, source, label),
+                bundle_path,
+                identities=identity_paths,
+                age_bin=age_bin,
+            )
+        target_repo.bundle_verify(bundle_path)
+        heads = target_repo.bundle_list_heads(bundle_path)
+        if not heads:
+            raise VerificationError(f"empty bundle head list in {label}")
+
+        seen_refs: set[str] = set()
+        refspecs: list[str] = []
+        for oid, refname in heads:
+            if refname not in allowed_refs or refname in seen_refs:
+                raise VerificationError(
+                    f"unexpected or duplicate ref in bundle {label}: {refname!r}"
+                )
+            seen_refs.add(refname)
+            if refname == work_ref:
+                refspecs.append(f"+{work_ref}:{stage_work_ref}")
+                work_oid = oid
+                updated_work = True
+            else:
+                refspecs.append(f"+{RECORDS_REF}:{stage_records_ref}")
+                records_oid = oid
+                updated_records = True
+        target_repo.bundle_fetch(bundle_path, refspecs)
+        bundle_path.unlink(missing_ok=True)
+
+    if work_oid is None or records_oid is None:
+        raise VerificationError("replayed bundles did not yield both work and records")
+    work_rev = stage_work_ref if updated_work else work_oid
+    records_rev = stage_records_ref if updated_records else records_oid
+    if (
+        target_repo.resolve_commit(work_rev) != work_oid
+        or target_repo.resolve_commit(records_rev) != records_oid
+    ):
+        raise VerificationError("replayed OIDs are not direct commit objects")
+    return work_oid, records_oid
+
+
 def _detect_bundle_object_format(bundle_path: Path) -> str:
     """Inspect a Git bundle's ASCII header to detect `sha256` vs `sha1` object format."""
     with bundle_path.open("rb") as handle:
@@ -927,7 +970,6 @@ def open_replayed_remote(
 
     outer_fmt = _oid_object_format(outer_head)
     work_ref = f"refs/heads/{config.work_branch}"
-    allowed_refs = {work_ref, RECORDS_REF}
 
     with (
         Repo.temporary(object_format=outer_fmt) as outer_repo,
@@ -955,55 +997,25 @@ def open_replayed_remote(
         inner_fmt = _detect_bundle_object_format(base_bundle)
 
         with Repo.temporary(object_format=inner_fmt) as restored_repo:
-            replay_entries: list[tuple[str, TreeEntry | None, Path]] = [
-                ("base.age", None, base_bundle),
-                *(
-                    (f"delta/{e.path.decode('ascii')}", e, tmp_root / f"pkg-{idx}.bundle")
-                    for idx, e in enumerate(layout.deltas, start=1)
-                ),
+            replay_entries: list[tuple[str, TreeEntry | Path]] = [
+                ("base.age", base_bundle),
+                *((f"delta/{e.path.decode('ascii')}", e) for e in layout.deltas),
             ]
             drill_work_ref = "refs/fossils/drill/work"
             drill_records_ref = "refs/fossils/drill/records"
-            work_oid: str | None = None
-            records_oid: str | None = None
-
-            for label, entry, bundle_path in replay_entries:
-                if entry is not None:
-                    decrypt_git_blobs_to_file(
-                        outer_repo,
-                        _entry_blob_oids(outer_repo, entry, label),
-                        bundle_path,
-                        identities=identity_paths,
-                        age_bin=config.age_bin,
-                    )
-                restored_repo.bundle_verify(bundle_path)
-                heads = restored_repo.bundle_list_heads(bundle_path)
-                if not heads:
-                    raise VerificationError(f"empty bundle head list in {label}")
-                seen_refs: set[str] = set()
-                refspecs: list[str] = []
-                for oid, refname in heads:
-                    if refname not in allowed_refs or refname in seen_refs:
-                        raise VerificationError(
-                            f"unexpected or duplicate ref in bundle {label}: {refname!r}"
-                        )
-                    seen_refs.add(refname)
-                    if refname == work_ref:
-                        refspecs.append(f"+{work_ref}:{drill_work_ref}")
-                        work_oid = oid
-                    else:
-                        refspecs.append(f"+{RECORDS_REF}:{drill_records_ref}")
-                        records_oid = oid
-                restored_repo.bundle_fetch(bundle_path, refspecs)
-                bundle_path.unlink(missing_ok=True)
-
-            if work_oid is None or records_oid is None:
-                raise VerificationError("replayed bundles did not yield both work and records")
-            if (
-                restored_repo.resolve_commit(drill_work_ref) != work_oid
-                or restored_repo.resolve_commit(drill_records_ref) != records_oid
-            ):
-                raise VerificationError("replayed OIDs are not direct commit objects")
+            work_oid, records_oid = _replay_encrypted_bundles(
+                outer_repo,
+                restored_repo,
+                replay_entries,
+                tmp_root=tmp_root,
+                work_ref=work_ref,
+                stage_work_ref=drill_work_ref,
+                stage_records_ref=drill_records_ref,
+                identity_paths=identity_paths,
+                age_bin=config.age_bin,
+                initial_work_oid=None,
+                initial_records_oid=None,
+            )
 
             restored_repo.fsck_full()
             reject_git_lfs_pointers(restored_repo, [work_oid])
