@@ -341,14 +341,12 @@ class Repo:
         cls,
         *,
         object_format: str | None = None,
-        git_config: Mapping[str, str] | None = None,
     ) -> Iterator[Repo]:
         """Yield an ephemeral isolated bare `Repo` that is cleaned up automatically on exit."""
         with tempfile.TemporaryDirectory(prefix="fossils-repo-") as tmpdir:
             yield cls.open_bare(
                 Path(tmpdir) / "repo.git",
                 object_format=object_format,
-                git_config=git_config,
                 rebuild=True,
             )
 
@@ -490,9 +488,6 @@ class Repo:
         tree_oid: str,
         parents: Sequence[str],
         message: str,
-        *,
-        author_name: str = "Fossils",
-        author_email: str = "fossils@local",
     ) -> str:
         """Create a Git commit object pointing to `tree_oid` with dedicated non-PII identity."""
         _validate_oid(tree_oid, "tree")
@@ -501,10 +496,10 @@ class Repo:
             _validate_oid(parent, "parent")
             args.extend(["-p", parent])
         env = os.environ.copy()
-        env["GIT_AUTHOR_NAME"] = author_name
-        env["GIT_AUTHOR_EMAIL"] = author_email
-        env["GIT_COMMITTER_NAME"] = author_name
-        env["GIT_COMMITTER_EMAIL"] = author_email
+        env["GIT_AUTHOR_NAME"] = "Fossils"
+        env["GIT_AUTHOR_EMAIL"] = "fossils@local"
+        env["GIT_COMMITTER_NAME"] = "Fossils"
+        env["GIT_COMMITTER_EMAIL"] = "fossils@local"
         proc = self._git(args, input_bytes=message.encode("utf-8"), env=env)
         return proc.stdout.strip().decode("ascii")
 
@@ -646,15 +641,12 @@ class Repo:
         remote_url: str,
         refspec: str,
         *,
-        depth: int | None = None,
+        depth: int = 1,
         check: bool = True,
     ) -> bool:
         """Fetch a single refspec from `remote_url` without importing tags."""
         _validate_remote_url(remote_url)
-        args = ["fetch"]
-        if depth is not None:
-            args.append(f"--depth={depth}")
-        args.extend(["--no-tags", "--", remote_url, refspec])
+        args = ["fetch", f"--depth={depth}", "--no-tags", "--", remote_url, refspec]
         proc = self._git(args, check=check)
         return proc.returncode == 0
 
