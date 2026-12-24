@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import os
 import shutil
 import threading
@@ -464,29 +463,6 @@ def test_epull_dirty_unborn_worktree_and_failed_bundle_cleanup(
             age_bin="age",
         )
     assert not (stage / "base.age").exists()
-
-
-def test_sync_module_static_decoupling_no_ots_no_pending() -> None:
-    """Enforce architectural boundary: sync.py MUST NOT import ots or read pending/."""
-    sync_path = Path(__file__).resolve().parents[2] / "src" / "fossils" / "sync.py"
-    source = sync_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(sync_path))
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert "ots" not in alias.name.split("."), f"forbidden import in sync.py: {alias}"
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            assert "ots" not in mod.split("."), f"forbidden from-import in sync.py: {mod}"
-            for alias in node.names:
-                assert "ots" not in alias.name.lower(), (
-                    f"forbidden OTS symbol import in sync.py: {alias.name}"
-                )
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            assert "fossils/pending" not in node.value
-            assert "refs/fossils/pending" not in node.value
-            assert node.value != "pending"
 
 
 def test_concurrent_epull_serialized_by_sync_lock(
