@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import commit_file, git
+from conftest import commit_file, git, write_config
 
 from fossils import __version__
 from fossils.cli import main
@@ -70,10 +70,11 @@ def test_status_outside_git_repo(
 def test_status_unconfigured_repo_is_strictly_readonly(tmp_git_repo: Path) -> None:
     report = collect_status(tmp_git_repo)
     assert report.in_repo is True
+    assert report.config_exists is False
     assert report.proof_count == 0
     assert report.pending_ids == ()
     assert report.effective_trusted_fingerprints == ()
-    assert report.work_sync is not None and report.work_sync.state == "not_synced"
+    assert report.work_sync is None
     assert report.records_sync is not None and report.records_sync.state == "not_synced"
 
     # Must not create refs/fossils/records or .git/fossils/.
@@ -86,8 +87,11 @@ def test_status_missing_tools_degrade_gracefully(
     tmp_git_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    git(tmp_git_repo, "config", "--local", "fossils.otsBin", "nonexistent-ots-binary-xyz")
-    git(tmp_git_repo, "config", "--local", "fossils.ageBin", "nonexistent-age-binary-xyz")
+    write_config(
+        tmp_git_repo,
+        ots_bin="nonexistent-ots-binary-xyz",
+        age_bin="nonexistent-age-binary-xyz",
+    )
 
     report = collect_status(tmp_git_repo)
     by_name = {t.name: t for t in report.tools}
@@ -129,11 +133,11 @@ def test_status_synthetic_records_pending_and_trusted_dedup(
     ).stdout
     key_fp = fp_out.split()[1]
 
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(key_path))
-    # Duplicate signingKey's own fingerprint and duplicate an extra fingerprint.
-    git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", key_fp)
-    git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:extra")
-    git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:extra")
+    write_config(
+        tmp_git_repo,
+        signing_key=key_path,
+        trusted_fingerprints=[key_fp, "SHA256:extra", "SHA256:extra"],
+    )
 
     # Synthetic records commit with 3 proofs across 2 content hashes.
     records_oid = _make_records_commit(
@@ -168,7 +172,7 @@ def test_status_synthetic_records_pending_and_trusted_dedup(
 
 
 def test_status_missing_signing_key_file(tmp_git_repo: Path) -> None:
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", "/no/such/key")
+    write_config(tmp_git_repo, signing_key="/no/such/key")
     report = collect_status(tmp_git_repo)
     assert report.signing_key_exists is False
     assert report.signing_key_fingerprint is None
@@ -202,7 +206,7 @@ def test_status_encrypted_key_prefers_pub_and_never_hangs(
         text=True,
     ).stdout.split()[1]
 
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(key_path))
+    write_config(tmp_git_repo, signing_key=key_path)
 
     # With companion .pub present, fingerprint is resolved cleanly without prompting.
     report_with_pub = collect_status(tmp_git_repo)
@@ -218,6 +222,7 @@ def test_status_encrypted_key_prefers_pub_and_never_hangs(
 
 
 def test_status_sync_states_synced_ahead_behind_diverged(tmp_git_repo: Path) -> None:
+    write_config(tmp_git_repo, work_branch="main")
     c1 = commit_file(tmp_git_repo, "w.txt", b"1", "c1")
     c2 = commit_file(tmp_git_repo, "w.txt", b"2", "c2")
     git(tmp_git_repo, "checkout", "-b", "side", c1)

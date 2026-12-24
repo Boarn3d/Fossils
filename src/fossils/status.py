@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fossils import __version__
-from fossils.git import Config, ConfigError, FossilsError, Repo, redact_url
+from fossils.config import Config
+from fossils.git import ConfigError, FossilsError, Repo, redact_url
 from fossils.records import RECORDS_REF
 from fossils.signing import derive_public_key, public_key_fingerprint, resolve_signing_key_path
 from fossils.stamp import list_pending_ids
@@ -43,6 +44,8 @@ class StatusReport:
     in_repo: bool
     tools: tuple[ToolStatus, ...]
     repo_root: Path | None = None
+    config_path: Path | None = None
+    config_exists: bool = False
     config: Config | None = None
     signing_key_exists: bool = False
     signing_key_fingerprint: str | None = None
@@ -144,6 +147,7 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
     except ConfigError:
         return StatusReport(in_repo=False, tools=_probe_tools())
 
+    cfg_path = Config.path_for(repo)
     config = Config.from_repo(repo)
     tools = _probe_tools(age_bin=config.age_bin, ots_bin=config.ots_bin)
     ssh_ok = any(t.name == "ssh-keygen" and t.available for t in tools)
@@ -165,17 +169,24 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
             + list(config.trusted_fingerprints)
         )
     )
+    work_sync = (
+        _compute_sync_state(repo, f"refs/heads/{config.work_branch}", REMOTE_WORK_REF)
+        if config.work_branch is not None
+        else None
+    )
     return StatusReport(
         in_repo=True,
         tools=tools,
         repo_root=repo.toplevel,
+        config_path=cfg_path,
+        config_exists=cfg_path.is_file(),
         config=config,
         signing_key_exists=signing_key_exists,
         signing_key_fingerprint=signing_key_fp,
         effective_trusted_fingerprints=tuple(effective_trusted),
         proof_count=_count_formal_proofs(repo),
         pending_ids=list_pending_ids(repo),
-        work_sync=_compute_sync_state(repo, f"refs/heads/{config.work_branch}", REMOTE_WORK_REF),
+        work_sync=work_sync,
         records_sync=_compute_sync_state(repo, RECORDS_REF, REMOTE_RECORDS_REF),
     )
 
@@ -212,31 +223,43 @@ def format_status(report: StatusReport) -> str:
         return "\n".join(lines)
 
     cfg = report.config
+    cfg_label = (
+        str(report.config_path)
+        if report.config_exists
+        else f"{report.config_path} (not initialized; run `fossils config init`)"
+    )
     lines.extend(
         [
             f"Repository: {report.repo_root}",
-            f"  workBranch: {cfg.work_branch}",
+            f"  config:     {cfg_label}",
+            f"  workBranch: {cfg.work_branch or '(not configured)'}",
             f"  remote:     {redact_url(cfg.remote) if cfg.remote else '(not configured)'}",
+            f"  publish:    {redact_url(cfg.publish_remote) if cfg.publish_remote else '(not configured)'}",
             "",
             "Trust:",
         ]
     )
     if cfg.signing_key is None:
-        lines.append("  signingKey: (not configured)")
+        lines.append("  signing_key: (not configured)")
     elif not report.signing_key_exists:
-        lines.append(f"  signingKey: {cfg.signing_key} (missing)")
+        lines.append(f"  signing_key: {cfg.signing_key} (missing)")
     elif report.signing_key_fingerprint is not None:
-        lines.append(f"  signingKey: {cfg.signing_key} ({report.signing_key_fingerprint})")
+        lines.append(f"  signing_key: {cfg.signing_key} ({report.signing_key_fingerprint})")
     else:
-        lines.append(f"  signingKey: {cfg.signing_key} (exists, fingerprint unavailable)")
+        lines.append(f"  signing_key: {cfg.signing_key} (exists, fingerprint unavailable)")
 
     if cfg.trusted_fingerprints:
-        lines.append("  trustedFingerprint:")
+        lines.append("  trusted_fingerprints:")
         lines.extend(f"    - {fp}" for fp in cfg.trusted_fingerprints)
     else:
-        lines.append("  trustedFingerprint: (none)")
+        lines.append("  trusted_fingerprints: (none)")
     lines.append(f"  total trusted fingerprints: {len(report.effective_trusted_fingerprints)}")
 
+    work_sync_line = (
+        f"  work ({cfg.work_branch} vs remote/work):       {_format_sync(report.work_sync)}"
+        if report.work_sync is not None and cfg.work_branch is not None
+        else "  work:                                (work_branch not configured)"
+    )
     lines.extend(
         [
             "",
@@ -246,7 +269,7 @@ def format_status(report: StatusReport) -> str:
             *(f"    - {req_id}" for req_id in report.pending_ids),
             "",
             "Sync:",
-            f"  work ({cfg.work_branch} vs remote/work):       {_format_sync(report.work_sync)}",  # type: ignore[arg-type]
+            work_sync_line,
             f"  records (records vs remote/records): {_format_sync(report.records_sync)}",  # type: ignore[arg-type]
         ]
     )

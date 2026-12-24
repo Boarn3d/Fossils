@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from fossils.git import Config, ConfigError, FossilsError, Repo, VerificationError
+from fossils.config import Config
+from fossils.git import ConfigError, FossilsError, Repo, VerificationError
 
 SIGNATURE_NAMESPACE = "fossils-v1"
 _KEY_TYPE = b"ssh-ed25519"
@@ -98,7 +99,7 @@ def public_key_fingerprint(author_pub: bytes) -> str:
 
 
 def resolve_signing_key_path(repo: Repo, signing_key: str) -> Path:
-    """Resolve `fossils.signingKey` relative to the repository root if not absolute."""
+    """Resolve `[keys].signing_key` relative to the repository root if not absolute."""
     candidate = Path(signing_key).expanduser()
     return candidate if candidate.is_absolute() else (repo.toplevel / candidate)
 
@@ -155,8 +156,8 @@ def trusted_fingerprint_set(
         trusted.add(public_key_fingerprint(author_pub))
     if require_non_empty and not trusted:
         raise ConfigError(
-            "no trusted fingerprints configured (set fossils.signingKey or "
-            "fossils.trustedFingerprint)"
+            "no trusted fingerprints configured (set [keys].signing_key or "
+            "[keys].trusted_fingerprints in .git/fossils/config.toml)"
         )
     return frozenset(trusted)
 

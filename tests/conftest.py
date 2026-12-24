@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
+from fossils.config import Config
 from fossils.dirhash import format_h1, hash_tree
 from fossils.git import FossilsError, Repo, VerificationError
 from fossils.ots import OtsBackend, OtsResult, PendingOtsError
@@ -287,6 +289,43 @@ def init_repo(path: Path, *, object_format: str = "sha1") -> Path:
     git(path, "config", "user.name", "Author")
     git(path, "config", "user.email", "author@example.com")
     return path
+
+
+def write_config(
+    repo_dir: Path,
+    *,
+    signing_key: str | Path | None = None,
+    trusted_fingerprints: Sequence[str] = (),
+    age_identities: Sequence[str | Path] = (),
+    age_recipients: Sequence[str] = (),
+    work_branch: str | None = None,
+    remote: str | Path | None = None,
+    remote_branch: str | None = None,
+    chunk_size_mib: int | None = None,
+    publish_remote: str | Path | None = None,
+    publish_branch: str | None = None,
+    ots_bin: str = "ots",
+    age_bin: str = "age",
+) -> Path:
+    """Serialize a `Config` instance via `Config.to_toml()` into `.git/fossils/config.toml`."""
+    cfg = Config(
+        work_branch=work_branch,
+        signing_key=str(signing_key) if signing_key is not None else None,
+        trusted_fingerprints=tuple(trusted_fingerprints),
+        remote=str(remote) if remote is not None else None,
+        remote_branch=remote_branch,
+        age_recipients=tuple(age_recipients),
+        age_identities=tuple(str(p) for p in age_identities),
+        chunk_size_mib=32 if chunk_size_mib is None else chunk_size_mib,
+        publish_remote=str(publish_remote) if publish_remote is not None else None,
+        publish_branch=publish_branch,
+        ots_bin=ots_bin,
+        age_bin=age_bin,
+    )
+    cfg_path = Config.path_for(Repo.open(repo_dir))
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(cfg.to_toml(), encoding="utf-8")
+    return cfg_path
 
 
 def commit_files(repo_dir: Path, files: dict[str, bytes], msg: str = "commit") -> str:

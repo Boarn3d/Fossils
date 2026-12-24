@@ -8,9 +8,9 @@ import re
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
+from fossils.config import Config
 from fossils.dirhash import digest_hex, hash_tree
 from fossils.git import (
-    Config,
     ConfigError,
     ConflictError,
     FossilsError,

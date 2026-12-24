@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
+import shlex
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from fossils import __version__
+from fossils.config import Config, annotate_blank_config
 from fossils.export import export_proof, verify_proof_dir
-from fossils.git import Config, ConfigError, FossilsError, Repo, redact_url
+from fossils.git import ConfigError, FossilsError, Repo, redact_url
 from fossils.ots import CliOtsBackend
 from fossils.publish import publish_proofs
 from fossils.signing import trusted_fingerprint_set
@@ -29,6 +34,18 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "status",
         help="Show tool availability, trust configuration, records, pending items, and sync state.",
+    )
+
+    cfg_p = subparsers.add_parser(
+        "config",
+        help="Inspect, initialize, or edit .git/fossils/config.toml.",
+    )
+    cfg_p.add_argument(
+        "action",
+        nargs="?",
+        choices=("init", "edit", "path"),
+        default=None,
+        help="Optional action: init (create template), edit (open in $EDITOR and validate), path.",
     )
 
     stamp_p = subparsers.add_parser(
@@ -63,7 +80,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "remote",
         nargs="?",
         default=None,
-        help="Optional remote name or URL (defaults to fossils.remote).",
+        help="Optional remote name or URL (defaults to [sync].remote).",
     )
 
     pub_p = subparsers.add_parser(
@@ -78,7 +95,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     pub_p.add_argument("--all", dest="publish_all", action="store_true", help="Publish all proofs")
     pub_p.add_argument("--remote", default=None, help="Target Git remote name or URL")
-    pub_p.add_argument("--branch", default=None, help="Target public branch (default proofs)")
+    pub_p.add_argument("--branch", default=None, help="Target public branch")
 
     export_p = subparsers.add_parser(
         "export",
@@ -116,6 +133,113 @@ def _format_stamp_report(report: StampReport) -> str:
             + ", ".join(report.pending_remaining)
         )
     return "\n".join(lines) if lines else "no pending requests to update"
+
+
+def _format_config(cfg_path: Path, cfg: Config) -> str:
+    def _opt(val: str | None) -> str:
+        return val if val is not None else "(not set)"
+
+    def _opt_list(vals: tuple[str, ...]) -> str:
+        return ", ".join(vals) if vals else "(none)"
+
+    return "\n".join(
+        [
+            f"Config: {cfg_path}",
+            "[keys]",
+            f"  signing_key          = {_opt(cfg.signing_key)}",
+            f"  trusted_fingerprints = {_opt_list(cfg.trusted_fingerprints)}",
+            f"  age_identities       = {_opt_list(cfg.age_identities)}",
+            f"  age_recipients       = {_opt_list(cfg.age_recipients)}",
+            "[sync]",
+            f"  work_branch          = {_opt(cfg.work_branch)}",
+            f"  remote               = {redact_url(cfg.remote) if cfg.remote else '(not set)'}",
+            f"  remote_branch        = {_opt(cfg.remote_branch)}",
+            f"  chunk_size_mib       = {cfg.chunk_size_mib}",
+            "[publish]",
+            f"  remote               = {redact_url(cfg.publish_remote) if cfg.publish_remote else '(not set)'}",
+            f"  branch               = {_opt(cfg.publish_branch)}",
+            "[tools]",
+            f"  ots_bin              = {cfg.ots_bin}",
+            f"  age_bin              = {cfg.age_bin}",
+        ]
+    )
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    repo = Repo.open()
+    cfg_path = Config.path_for(repo)
+
+    if args.action == "path":
+        print(cfg_path)
+        return 0
+
+    if args.action == "init":
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with cfg_path.open("x", encoding="utf-8") as handle:
+                handle.write(annotate_blank_config(Config.blank().to_toml()))
+        except FileExistsError as exc:
+            raise ConfigError(f"config already exists: {cfg_path}") from exc
+        print(
+            f"created {cfg_path}\n"
+            "edit it to choose your keys and remotes, then run `fossils config` to verify."
+        )
+        return 0
+
+    if args.action == "edit":
+        if cfg_path.is_symlink():
+            raise ConfigError(f"refusing to edit symlink config: {cfg_path}")
+        raw_editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        try:
+            editor_cmd = shlex.split(raw_editor)
+        except ValueError as exc:
+            raise ConfigError(f"invalid VISUAL/EDITOR command: {exc}") from exc
+        if not editor_cmd:
+            raise ConfigError("VISUAL/EDITOR is empty")
+
+        initial_text = (
+            cfg_path.read_text(encoding="utf-8")
+            if cfg_path.exists()
+            else annotate_blank_config(Config.blank().to_toml())
+        )
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                prefix=".tmp-config-",
+                suffix=".toml",
+                dir=cfg_path.parent,
+                delete=False,
+            ) as tmp:
+                tmp.write(initial_text)
+                tmp_path = Path(tmp.name)
+            try:
+                proc = subprocess.run([*editor_cmd, str(tmp_path)], check=False)
+            except FileNotFoundError as exc:
+                raise FossilsError(f"editor not found: {editor_cmd[0]}") from exc
+            if proc.returncode != 0:
+                raise FossilsError(f"editor exited with status {proc.returncode}")
+            cfg = Config.from_repo(repo, path=tmp_path)
+            os.replace(tmp_path, cfg_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        print(_format_config(cfg_path, cfg))
+        return 0
+
+    if not cfg_path.exists():
+        print(
+            f"config not initialized: {cfg_path}\n"
+            "run `fossils config init` to create a template."
+        )
+        return 0
+
+    cfg = Config.from_repo(repo)
+    print(_format_config(cfg_path, cfg))
+    return 0
 
 
 def _cmd_stamp(args: argparse.Namespace) -> int:
@@ -175,8 +299,8 @@ def _cmd_epull(args: argparse.Namespace) -> int:
         )
         lines.extend(f"  - {fp}" for fp in result.untrusted_fingerprints)
         lines.append(
-            "verify out-of-band, then run "
-            "`git config --local --add fossils.trustedFingerprint <fp>` and re-run `fossils epull`."
+            "verify out-of-band, then add the fingerprint to [keys].trusted_fingerprints "
+            "in .git/fossils/config.toml and re-run `fossils epull`."
         )
 
     if result.deferred_reason is not None:
@@ -237,8 +361,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
     ots_bin = "ots"
     local_trusted: frozenset[str] | None = None
+    repo = None
     with contextlib.suppress(ConfigError):
         repo = Repo.open()
+    if repo is not None:
         cfg = Config.from_repo(repo)
         ots_bin = cfg.ots_bin
         with contextlib.suppress(ConfigError):
@@ -286,6 +412,8 @@ def main(argv: list[str] | None = None) -> int:
             case "status":
                 print(format_status(collect_status()))
                 return 0
+            case "config":
+                return _cmd_config(args)
             case "stamp":
                 return _cmd_stamp(args)
             case "epush":

@@ -16,12 +16,13 @@ from conftest import (
     git as _git,
     init_repo as _init_device,
     make_fake_ots_proof,
+    write_config,
 )
 
 from fossils.cli import main
+from fossils.config import Config
 from fossils.dirhash import format_h1, hash_tree
 from fossils.git import (
-    Config,
     ConfigError,
     ConflictError,
     FossilsError,
@@ -57,11 +58,16 @@ def test_sync_without_signing_key_or_ots_never_stamped_repo(
     age_keypair: tuple[str, Path],
 ) -> None:
     """A repo that has never been stamped (no signingKey, no OTS) syncs and recovers cleanly."""
-    recipient, identity = age_keypair
+    _recipient, identity = age_keypair
 
     dev_a = _init_device(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     _commit_file(dev_a, "chapter1.md", b"Hello from device A\n", "c1")
 
     repo_a = Repo.open(dev_a)
@@ -69,9 +75,14 @@ def test_sync_without_signing_key_or_ots_never_stamped_repo(
     assert push_res.mode == "full"
     assert push_res.package_name == "base.age"
 
-    # Brand-new device B with ONLY ageIdentity configured (no signingKey / trustedFingerprint).
+    # Brand-new device B with ONLY age_identities configured (no signing_key / trusted_fingerprints).
     dev_b = _init_device(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote_branch="main",
+        age_identities=[identity],
+    )
     repo_b = Repo.open(dev_b)
     pull_res = epull(repo_b, Config.from_repo(repo_b), remote=str(bare_git_repo))
     assert pull_res.skipped_download is False
@@ -87,17 +98,21 @@ def test_multi_device_full_deltas_cache_rebuild_divergence_and_untrusted_recover
     ssh_ed25519_key: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    recipient, identity = age_keypair
+    _recipient, identity = age_keypair
     author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
     backend = FakeOtsBackend(block_height=800000, confirmed=True)
 
     # Device A setup.
     dev_a = _init_device(tmp_path / "dev_a")
     _git(dev_a, "remote", "add", "vault", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.remote", "vault")
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_a, "config", "--local", "fossils.ageIdentity", str(identity))
-    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote="vault",
+        remote_branch="main",
+        age_identities=[identity],
+    )
 
     # 1. Full push with 64 KiB chunking (tests multi-part base.age/000001.part... end-to-end).
     c1 = _commit_file(dev_a, "blob.bin", os.urandom(140 * 1024), "c1")
@@ -129,11 +144,15 @@ def test_multi_device_full_deltas_cache_rebuild_divergence_and_untrusted_recover
     r_noop = epush(repo_a, Config.from_repo(repo_a))
     assert r_noop.nothing_to_push is True
 
-    # 6. New device B WITHOUT trustedFingerprint: work is readable, records stay untrusted_pending!
+    # 6. New device B WITHOUT trusted_fingerprints: work is readable, records stay untrusted_pending!
     dev_b = _init_device(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_b, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     repo_b = Repo.open(dev_b)
 
     p_untrusted = epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
@@ -145,8 +164,15 @@ def test_multi_device_full_deltas_cache_rebuild_divergence_and_untrusted_recover
     assert repo_b.resolve_ref(RECORDS_REF) is None
     assert repo_b.resolve_ref(REMOTE_RECORDS_REF) is not None
 
-    # 7. After configuring trustedFingerprint, re-running epull skips download and merges locally!
-    _git(dev_b, "config", "--local", "--add", "fossils.trustedFingerprint", author_fp)
+    # 7. After configuring trusted_fingerprints, re-running epull skips download and merges locally!
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        trusted_fingerprints=[author_fp],
+    )
     p_trusted = epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
     assert p_trusted.skipped_download is True
     assert p_trusted.records_status == "initialized"
@@ -165,7 +191,15 @@ def test_multi_device_full_deltas_cache_rebuild_divergence_and_untrusted_recover
     assert (dev_b / "story.md").read_bytes() == b"chapter 4\n"
 
     # 9. Bidirectional divergence (including identical proof admitted independently on A and B!).
-    _git(dev_b, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(
+        dev_b,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        trusted_fingerprints=[author_fp],
+    )
     d4 = format_h1(hash_tree(repo_a, c4))
     pub = derive_public_key(ssh_ed25519_key)
     sig4 = sign_digest(d4, ssh_ed25519_key)
@@ -233,16 +267,20 @@ def test_travel_device_work_only_delta_push_and_diverged_records_blocked(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Travel laptop without Bitcoin node can push work-only deltas; diverged local proofs block."""
-    recipient, identity = age_keypair
+    _recipient, identity = age_keypair
     backend_ok = FakeOtsBackend(block_height=820000, confirmed=True)
     backend_no_node = FakeOtsBackend(no_bitcoin_node=True)
 
     # Home desktop pushes work + formal proof.
     dev_a = _init_device(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_a, "config", "--local", "fossils.ageIdentity", str(identity))
-    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     c1 = _commit_file(dev_a, "doc.md", b"v1\n", "v1")
     h1, _ = _admit_commit(dev_a, c1, ssh_ed25519_key, backend_ok, block_height=820000)
     repo_a = Repo.open(dev_a)
@@ -250,10 +288,14 @@ def test_travel_device_work_only_delta_push_and_diverged_records_blocked(
 
     # Travel laptop pulls WITHOUT Bitcoin node: work recovers, records deferred in remote/records.
     dev_b = _init_device(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_b, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
-    _git(dev_b, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(
+        dev_b,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     repo_b = Repo.open(dev_b)
 
     p_def = epull(repo_b, Config.from_repo(repo_b), ots_backend=backend_no_node)
@@ -302,21 +344,29 @@ def test_epush_deleted_cache_blocks_blind_full_and_delta_push(
     bare_git_repo: Path,
     age_keypair: tuple[str, Path],
 ) -> None:
-    recipient, identity = age_keypair
+    _recipient, identity = age_keypair
 
     dev_a = _init_device(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_a, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     _commit_file(dev_a, "ch1.md", b"ch1\n", "c1")
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
 
     # Device B pulls and pushes ch2-from-B.
     dev_b = _init_device(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_b, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     repo_b = Repo.open(dev_b)
     epull(repo_b, Config.from_repo(repo_b))
     _commit_file(dev_b, "ch2.md", b"ch2-from-B\n", "c2")
@@ -336,7 +386,7 @@ def test_epush_deleted_cache_blocks_blind_full_and_delta_push(
 
     # Device C recovers from bare remote and verifies B's ch2-from-B was NOT clobbered!
     dev_c = _init_device(tmp_path / "dev_c")
-    _git(dev_c, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(dev_c, work_branch="main", remote_branch="main", age_identities=[identity])
     repo_c = Repo.open(dev_c)
     epull(repo_c, Config.from_repo(repo_c), remote=str(bare_git_repo))
     assert (dev_c / "ch2.md").read_bytes() == b"ch2-from-B\n"
@@ -356,8 +406,13 @@ def test_epush_full_refuses_to_overwrite_non_fossils_code_branch(
     code_head = _git(code_repo, "rev-parse", "HEAD")
 
     dev_a = _init_device(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
     c_note = _commit_file(dev_a, "notes.md", b"notes\n", "n1")
     repo_a = Repo.open(dev_a)
     rec_root = ensure_records_root(repo_a)
@@ -394,8 +449,13 @@ def test_epull_corrupt_remote_records_still_recovers_readable_work(
     recipient, identity = age_keypair
 
     dev_a = _init_device(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
     _commit_file(dev_a, "novel.md", b"precious manuscript\n", "v1")
     repo_a = Repo.open(dev_a)
 
@@ -408,7 +468,7 @@ def test_epull_corrupt_remote_records_still_recovers_readable_work(
 
     # Device B pulls: records are deferred with reason, work is STILL recovered cleanly!
     dev_b = _init_device(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(dev_b, work_branch="main", remote_branch="main", age_identities=[identity])
     repo_b = Repo.open(dev_b)
 
     res = epull(repo_b, Config.from_repo(repo_b), remote=str(bare_git_repo))
@@ -427,15 +487,20 @@ def test_epull_dirty_unborn_worktree_and_failed_bundle_cleanup(
     recipient, identity = age_keypair
 
     dev_a = _init_device(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
     c1 = _commit_file(dev_a, "doc.md", b"from A\n", "c1")
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
 
     # Device B has an unborn branch AND an unsaved dirty file in worktree.
     dev_b = _init_device(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(dev_b, work_branch="main", remote_branch="main", age_identities=[identity])
     (dev_b / "unsaved.txt").write_bytes(b"do not touch\n")
     repo_b = Repo.open(dev_b)
 
@@ -459,6 +524,7 @@ def test_epull_dirty_unborn_worktree_and_failed_bundle_cleanup(
             stage,
             "base.age",
             recipients=(recipient,),
+            identities=[],
             chunk_size_bytes=64 * 1024,
             age_bin="age",
         )
@@ -473,15 +539,25 @@ def test_concurrent_epull_serialized_by_sync_lock(
     """Two concurrent epull threads in the same repo serialize cleanly via `sync.lock`."""
     recipient, identity = age_keypair
     dev_a = _init_device(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
     _commit_file(dev_a, "book.md", b"locked content\n", "c1")
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
 
     dev_b = _init_device(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     repo_b = Repo.open(dev_b)
     cfg_b = Config.from_repo(repo_b)
 
@@ -510,11 +586,15 @@ def test_git_mental_model_epush_full_force_and_epull_other_branch(
     age_keypair: tuple[str, Path],
 ) -> None:
     """`epush --full` requires FF (use `--full --force` for rewritten history); `epull` keeps HEAD."""
-    recipient, identity = age_keypair
+    _recipient, identity = age_keypair
     dev_a = _init_device(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_a, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     _commit_file(dev_a, "doc.md", b"v1\n", "v1")
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
@@ -538,8 +618,13 @@ def test_git_mental_model_epush_full_force_and_epull_other_branch(
     dev_b = _init_device(tmp_path / "dev_b")
     _git(dev_b, "checkout", "-b", "feature")
     _commit_file(dev_b, "feat.md", b"my feature\n", "feat")
-    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     repo_b = Repo.open(dev_b)
     pull_b = epull(repo_b, Config.from_repo(repo_b))
     assert pull_b.work_status == "branch_not_checked_out"
@@ -550,8 +635,13 @@ def test_git_mental_model_epush_full_force_and_epull_other_branch(
     dev_master = tmp_path / "dev_master"
     dev_master.mkdir()
     _git(dev_master, "init", "-b", "master")
-    _git(dev_master, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_master, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_master,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     repo_master = Repo.open(dev_master)
     pull_m = epull(repo_master, Config.from_repo(repo_master))
     assert pull_m.work_status == "checked_out"
@@ -566,7 +656,7 @@ def test_git_mental_model_epush_full_force_and_epull_other_branch(
     empty_commit = _git(scratch, "commit-tree", empty_tree, "-m", "empty outer tree")
     _git(scratch, "push", str(empty_bare), f"{empty_commit}:refs/heads/main")
     dev_empty = _init_device(tmp_path / "dev_empty")
-    _git(dev_empty, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(dev_empty, work_branch="main", remote_branch="main", age_identities=[identity])
     repo_empty = Repo.open(dev_empty)
     with pytest.raises(VerificationError, match="invalid outer encrypted branch layout"):
         epull(repo_empty, Config.from_repo(repo_empty), remote=str(empty_bare))
@@ -578,7 +668,7 @@ def test_switching_remote_branch_and_sha256_remote_and_git_dir_hook_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Single synced/head prevents branch-switch skew; SHA-256 remotes & GIT_DIR env work safely."""
-    recipient, identity = age_keypair
+    _recipient, identity = age_keypair
 
     # SHA-256 bare remote!
     sha256_bare = tmp_path / "remote_sha256.git"
@@ -586,9 +676,13 @@ def test_switching_remote_branch_and_sha256_remote_and_git_dir_hook_isolation(
     _git(sha256_bare, "init", "--bare", "--object-format=sha256")
 
     dev_a = _init_device(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(sha256_bare))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_a, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=sha256_bare,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     _commit_file(dev_a, "book.md", b"main-v1\n", "v1")
     repo_a = Repo.open(dev_a)
 
@@ -599,11 +693,23 @@ def test_switching_remote_branch_and_sha256_remote_and_git_dir_hook_isolation(
 
     # Push a different branch `backup` with newer content, switch back to `main`, and verify
     # epull does NOT falsely skip download on `main`!
-    _git(dev_a, "config", "--local", "fossils.remoteBranch", "backup")
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=sha256_bare,
+        remote_branch="backup",
+        age_identities=[identity],
+    )
     _commit_file(dev_a, "book.md", b"backup-v2\n", "v2")
     epush(repo_a, Config.from_repo(repo_a))
 
-    _git(dev_a, "config", "--local", "fossils.remoteBranch", "main")
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=sha256_bare,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     p_back = epull(repo_a, Config.from_repo(repo_a))
     assert p_back.skipped_download is False
     assert p_back.work_status == "ahead"
@@ -611,7 +717,91 @@ def test_switching_remote_branch_and_sha256_remote_and_git_dir_hook_isolation(
     # Fresh device B recovers cleanly from the SHA-256 bare remote!
     monkeypatch.undo()
     dev_b = _init_device(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(dev_b, work_branch="main", remote_branch="main", age_identities=[identity])
     repo_b = Repo.open(dev_b)
     epull(repo_b, Config.from_repo(repo_b), remote=str(sha256_bare))
     assert (dev_b / "book.md").read_bytes() == b"main-v1\n"
+
+
+def test_sync_and_publish_fail_loudly_when_branches_unconfigured(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+) -> None:
+    """Missing work_branch / remote_branch / publish.branch must raise ConfigError(2)."""
+    _, identity = age_keypair
+    dev = _init_device(tmp_path / "dev")
+    _commit_file(dev, "doc.md", b"hi\n", "c1")
+    repo = Repo.open(dev)
+
+    write_config(dev, remote=bare_git_repo, remote_branch="main", age_identities=[identity])
+    with pytest.raises(ConfigError, match="work_branch"):
+        epush(repo, Config.from_repo(repo))
+    with pytest.raises(ConfigError, match="work_branch"):
+        epull(repo, Config.from_repo(repo))
+
+    write_config(dev, work_branch="main", remote=bare_git_repo, age_identities=[identity])
+    with pytest.raises(ConfigError, match="remote_branch"):
+        epush(repo, Config.from_repo(repo))
+    with pytest.raises(ConfigError, match="remote_branch"):
+        epull(repo, Config.from_repo(repo))
+
+    from fossils.publish import publish_proofs
+
+    write_config(dev, signing_key=ssh_ed25519_key, publish_remote=bare_git_repo)
+    with pytest.raises(ConfigError, match="publish"):
+        publish_proofs(repo, Config.from_repo(repo), publish_all=True)
+
+
+def test_switching_work_branch_blocks_delta_and_recovers_after_full_push(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    """Switching work_branch to a descendant branch must block delta push and recover after --full."""
+    _recipient, identity = age_keypair
+    dev_a = _init_device(tmp_path / "dev_a")
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    _commit_file(dev_a, "doc.md", b"v1 on main\n", "v1")
+    repo_a = Repo.open(dev_a)
+    epush(repo_a, Config.from_repo(repo_a))
+
+    # Branch `new` from `main`, commit, switch work_branch = "new" -> both delta epush and epull
+    # must raise ConflictError pointing to `epush --full` (not a corrupt-bundle VerificationError).
+    _git(dev_a, "checkout", "-b", "new")
+    _commit_file(dev_a, "doc.md", b"v2 on new\n", "v2")
+    write_config(
+        dev_a,
+        work_branch="new",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    with pytest.raises(ConflictError, match="work_branch changed"):
+        epush(repo_a, Config.from_repo(repo_a))
+    with pytest.raises(ConflictError, match="work_branch changed"):
+        epull(repo_a, Config.from_repo(repo_a))
+
+    # Explicit `epush --full` rebuilds base.age for `new`, and a fresh device recovers cleanly.
+    res_full = epush(repo_a, Config.from_repo(repo_a), full=True)
+    assert res_full.mode == "full"
+
+    dev_b = _init_device(tmp_path / "dev_b")
+    write_config(
+        dev_b,
+        work_branch="new",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    repo_b = Repo.open(dev_b)
+    pull_b = epull(repo_b, Config.from_repo(repo_b))
+    assert pull_b.work_status == "checked_out"
+    assert (dev_b / "doc.md").read_bytes() == b"v2 on new\n"

@@ -19,11 +19,13 @@ from conftest import (
     commit_files,
     git,
     init_repo,
+    write_config,
 )
 
+from fossils.config import Config
 from fossils.dirhash import format_h1, hash_tree
 from fossils.export import export_proof, verify_proof_dir
-from fossils.git import Config, ConflictError, Repo
+from fossils.git import ConflictError, Repo
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF, load_proofs_subtree, load_records_map
 from fossils.signing import derive_public_key, public_key_fingerprint
@@ -43,17 +45,19 @@ def _configure_device(
     publish_remote: Path | None = None,
     chunk_size_mib: int | None = None,
 ) -> None:
-    git(repo_dir, "config", "--local", "fossils.remote", str(remote))
-    git(repo_dir, "config", "--local", "fossils.ageRecipient", recipient)
-    git(repo_dir, "config", "--local", "fossils.ageIdentity", str(identity))
-    if signing_key is not None:
-        git(repo_dir, "config", "--local", "fossils.signingKey", str(signing_key))
-    if trusted_fp is not None:
-        git(repo_dir, "config", "--local", "fossils.trustedFingerprint", trusted_fp)
-    if publish_remote is not None:
-        git(repo_dir, "config", "--local", "fossils.publishRemote", str(publish_remote))
-    if chunk_size_mib is not None:
-        git(repo_dir, "config", "--local", "fossils.chunkSizeMiB", str(chunk_size_mib))
+    write_config(
+        repo_dir,
+        signing_key=signing_key,
+        trusted_fingerprints=(trusted_fp,) if trusted_fp is not None else (),
+        age_identities=(identity,),
+        age_recipients=(recipient,),
+        work_branch="main",
+        remote=remote,
+        remote_branch="main",
+        chunk_size_mib=chunk_size_mib,
+        publish_remote=publish_remote,
+        publish_branch="proofs" if publish_remote is not None else None,
+    )
 
 
 def _init_bare(path: Path) -> Path:
@@ -160,8 +164,14 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
     assert pull_b3.records_status == "untrusted_pending"
     assert pull_b3.untrusted_fingerprints == (author_fp,)
 
-    # Even if B configures trustedFingerprint, lacking a Bitcoin node keeps records safely deferred.
-    git(dev_b, "config", "--local", "fossils.trustedFingerprint", author_fp)
+    # Even if B configures trusted_fingerprints, lacking a Bitcoin node keeps records safely deferred.
+    _configure_device(
+        dev_b,
+        remote=bare_git_repo,
+        recipient=recipient,
+        identity=identity,
+        trusted_fp=author_fp,
+    )
     pull_b3b = epull(repo_b, Config.from_repo(repo_b), ots_backend=no_node)
     assert pull_b3b.skipped_download is True
     assert pull_b3b.work_status == "synced"

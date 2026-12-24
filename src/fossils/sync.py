@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fossils.age import decrypt_git_blobs_to_file, encrypt_stream_to_tree, ordered_part_items
+from fossils.config import Config
 from fossils.git import (
-    Config,
     ConfigError,
     ConflictError,
     FossilsError,
@@ -31,6 +31,7 @@ from fossils.records import RECORDS_REF, ensure_records_root, sync_pulled_record
 REMOTE_WORK_REF = "refs/fossils/remote/work"
 REMOTE_RECORDS_REF = "refs/fossils/remote/records"
 SYNCED_HEAD_REF = "refs/fossils/synced/head"
+SYNCED_WORK_BRANCH_REF = "refs/fossils/synced/work-branch"
 _TMP_WORK_REF = "refs/fossils/tmp/work"
 _TMP_RECORDS_REF = "refs/fossils/tmp/records"
 _DELTA_NAME_RE = re.compile(r"\A([0-9]{6})\.age\Z")
@@ -101,6 +102,19 @@ class _OuterCache:
         if not (self.path / "HEAD").is_file():
             return None
         return self.open(object_format=object_format).resolve_ref(SYNCED_HEAD_REF)
+
+    def synced_work_branch(self, *, object_format: str | None = None) -> str | None:
+        if not (self.path / "HEAD").is_file():
+            return None
+        outer = self.open(object_format=object_format)
+        oid = outer.resolve_ref(SYNCED_WORK_BRANCH_REF)
+        if oid is None:
+            return None
+        try:
+            data = outer.read_blobs_batch([oid], max_sizes={oid: 4096})[oid]
+            return data.decode("utf-8").strip() or None
+        except (FossilsError, UnicodeDecodeError):
+            return None
 
     @staticmethod
     def _has_readable_head(outer: Repo, commit_oid: str) -> bool:
@@ -223,6 +237,7 @@ def _create_verified_encrypted_bundle(
     pkg_name: str,
     *,
     recipients: tuple[str, ...],
+    identities: list[str],
     chunk_size_bytes: int,
     age_bin: str,
 ) -> Path:
@@ -238,6 +253,7 @@ def _create_verified_encrypted_bundle(
                 dest_dir,
                 pkg_name,
                 recipients=recipients,
+                identities=identities,
                 chunk_size_bytes=chunk_size_bytes,
                 age_bin=age_bin,
             )
@@ -246,9 +262,18 @@ def _create_verified_encrypted_bundle(
     return dest_dir / pkg_name
 
 
-def _resolve_identity_paths(repo: WorkRepo, identities: tuple[str, ...]) -> list[str]:
+def _resolve_identity_paths(
+    repo: WorkRepo,
+    identities: tuple[str, ...],
+    *,
+    require_non_empty: bool = True,
+) -> list[str]:
     if not identities:
-        raise ConfigError("fossils.ageIdentity is not configured")
+        if require_non_empty:
+            raise ConfigError(
+                "[keys].age_identities is not configured (edit .git/fossils/config.toml)"
+            )
+        return []
     resolved: list[str] = []
     for raw in identities:
         path = Path(raw).expanduser()
@@ -285,15 +310,26 @@ def epush(
         raise ConfigError("--full and --delta are mutually exclusive")
     if force and not full:
         raise ConfigError("--force requires --full")
+    if not config.work_branch:
+        raise ConfigError("[sync].work_branch is not configured (edit .git/fossils/config.toml)")
     if not config.remote:
-        raise ConfigError("fossils.remote is not configured")
-    if not config.age_recipients:
-        raise ConfigError("fossils.ageRecipient is not configured")
+        raise ConfigError("[sync].remote is not configured (edit .git/fossils/config.toml)")
+    if not config.remote_branch:
+        raise ConfigError("[sync].remote_branch is not configured (edit .git/fossils/config.toml)")
+    identity_paths = _resolve_identity_paths(repo, config.age_identities, require_non_empty=False)
+    if not identity_paths and not config.age_recipients:
+        raise ConfigError(
+            "configure [keys].age_identities or [keys].age_recipients in .git/fossils/config.toml"
+        )
 
     with repo.lock("sync.lock"):
         return _epush_locked(
             repo,
             config,
+            work_branch=config.work_branch,
+            remote=config.remote,
+            remote_branch=config.remote_branch,
+            identity_paths=identity_paths,
             full=full,
             delta=delta,
             force=force,
@@ -305,25 +341,29 @@ def _epush_locked(
     repo: WorkRepo,
     config: Config,
     *,
+    work_branch: str,
+    remote: str,
+    remote_branch: str,
+    identity_paths: list[str],
     full: bool,
     delta: bool,
     force: bool,
     chunk_size_bytes: int | None,
 ) -> PushResult:
-    work_ref = f"refs/heads/{config.work_branch}"
+    work_ref = f"refs/heads/{work_branch}"
     local_work = repo.resolve_commit(work_ref)
     if local_work is None:
-        raise ConfigError(f"work branch {config.work_branch!r} has no commits")
+        raise ConfigError(f"work branch {work_branch!r} has no commits")
 
     remote_work = repo.resolve_ref(REMOTE_WORK_REF)
     remote_records = repo.resolve_ref(REMOTE_RECORDS_REF)
-    remote_url = repo.resolve_sync_remote_url(config.remote or "")
-    remote_branch = config.remote_branch
+    remote_url = repo.resolve_sync_remote_url(remote)
     outer_head = ls_remote_head(remote_url, remote_branch)
     remote_fmt = detect_remote_object_format(remote_url, outer_head)
 
     cache = _OuterCache(repo)
     synced_oid = cache.synced_head(object_format=remote_fmt)
+    synced_work_branch = cache.synced_work_branch(object_format=remote_fmt)
 
     records_untouched = False
     local_records: str | None
@@ -343,6 +383,11 @@ def _epush_locked(
             remote_records, local_records
         )
         mode = "full" if full else "delta"
+        if mode == "delta" and synced_work_branch != work_branch:
+            raise ConflictError(
+                f"work_branch changed ({synced_work_branch!r} -> {work_branch!r}); "
+                "run epush --full to rebuild base.age for the new branch"
+            )
         if mode == "full":
             if not records_contains_remote:
                 raise ConflictError(
@@ -427,6 +472,7 @@ def _epush_locked(
             Path(tmpdir),
             pkg_name,
             recipients=config.age_recipients,
+            identities=identity_paths,
             chunk_size_bytes=eff_chunk_bytes,
             age_bin=config.age_bin,
         )
@@ -468,10 +514,12 @@ def _epush_locked(
             (REMOTE_RECORDS_REF, new_remote_records, remote_records),
         ]
     )
+    wb_blob = outer_repo.hash_object_write(work_branch.encode("utf-8"))
     outer_repo.update_refs_atomic(
         [
             (f"refs/fossils/outer/{remote_branch}", new_outer_oid, ""),
             (SYNCED_HEAD_REF, new_outer_oid, ""),
+            (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
         ]
     )
     if mode == "full":
@@ -487,20 +535,19 @@ def _epush_locked(
     )
 
 
-def _update_pulled_work(repo: WorkRepo, config: Config, remote_work: str) -> str:
-    work_ref = f"refs/heads/{config.work_branch}"
+def _update_pulled_work(repo: WorkRepo, work_branch: str, remote_work: str) -> str:
+    work_ref = f"refs/heads/{work_branch}"
     local_work = repo.resolve_commit(work_ref)
     current_ref = repo.current_branch_ref()
 
     if local_work is None:
-        # Allow initial checkout on ANY clean unborn repository (e.g. `git init -b master`
-        # with default `workBranch=main`), while never yanking HEAD off an active branch
-        # that already has commits.
+        # Allow initial checkout on ANY clean unborn repository while never yanking HEAD
+        # off an active branch that already has commits.
         if repo.resolve_commit("HEAD") is not None:
             return "branch_not_checked_out"
         if not repo.is_worktree_clean():
             return "dirty_skipped"
-        repo.checkout_branch(config.work_branch, remote_work)
+        repo.checkout_branch(work_branch, remote_work)
         return "checked_out"
     if local_work == remote_work:
         return "synced"
@@ -522,16 +569,22 @@ def epull(
     ots_backend: object | None = None,
 ) -> PullResult:
     """Download, decrypt, verify, and merge encrypted work + formal records from remote."""
+    if not config.work_branch:
+        raise ConfigError("[sync].work_branch is not configured (edit .git/fossils/config.toml)")
     target_remote = remote if remote is not None else config.remote
     if not target_remote:
-        raise ConfigError("no remote specified and fossils.remote is not configured")
+        raise ConfigError("no remote specified and [sync].remote is not configured")
+    if not config.remote_branch:
+        raise ConfigError("[sync].remote_branch is not configured (edit .git/fossils/config.toml)")
     identity_paths = _resolve_identity_paths(repo, config.age_identities)
 
     with repo.lock("sync.lock"):
         return _epull_locked(
             repo,
             config,
+            work_branch=config.work_branch,
             target_remote=target_remote,
+            remote_branch=config.remote_branch,
             identity_paths=identity_paths,
             ots_backend=ots_backend,
         )
@@ -541,13 +594,14 @@ def _epull_locked(
     repo: WorkRepo,
     config: Config,
     *,
+    work_branch: str,
     target_remote: str,
+    remote_branch: str,
     identity_paths: list[str],
     ots_backend: object | None,
 ) -> PullResult:
     remote_url = repo.resolve_sync_remote_url(target_remote)
-    remote_branch = config.remote_branch
-    work_ref = f"refs/heads/{config.work_branch}"
+    work_ref = f"refs/heads/{work_branch}"
     allowed_refs = {work_ref, RECORDS_REF}
 
     outer_head = ls_remote_head(remote_url, remote_branch)
@@ -561,18 +615,35 @@ def _epull_locked(
     cur_remote_records = repo.resolve_ref(REMOTE_RECORDS_REF)
     cache = _OuterCache(repo)
     synced_oid = cache.synced_head(object_format=remote_fmt)
+    synced_work_branch = cache.synced_work_branch(object_format=remote_fmt)
+
+    if (
+        synced_oid == outer_head
+        and synced_work_branch is not None
+        and synced_work_branch != work_branch
+    ):
+        raise ConflictError(
+            f"work_branch changed ({synced_work_branch!r} -> {work_branch!r}); "
+            "run epush --full to rebuild base.age for the new branch"
+        )
 
     skipped_download = False
-    if synced_oid == outer_head and cur_remote_work is not None and cur_remote_records is not None:
+    if (
+        synced_oid == outer_head
+        and synced_work_branch == work_branch
+        and cur_remote_work is not None
+        and cur_remote_records is not None
+    ):
         skipped_download = True
     else:
         outer_repo = cache.fetch_head(remote_url, remote_branch, outer_head)
         new_layout = _parse_outer_layout(outer_repo, outer_head)
 
-        # Replay only tail deltas when `synced_oid` shares the exact same base and delta prefix.
+        # Replay only tail deltas when `synced_oid` shares the exact same base, branch, and delta prefix.
         replay_entries: list[tuple[str, TreeEntry]] | None = None
         if (
             synced_oid is not None
+            and synced_work_branch == work_branch
             and cur_remote_work is not None
             and cur_remote_records is not None
             and outer_repo.resolve_commit(synced_oid) is not None
@@ -656,7 +727,13 @@ def _epull_locked(
                 _cleanup_tmp_refs(repo)
                 raise
 
-        outer_repo.update_refs_atomic([(SYNCED_HEAD_REF, outer_head, "")])
+        wb_blob = outer_repo.hash_object_write(work_branch.encode("utf-8"))
+        outer_repo.update_refs_atomic(
+            [
+                (SYNCED_HEAD_REF, outer_head, ""),
+                (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
+            ]
+        )
         cur_remote_work = tmp_work
         cur_remote_records = tmp_records
 
@@ -664,7 +741,7 @@ def _epull_locked(
     records_status, untrusted_fps, deferred_reason = sync_pulled_records(
         repo, config, cur_remote_records, ots_backend=ots_backend  # type: ignore[arg-type]
     )
-    work_status = _update_pulled_work(repo, config, cur_remote_work)
+    work_status = _update_pulled_work(repo, work_branch, cur_remote_work)
 
     return PullResult(
         outer_commit=outer_head,

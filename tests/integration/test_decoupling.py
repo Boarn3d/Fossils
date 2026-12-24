@@ -17,11 +17,13 @@ from conftest import (
     init_repo as _init_repo,
     make_age_keypair,
     make_fake_ots_proof,
+    write_config,
 )
 
+from fossils.config import Config
 from fossils.dirhash import digest_hex, format_h1, hash_tree
 from fossils.export import export_proof, verify_proof_dir
-from fossils.git import Config, Repo, VerificationError
+from fossils.git import Repo, VerificationError
 from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
@@ -40,7 +42,7 @@ def test_timestamp_and_standalone_export_without_age_or_remote(
 ) -> None:
     """With zero age/remote configuration, stamp + offline export + standalone verify work."""
     repo_dir = _init_repo(tmp_path / "local_only")
-    _git(repo_dir, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(repo_dir, signing_key=ssh_ed25519_key)
     _commit_files(repo_dir, {"a.md": b"A\n", "b.md": b"B"}, "v1")
 
     repo = Repo.open(repo_dir)
@@ -95,9 +97,14 @@ def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
     _git(backend2, "init", "--bare")
 
     dev_a = _init_repo(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
-    _git(dev_a, "config", "--local", "fossils.remote", str(backend1))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", rec1)
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=backend1,
+        remote_branch="main",
+        age_recipients=[rec1],
+    )
     _commit_files(dev_a, {"a.md": b"A\n", "payload.bin": os.urandom(120 * 1024)}, "v1")
 
     repo_a = Repo.open(dev_a)
@@ -109,8 +116,14 @@ def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
     epush(repo_a, Config.from_repo(repo_a), chunk_size_bytes=1024 * 1024)
 
     # Migrate to host2 with rec2 and 64 KiB chunks (clear local tracking refs/cache for fresh host).
-    _git(dev_a, "config", "--local", "fossils.remote", str(backend2))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", rec2)
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=backend2,
+        remote_branch="main",
+        age_recipients=[rec2],
+    )
     shutil.rmtree(repo_a.common_dir / "fossils" / "outer_cache.git")
     _git(dev_a, "update-ref", "-d", "refs/fossils/remote/work")
     _git(dev_a, "update-ref", "-d", "refs/fossils/remote/records")
@@ -121,8 +134,13 @@ def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
     recovered: list[tuple[bytes, ProofMaterials]] = []
     for label, host, identity in (("b1", backend1, id1), ("b2", backend2, id2)):
         dev_b = _init_repo(tmp_path / f"dev_{label}")
-        _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
-        _git(dev_b, "config", "--local", "--add", "fossils.trustedFingerprint", author_fp)
+        write_config(
+            dev_b,
+            work_branch="main",
+            remote_branch="main",
+            age_identities=[identity],
+            trusted_fingerprints=[author_fp],
+        )
         repo_b = Repo.open(dev_b)
         epull(repo_b, Config.from_repo(repo_b), remote=str(host), ots_backend=ots)
         rec_oid = repo_b.resolve_ref(RECORDS_REF)
@@ -210,7 +228,7 @@ def test_single_byte_tamper_matrix_all_six_vectors_fail(
 ) -> None:
     """Tampering work content, file path, digest.h1, author.pub, work.sig, or signed.ots fails."""
     repo_dir = _init_repo(tmp_path / "tamper_repo")
-    _git(repo_dir, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(repo_dir, signing_key=ssh_ed25519_key)
     _commit_files(repo_dir, {"a.md": b"A\n", "b.md": b"B"}, "v1")
 
     repo = Repo.open(repo_dir)

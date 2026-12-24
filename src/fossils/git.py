@@ -1,4 +1,4 @@
-"""Git repository capability hierarchy (`Repo` / `WorkRepo`), config loader, and errors."""
+"""Git repository capability hierarchy (`Repo` / `WorkRepo`), Git plumbing, and errors."""
 
 from __future__ import annotations
 
@@ -62,87 +62,6 @@ class TreeEntry:
     obj_type: str
     oid: str
     path: bytes
-
-
-@dataclass(frozen=True)
-class Config:
-    """Fossils local repository configuration (`git config --local fossils.*`)."""
-
-    work_branch: str = "main"
-    signing_key: str | None = None
-    trusted_fingerprints: tuple[str, ...] = ()
-    remote: str | None = None
-    remote_branch: str = "main"
-    age_recipients: tuple[str, ...] = ()
-    age_identities: tuple[str, ...] = ()
-    chunk_size_mib: int = 32
-    publish_remote: str | None = None
-    publish_branch: str = "proofs"
-    ots_bin: str = "ots"
-    age_bin: str = "age"
-
-    @classmethod
-    def from_repo(cls, repo: WorkRepo) -> Config:
-        """Load and validate all `fossils.*` settings from `repo`'s local Git config."""
-        work_branch = "main"
-        signing_key: str | None = None
-        trusted_fingerprints: list[str] = []
-        remote: str | None = None
-        remote_branch = "main"
-        age_recipients: list[str] = []
-        age_identities: list[str] = []
-        chunk_size_mib = 32
-        publish_remote: str | None = None
-        publish_branch = "proofs"
-        ots_bin = "ots"
-        age_bin = "age"
-
-        for key, value in repo.local_config_items():
-            if not key.startswith("fossils."):
-                continue
-            match key:
-                case "fossils.workbranch":
-                    work_branch = repo.validate_branch_name(value, "fossils.workBranch")
-                case "fossils.signingkey":
-                    signing_key = value or None
-                case "fossils.trustedfingerprint":
-                    if value:
-                        trusted_fingerprints.append(value)
-                case "fossils.remote":
-                    remote = value or None
-                case "fossils.remotebranch":
-                    remote_branch = repo.validate_branch_name(value, "fossils.remoteBranch")
-                case "fossils.agerecipient":
-                    if value:
-                        age_recipients.append(value)
-                case "fossils.ageidentity":
-                    if value:
-                        age_identities.append(value)
-                case "fossils.chunksizemib":
-                    chunk_size_mib = _parse_positive_int(value, "fossils.chunkSizeMiB")
-                case "fossils.publishremote":
-                    publish_remote = value or None
-                case "fossils.publishbranch":
-                    publish_branch = repo.validate_branch_name(value, "fossils.publishBranch")
-                case "fossils.otsbin":
-                    ots_bin = _require_non_empty(value, "fossils.otsBin")
-                case "fossils.agebin":
-                    age_bin = _require_non_empty(value, "fossils.ageBin")
-
-        return cls(
-            work_branch=work_branch,
-            signing_key=signing_key,
-            trusted_fingerprints=tuple(trusted_fingerprints),
-            remote=remote,
-            remote_branch=remote_branch,
-            age_recipients=tuple(age_recipients),
-            age_identities=tuple(age_identities),
-            chunk_size_mib=chunk_size_mib,
-            publish_remote=publish_remote,
-            publish_branch=publish_branch,
-            ots_bin=ots_bin,
-            age_bin=age_bin,
-        )
 
 
 def redact_url(text: str) -> str:
@@ -219,19 +138,6 @@ def _parse_ls_tree_output(data: bytes) -> list[TreeEntry]:
     return entries
 
 
-def _parse_positive_int(raw: str, key: str) -> int:
-    text = raw.strip()
-    if not text or not (text.isascii() and text.isdigit()) or int(text) <= 0:
-        raise ConfigError(f"{key} must be a positive integer, got {raw!r}")
-    return int(text)
-
-
-def _require_non_empty(raw: str, key: str) -> str:
-    if not raw.strip():
-        raise ConfigError(f"{key} must not be empty")
-    return raw
-
-
 def iter_blob_chunks(stream: IO[bytes], size: int, oid: str) -> Iterator[bytes]:
     """Yield exact `size` bytes from a `git cat-file --batch` blob stream in chunks."""
     remaining = size
@@ -286,7 +192,7 @@ class Repo:
 
     @classmethod
     def open(cls, cwd: Path | None = None) -> WorkRepo:
-        """Open the enclosing user working repository (replacing legacy `find_repo`)."""
+        """Open the enclosing user working repository."""
         top_proc = _run_git(["rev-parse", "--show-toplevel"], cwd=cwd, check=False)
         if top_proc.returncode != 0:
             raise ConfigError("not inside a Git repository")
@@ -432,7 +338,8 @@ class Repo:
 
     def validate_branch_name(self, branch: str, label: str) -> str:
         """Validate a Git branch name via `git check-ref-format --branch`."""
-        _require_non_empty(branch, label)
+        if not branch.strip():
+            raise ConfigError(f"{label} must not be empty")
         if branch.startswith("-") or any(c in branch for c in ("\x00", "\n", "\r", ":")):
             raise ConfigError(f"invalid branch name for {label}: {branch!r}")
         chk = self._git(["check-ref-format", "--branch", branch], check=False)
@@ -681,19 +588,6 @@ class WorkRepo(Repo):
                 yield
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-    def local_config_items(self) -> list[tuple[str, str]]:
-        """Return raw `(lowercase_key, value)` pairs from `git config --local --list -z`."""
-        proc = self._git(["config", "--local", "--list", "-z"])
-        items: list[tuple[str, str]] = []
-        for record in proc.stdout.split(b"\x00"):
-            if not record:
-                continue
-            raw_key, _, raw_val = record.partition(b"\n")
-            key = raw_key.decode("utf-8", errors="surrogateescape").lower()
-            value = raw_val.decode("utf-8", errors="surrogateescape")
-            items.append((key, value))
-        return items
 
     # -- Worktree operations --
 

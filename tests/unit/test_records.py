@@ -7,10 +7,18 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import FakeOtsBackend, admit_proof_for_test, commit_files, git, make_fake_ots_proof
+from conftest import (
+    FakeOtsBackend,
+    admit_proof_for_test,
+    commit_files,
+    git,
+    make_fake_ots_proof,
+    write_config,
+)
 
+from fossils.config import Config
 from fossils.dirhash import digest_hex, format_h1, hash_tree
-from fossils.git import Config, ConfigError, FossilsError, Repo, TreeEntry, VerificationError
+from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError
 from fossils.records import (
     PROOF_MAX_SIZES,
     RECORDS_REF,
@@ -349,7 +357,7 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     tmp_git_repo: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     c1 = commit_files(tmp_git_repo, {"novel.md": b"original draft\n"})
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
@@ -418,7 +426,7 @@ def test_concurrent_pending_cleanup_after_admission_does_not_crash(
 
     from fossils import stamp as stamp_mod
 
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     commit_files(tmp_git_repo, {"doc.md": b"race\n"})
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
@@ -461,7 +469,7 @@ def test_stamp_rejects_mismatched_companion_pub_before_calling_ots(
     pub_sibling = ssh_ed25519_key.with_name(f"{ssh_ed25519_key.name}.pub")
     orig_pub_bytes = pub_sibling.read_bytes()
 
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
@@ -504,7 +512,7 @@ def test_stamp_calls_verify_strict_once_and_isolates_corrupt_pending(
     tmp_git_repo: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     c1 = commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
@@ -596,7 +604,7 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     from fossils import records as rec_mod
     from fossils import stamp as stamp_mod
 
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     c1 = commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
@@ -653,7 +661,7 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
     tmp_git_repo: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     c1 = commit_files(tmp_git_repo, {"doc.md": b"size-cap\n"})
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)

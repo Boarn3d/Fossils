@@ -1,58 +1,59 @@
-"""Unit tests for fossils.config."""
+"""Unit tests for `.git/fossils/config.toml` loading, validation, and `fossils config` CLI."""
 
 from __future__ import annotations
 
-import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
-from conftest import git
+from conftest import write_config
 
-from fossils.git import Config, ConfigError, Repo
+from fossils.cli import main
+from fossils.config import Config, annotate_blank_config
+from fossils.git import ConfigError, Repo
 
 
-def test_load_config_defaults(tmp_git_repo: Path) -> None:
+def test_load_config_when_missing_has_no_branch_or_key_defaults(tmp_git_repo: Path) -> None:
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
     assert cfg == Config(
-        work_branch="main",
+        work_branch=None,
         signing_key=None,
         trusted_fingerprints=(),
         remote=None,
-        remote_branch="main",
+        remote_branch=None,
         age_recipients=(),
         age_identities=(),
         chunk_size_mib=32,
         publish_remote=None,
-        publish_branch="proofs",
+        publish_branch=None,
         ots_bin="ots",
         age_bin="age",
     )
 
 
-def test_load_config_single_override_and_multivalue_order(tmp_git_repo: Path) -> None:
-    git(tmp_git_repo, "config", "--local", "fossils.workBranch", "draft")
-    git(tmp_git_repo, "config", "--local", "--add", "fossils.workBranch", "release")
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", "~/.ssh/id_ed25519")
-    git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:first")
-    git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:second")
-    git(tmp_git_repo, "config", "--local", "fossils.remote", "vault")
-    git(tmp_git_repo, "config", "--local", "fossils.remoteBranch", "encrypted")
-    git(tmp_git_repo, "config", "--local", "--add", "fossils.ageRecipient", "age1aaa")
-    git(tmp_git_repo, "config", "--local", "--add", "fossils.ageRecipient", "age1bbb")
-    git(tmp_git_repo, "config", "--local", "--add", "fossils.ageIdentity", "/keys/a.key")
-    git(tmp_git_repo, "config", "--local", "--add", "fossils.ageIdentity", "/keys/b.key")
-    git(tmp_git_repo, "config", "--local", "fossils.chunkSizeMiB", "64")
-    git(tmp_git_repo, "config", "--local", "fossils.publishRemote", "public")
-    git(tmp_git_repo, "config", "--local", "fossils.publishBranch", "attestations")
-    git(tmp_git_repo, "config", "--local", "fossils.otsBin", "/opt/bin/ots")
-    git(tmp_git_repo, "config", "--local", "fossils.ageBin", "/opt/bin/age")
+def test_load_config_full_toml_and_list_order(tmp_git_repo: Path) -> None:
+    write_config(
+        tmp_git_repo,
+        signing_key="/keys/fossils_ed25519",
+        trusted_fingerprints=["SHA256:first", "SHA256:second"],
+        age_identities=["/keys/a.key", "/keys/b.key"],
+        age_recipients=["age1aaa", "age1bbb"],
+        work_branch="release",
+        remote="vault",
+        remote_branch="encrypted",
+        chunk_size_mib=64,
+        publish_remote="public",
+        publish_branch="attestations",
+        ots_bin="/opt/bin/ots",
+        age_bin="/opt/bin/age",
+    )
 
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
 
     assert cfg.work_branch == "release"
-    assert cfg.signing_key == "~/.ssh/id_ed25519"
+    assert cfg.signing_key == "/keys/fossils_ed25519"
     assert cfg.trusted_fingerprints == ("SHA256:first", "SHA256:second")
     assert cfg.remote == "vault"
     assert cfg.remote_branch == "encrypted"
@@ -64,55 +65,150 @@ def test_load_config_single_override_and_multivalue_order(tmp_git_repo: Path) ->
     assert cfg.ots_bin == "/opt/bin/ots"
     assert cfg.age_bin == "/opt/bin/age"
 
+    # Bidirectional round-trip: Config -> dict/to_toml() -> from_toml() preserves every field,
+    # including DEL (U+007F) and non-ASCII characters in strings and lists.
+    assert Config.from_toml(repo, cfg.to_toml()) == cfg
+    minimal = Config(signing_key="/keys/only_sign")
+    assert Config.from_toml(repo, minimal.to_toml()) == minimal
+    tricky = Config(
+        signing_key="/keys/a\x7fb",
+        trusted_fingerprints=("SHA256:emoji-\U0001f511-\x7f",),
+    )
+    assert Config.from_toml(repo, tricky.to_toml()) == tricky
 
-def test_load_config_case_insensitive_keys(
+    # Pure blank TOML has no comments and parses to the exact same dict after comment decoration;
+    # comment anchors are value-independent (changing chunk_size_mib default keeps all hints).
+    pure_blank = Config.blank().to_toml()
+    assert "#" not in pure_blank
+    annotated = annotate_blank_config(pure_blank)
+    assert tomllib.loads(annotated) == tomllib.loads(pure_blank)
+    alt_blank = Config(
+        signing_key="", work_branch="", remote="", remote_branch="", chunk_size_mib=64
+    ).to_toml()
+    alt_annotated = annotate_blank_config(alt_blank)
+    assert "# [publish]" in alt_annotated
+    assert tomllib.loads(alt_annotated) == tomllib.loads(alt_blank)
+
+
+@pytest.mark.parametrize(
+    "bad_toml",
+    [
+        "not = [valid toml",
+        '[unknown]\nfoo = "bar"\n',
+        'top_level = "nope"\n',
+        '[keys]\nsign_key = "/typo"\n',
+        '[keys]\nsigning_key = ""\n',
+        '[keys]\ntrusted_fingerprints = "not-a-list"\n',
+        '[keys]\nage_identities = [""]\n',
+        '[keys]\nage_recipients = ["age1\\u0000bad"]\n',
+        '[tools]\nage_bin = "age\\u0000bad"\n',
+        "[sync]\nchunk_size_mib = 0\n",
+        "[sync]\nchunk_size_mib = -5\n",
+        "[sync]\nchunk_size_mib = true\n",
+        '[sync]\nchunk_size_mib = "32"\n',
+        '[sync]\nwork_branch = ""\n',
+        '[sync]\nwork_branch = "bad..branch"\n',
+        'keys = "not-a-table"\n',
+    ],
+)
+def test_load_config_rejects_invalid_toml_unknown_keys_and_types(
     tmp_git_repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    bad_toml: str,
 ) -> None:
     repo = Repo.open(tmp_git_repo)
-    raw = (
-        b"FOSSILS.WORKBRANCH\nbook\x00"
-        b"Fossils.ChunkSizeMiB\n16\x00"
-        b"fossils.TrustedFingerprint\nSHA256:one\x00"
-        b"FOSSILS.TRUSTEDFINGERPRINT\nSHA256:two\x00"
-        b"fossils.UnknownKey\nignored\x00"
-    )
-    monkeypatch.setattr(
-        "fossils.git._run_git",
-        lambda args, **_kw: subprocess.CompletedProcess(args, 0, raw, b""),
-    )
+    cfg_path = Config.path_for(repo)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(bad_toml, encoding="utf-8")
 
-    cfg = Config.from_repo(repo)
-    assert cfg.work_branch == "book"
-    assert cfg.chunk_size_mib == 16
-    assert cfg.trusted_fingerprints == ("SHA256:one", "SHA256:two")
-
-
-def test_load_config_empty_optional_and_valueless_keys(tmp_git_repo: Path) -> None:
-    config_file = tmp_git_repo / ".git" / "config"
-    with config_file.open("a", encoding="utf-8") as handle:
-        handle.write("\n[fossils]\n\tsigningKey =\n\tremote =\n\tunknownFlag\n")
-
-    repo = Repo.open(tmp_git_repo)
-    cfg = Config.from_repo(repo)
-    assert cfg.signing_key is None
-    assert cfg.remote is None
-
-
-@pytest.mark.parametrize("bad_value", ["0", "-5", "abc", "3.5", "", "²"])
-def test_load_config_invalid_chunk_size_raises(tmp_git_repo: Path, bad_value: str) -> None:
-    git(tmp_git_repo, "config", "--local", "fossils.chunkSizeMiB", bad_value)
-    repo = Repo.open(tmp_git_repo)
     with pytest.raises(ConfigError) as exc_info:
         Config.from_repo(repo)
     assert exc_info.value.exit_code == 2
 
 
-def test_load_config_empty_work_branch_raises(tmp_git_repo: Path) -> None:
-    git(tmp_git_repo, "config", "--local", "fossils.workBranch", "")
+def test_config_cli_init_path_show_and_template_unconfigured(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_git_repo)
     repo = Repo.open(tmp_git_repo)
-    with pytest.raises(ConfigError):
+    cfg_path = Config.path_for(repo)
+
+    assert main(["config", "path"]) == 0
+    assert capsys.readouterr().out.strip() == str(cfg_path)
+
+    assert main(["config"]) == 0
+    assert "not initialized" in capsys.readouterr().out
+
+    # `init` creates valid TOML with empty required values that fail validation until edited.
+    assert main(["config", "init"]) == 0
+    capsys.readouterr()
+    assert cfg_path.is_file()
+    raw = cfg_path.read_text(encoding="utf-8")
+    assert "id_ed25519" not in raw
+    assert "your-fossils-age.key" in raw
+    parsed = tomllib.loads(raw)
+    assert parsed["keys"]["signing_key"] == ""
+    assert parsed["sync"]["work_branch"] == ""
+    assert parsed["sync"]["chunk_size_mib"] == 32
+    assert parsed["tools"] == {"ots_bin": "ots", "age_bin": "age"}
+    with pytest.raises(ConfigError, match="must be a non-empty string"):
         Config.from_repo(repo)
+
+    # Re-running `init` refuses to clobber existing config.
+    assert main(["config", "init"]) == 2
+    assert "already exists" in capsys.readouterr().err
+
+    # Unedited template fails loudly on both `config` and `config edit`.
+    assert main(["config"]) == 2
+    assert "must be a non-empty string" in capsys.readouterr().err
+    monkeypatch.setenv("VISUAL", "true")
+    assert main(["config", "edit"]) == 2
+    assert "must be a non-empty string" in capsys.readouterr().err
+
+    # Once filled in, `config` and `config edit` validate and succeed.
+    write_config(tmp_git_repo, signing_key="/keys/fossils_ed25519")
+    orig_text = cfg_path.read_text(encoding="utf-8")
+    assert main(["config"]) == 0
+    out = capsys.readouterr().out
+    assert "signing_key          = /keys/fossils_ed25519" in out
+    assert "work_branch          = (not set)" in out
+
+    assert main(["config", "edit"]) == 0
+    assert "Config:" in capsys.readouterr().out
+
+    # Malformed VISUAL returns exit 2 cleanly without traceback.
+    monkeypatch.setenv("VISUAL", 'vim "')
+    assert main(["config", "edit"]) == 2
+    assert "invalid VISUAL/EDITOR" in capsys.readouterr().err
+
+    # Failed edit (non-zero exit or invalid TOML) leaves original config untouched!
+    bad_editor = tmp_git_repo.parent / "bad_editor.sh"
+    bad_editor.write_text("#!/bin/sh\necho '[keys]\nbad_key = 1' > \"$1\"\n", encoding="utf-8")
+    bad_editor.chmod(0o755)
+    monkeypatch.setenv("VISUAL", str(bad_editor))
+    assert main(["config", "edit"]) == 2
+    assert "unknown config key" in capsys.readouterr().err
+    assert cfg_path.read_text(encoding="utf-8") == orig_text
+
+    abort_editor = tmp_git_repo.parent / "abort_editor.sh"
+    abort_editor.write_text("#!/bin/sh\necho broken > \"$1\"\nexit 1\n", encoding="utf-8")
+    abort_editor.chmod(0o755)
+    monkeypatch.setenv("VISUAL", str(abort_editor))
+    assert main(["config", "edit"]) == 1
+    assert "editor exited" in capsys.readouterr().err
+    assert cfg_path.read_text(encoding="utf-8") == orig_text
+
+    # `config init` refuses a dangling symlink and never writes through into worktree.
+    cfg_path.unlink()
+    leaked_target = tmp_git_repo / "leaked.toml"
+    cfg_path.symlink_to(leaked_target)
+    assert main(["config", "init"]) == 2
+    assert "already exists" in capsys.readouterr().err
+    assert not leaked_target.exists()
+    assert main(["config", "edit"]) == 2
+    assert "symlink" in capsys.readouterr().err
+    assert not leaked_target.exists()
 
 
 def test_find_repo_outside_git_raises_config_error(tmp_path: Path) -> None:

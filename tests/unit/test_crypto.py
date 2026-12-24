@@ -219,3 +219,43 @@ def test_missing_age_binary_and_failed_encrypt_cleanup(
             chunk_size_bytes=1024,
         )
     assert list(out_dir.iterdir()) == []
+
+
+def test_encrypt_with_identities_alone_and_union_with_recipients(
+    tmp_path: Path,
+    tmp_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    _, id1 = age_keypair
+    rec2, id2 = make_age_keypair(tmp_path, "age2.key")
+    repo = Repo.open(tmp_git_repo)
+    plaintext = b"union identity + recipient payload\n" * 50
+
+    out_dir = tmp_path / "outer"
+    # 1. Identity only (no recipients needed).
+    encrypt_stream_to_tree(
+        io.BytesIO(plaintext),
+        out_dir,
+        "id-only.age",
+        identities=[str(id1)],
+        chunk_size_bytes=1024 * 1024,
+    )
+    blobs_only = _store_output_blobs(repo, out_dir / "id-only.age")
+    dec1 = tmp_path / "dec1.bin"
+    decrypt_git_blobs_to_file(repo, blobs_only, dec1, identities=[str(id1)])
+    assert dec1.read_bytes() == plaintext
+
+    # 2. Union of identity + extra recipient: both id1 and id2 decrypt.
+    encrypt_stream_to_tree(
+        io.BytesIO(plaintext),
+        out_dir,
+        "union.age",
+        identities=[str(id1)],
+        recipients=[rec2],
+        chunk_size_bytes=1024 * 1024,
+    )
+    blobs_union = _store_output_blobs(repo, out_dir / "union.age")
+    for idx, identity in enumerate((id1, id2), 2):
+        dec = tmp_path / f"dec{idx}.bin"
+        decrypt_git_blobs_to_file(repo, blobs_union, dec, identities=[str(identity)])
+        assert dec.read_bytes() == plaintext

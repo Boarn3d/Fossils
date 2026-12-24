@@ -102,22 +102,29 @@ def encrypt_stream_to_tree(
     dest_dir: Path,
     name: str,
     *,
-    recipients: Sequence[str],
+    recipients: Sequence[str] = (),
+    identities: Sequence[str] = (),
     chunk_size_bytes: int,
     age_bin: str = "age",
 ) -> None:
     """Encrypt `src_stream` with `age`, writing either a single file or `000001.part` directory."""
-    if not recipients:
-        raise ConfigError("no age recipients configured")
+    if not recipients and not identities:
+        raise ConfigError("no age identities or recipients configured")
     if chunk_size_bytes <= 0:
         raise ConfigError(f"chunk_size_bytes must be positive, got {chunk_size_bytes}")
     if not name or "/" in name or "\\" in name or name in (".", ".."):
         raise ConfigError(f"invalid encrypted output name: {name!r}")
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
     cmd = [age_bin, "-e"]
+    for raw_id in identities:
+        id_path = Path(raw_id).expanduser()
+        if not id_path.is_file():
+            raise ConfigError(f"age identity file not found: {id_path}")
+        cmd.extend(["-i", str(id_path)])
     for recipient in recipients:
         cmd.extend(["-r", recipient])
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
 
     def _feed_stream(dst: IO[bytes]) -> None:
         while chunk := src_stream.read(_IO_CHUNK):

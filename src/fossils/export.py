@@ -9,8 +9,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from fossils.config import Config
 from fossils.dirhash import digest_hex, format_h1, hash_directory
-from fossils.git import Config, ConfigError, Repo, VerificationError
+from fossils.git import ConfigError, Repo, VerificationError
 from fossils.ots import CliOtsBackend, OtsBackend
 from fossils.records import (
     PROOF_FILENAMES,

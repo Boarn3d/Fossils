@@ -9,12 +9,19 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import FakeOtsBackend, admit_proof_for_test, git as _git, make_fake_ots_proof
+from conftest import (
+    FakeOtsBackend,
+    admit_proof_for_test,
+    git as _git,
+    make_fake_ots_proof,
+    write_config,
+)
 
 from fossils.cli import main
+from fossils.config import Config
 from fossils.dirhash import digest_hex, format_h1, hash_tree
 from fossils.export import export_proof, verify_proof_dir
-from fossils.git import Config, ConfigError, Repo, VerificationError
+from fossils.git import ConfigError, Repo, VerificationError
 from fossils.records import RECORDS_REF, ProofMaterials
 from fossils.signing import (
     derive_public_key,
@@ -30,7 +37,7 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     tmp_path: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
 
     # Commit v1 with regular files and an executable 100755 script.
     (tmp_git_repo / "a.md").write_bytes(b"A\n")
@@ -175,7 +182,7 @@ def test_independent_verification_from_exported_verify_md(
     ssh_ed25519_key: Path,
 ) -> None:
     """Execute the standalone commands from exported VERIFY.md without importing fossils."""
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     (tmp_git_repo / "a.md").write_bytes(b"A\n")
     (tmp_git_repo / "b.md").write_bytes(b"B")
     _git(tmp_git_repo, "add", "-A")
@@ -244,7 +251,7 @@ def test_cli_stamp_export_verify_and_arg_validation(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     (tmp_git_repo / "a.md").write_bytes(b"A\n")
     (tmp_git_repo / "b.md").write_bytes(b"B")
     _git(tmp_git_repo, "add", "-A")
@@ -288,6 +295,12 @@ def test_cli_stamp_export_verify_and_arg_validation(
     out = capsys.readouterr().out
     assert "block 840000" in out
     assert "work:        verified" in out
+
+    # verify INSIDE a repo with a broken config.toml must fail loudly (exit 2), not silently ignore!
+    monkeypatch.chdir(tmp_git_repo)
+    Config.path_for(Repo.open(tmp_git_repo)).write_text('[keys]\nsign_key = "typo"\n', encoding="utf-8")
+    assert main(["verify", str(out_dir / "proof")]) == 2
+    assert "unknown config key" in capsys.readouterr().err
 
     # verify_proof_dir rejects symlink proof file and oversized digest.h1 (>64 bytes).
     bad_proof = tmp_path / "bad_proof"
@@ -336,8 +349,7 @@ def test_cli_stamp_update_rejects_oversized_ots_upgrade_from_shim(
     )
     shim.chmod(0o755)
 
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
-    _git(tmp_git_repo, "config", "--local", "fossils.otsBin", str(shim))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, ots_bin=str(shim))
     (tmp_git_repo / "work.txt").write_bytes(b"hello\n")
     _git(tmp_git_repo, "add", "work.txt")
     _git(tmp_git_repo, "commit", "-m", "v1")

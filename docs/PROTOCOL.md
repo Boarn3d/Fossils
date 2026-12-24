@@ -110,9 +110,9 @@ The encrypted remote branch stores only `age`-encrypted Git bundles—no plainte
    - **Full (`base.age`)**: Complete history of `<workBranch>` and `refs/fossils/records`.
    - **Delta (`delta/NNNNNN.age`)**: Incremental range `^<last_synced_tip> <local_tip>`. If local `refs/fossils/records` does not yet contain remote records (e.g. an offline travel device), a delta push uploads work commits only without touching remote records.
    - Before encrypting, Fossils verifies `git bundle list-heads` matches the exact pinned commit OIDs so concurrent branch moves cannot corrupt sync state.
-2. **`age` encryption**: The plaintext bundle is streamed through `age -e -r <recipient>...` into ciphertext bytes.
+2. **`age` encryption**: The plaintext bundle is streamed through `age -e` using all configured `[keys].age_identities` (`-i <identity>`) and `[keys].age_recipients` (`-r <recipient>`) as encryption targets.
 3. **Chunk splitting**:
-   - If the ciphertext fits within `fossils.chunkSizeMiB` (default `32` MiB), it is stored as a single Git blob (`base.age` or `delta/000001.age`).
+   - If the ciphertext fits within `[sync].chunk_size_mib` (default `32` MiB), it is stored as a single Git blob (`base.age` or `delta/000001.age`).
    - If it exceeds `chunkSizeMiB`, the raw ciphertext byte stream is sliced into fixed-size chunks inside a directory of the same name:
      ```text
      base.age/

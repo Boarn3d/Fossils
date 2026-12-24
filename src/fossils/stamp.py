@@ -11,9 +11,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from fossils.config import Config
 from fossils.dirhash import digest_hex, format_h1, hash_tree
 from fossils.git import (
-    Config,
     ConfigError,
     ConflictError,
     FossilsError,
@@ -266,7 +266,9 @@ def _stamp_locked(
         )
 
     if config.signing_key is None:
-        raise ConfigError("fossils.signingKey is not configured")
+        raise ConfigError(
+            "[keys].signing_key is not configured (edit .git/fossils/config.toml)"
+        )
     signing_key_path = resolve_signing_key_path(repo, config.signing_key)
     author_pub = derive_public_key(signing_key_path)
 

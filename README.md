@@ -18,6 +18,7 @@ Fossils builds directly on Git's content-addressed object database instead of in
 ```text
 Your local repo
 ├── refs/heads/main            Normal Git history of your work
+├── .git/fossils/config.toml   Repo-local TOML configuration (never committed or synced)
 ├── .git/fossils/pending/      In-flight OTS requests (local only; never blocks sync)
 └── refs/fossils/records       Append-only G-Set of strictly verified proofs
     ├── snapshots/h1/<H>/      Normalized snapshot tree (survives rebase/amend)
@@ -69,27 +70,54 @@ fossils verify ./evidence-v1/proof ./evidence-v1/work
 - `age` (for `epush` / `epull` encrypted sync)
 - `ots` (OpenTimestamps client, for `stamp`, `export`, and on-chain verification)
 
-## Quick Configuration (`git config --local`)
+## Configuration (`.git/fossils/config.toml`)
+
+Fossils stores per-repository settings in `.git/fossils/config.toml` (inside `.git/`, never committed, stamped, or synced). Fossils never guesses your signing key or branch names—create the template and explicitly enable only what you use:
 
 ```sh
-git config --local fossils.workBranch main
-git config --local fossils.signingKey ~/.ssh/id_ed25519
-git config --local --add fossils.trustedFingerprint "SHA256:..."
-git config --local fossils.remote vault
-git config --local fossils.remoteBranch main
-git config --local --add fossils.ageRecipient "age1..."
-git config --local --add fossils.ageIdentity ~/.config/fossils/age.key
-git config --local fossils.chunkSizeMiB 32
-git config --local fossils.publishRemote vault
-git config --local fossils.publishBranch proofs
+fossils config init   # creates an intentionally unconfigured template
+fossils config edit   # opens in $EDITOR and validates on save
+fossils config        # validates and prints effective settings
 ```
+
+Pick only the sections your workflow needs:
+
+- **Local timestamping & export only** (`stamp`, `export`):
+  ```toml
+  [keys]
+  signing_key = "/path/to/your-fossils-ed25519-key"  # fingerprint is auto-trusted
+  ```
+- **Public repo proofs branch (no encryption)** (`stamp`, `publish`):
+  ```toml
+  [keys]
+  signing_key = "/path/to/your-fossils-ed25519-key"
+
+  [publish]
+  remote = "origin"
+  branch = "proofs"
+  ```
+- **Private multi-device encrypted sync** (`stamp`, `epush`, `epull`):
+  ```toml
+  [keys]
+  signing_key = "/path/to/your-fossils-ed25519-key"
+  age_identities = ["/path/to/your-fossils-age.key"] # auto-included when encrypting
+
+  [sync]
+  work_branch = "main"
+  remote = "vault"
+  remote_branch = "main"
+  ```
+- **Third-party verification** (`fossils verify ./proof ./work`): **zero configuration required** (doesn't even need a Git repo).
+
+For multi-device signing keys, append extra fingerprints to `[keys].trusted_fingerprints`. For encrypted sync across devices, either share the same dedicated `age` key across your devices or list every other device's public key in `[keys].age_recipients` on every writing device (after adding a new recipient, run `fossils epush --full` to re-encrypt `base.age` so the new device can recover full history). Optional tuning fields live under `[sync]` (`chunk_size_mib = 32`) and `[tools]` (`ots_bin`, `age_bin`).
 
 ## Commands
 
 | Command | Description |
 | --- | --- |
 | `fossils --version` | Print Fossils version |
-| `fossils status` | Read-only offline check of tools, trusted fingerprints, formal/pending proofs, and sync state |
+| `fossils status` | Read-only offline check of tools, trust configuration, formal/pending proofs, and sync state |
+| `fossils config [init \| edit \| path]` | Inspect/validate, initialize, edit, or print the path of `.git/fossils/config.toml` |
 | `fossils stamp [<commit>]` / `fossils stamp --update` | Upgrade and admit pending OTS receipts, and optionally create a new timestamp request (default `HEAD`) |
 | `fossils epush [--full [--force] \| --delta]` | Encrypt work + formal records Git bundles with `age` and push to the encrypted remote (fast-forward by default; `--full --force` replaces rewritten work history with lease check) |
 | `fossils epull [<remote>]` | Fetch, decrypt, verify, and merge work + formal records from the encrypted remote |

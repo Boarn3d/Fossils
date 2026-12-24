@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from fossils.config import Config
 from fossils.git import (
-    Config,
     ConfigError,
     ConflictError,
     Repo,
@@ -106,7 +106,7 @@ def _guard_publish_target(repo: WorkRepo, config: Config, target_url: str, branc
     repo.validate_branch_name(branch, "publish branch")
     target_key = _normalize_url_key(target_url)
 
-    if config.remote is not None:
+    if config.remote is not None and config.remote_branch is not None:
         enc_urls = (
             repo.resolve_remote_url(config.remote, push=False),
             repo.resolve_remote_url(config.remote, push=True),
@@ -122,7 +122,9 @@ def _guard_publish_target(repo: WorkRepo, config: Config, target_url: str, branc
         _normalize_url_key(str(repo.toplevel)),
         _normalize_url_key(str(repo.common_dir)),
     }
-    if target_key in local_keys and branch == config.work_branch:
+    if target_key in local_keys and (
+        branch == config.work_branch or repo.current_branch_ref() == f"refs/heads/{branch}"
+    ):
         raise ConfigError(f"refusing to publish onto local work branch {branch!r}")
 
 
@@ -257,8 +259,14 @@ def publish_proofs(
 
     target_remote = remote if remote is not None else config.publish_remote
     if not target_remote:
-        raise ConfigError("no publish remote specified and fossils.publishRemote is not configured")
+        raise ConfigError(
+            "no publish remote specified and [publish].remote is not configured"
+        )
     target_branch = branch if branch is not None else config.publish_branch
+    if not target_branch:
+        raise ConfigError(
+            "no publish branch specified and [publish].branch is not configured"
+        )
     target_url = repo.resolve_remote_url(target_remote, push=True)
     _guard_publish_target(repo, config, target_url, target_branch)
 

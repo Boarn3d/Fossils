@@ -7,9 +7,10 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import git
+from conftest import write_config
 
-from fossils.git import Config, ConfigError, Repo, VerificationError
+from fossils.config import Config
+from fossils.git import ConfigError, Repo, VerificationError
 from fossils.signing import (
     derive_public_key,
     normalize_public_key,
@@ -156,15 +157,18 @@ def test_trusted_fingerprint_set_combines_signing_key_and_config(
     ssh_ed25519_key: Path,
 ) -> None:
     repo = Repo.open(tmp_git_repo)
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
-    git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:extra")
+    write_config(
+        tmp_git_repo,
+        signing_key=ssh_ed25519_key,
+        trusted_fingerprints=["SHA256:extra"],
+    )
 
     cfg = Config.from_repo(repo)
     expected_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
     assert trusted_fingerprint_set(repo, cfg) == frozenset({expected_fp, "SHA256:extra"})
 
-    # Missing configured signingKey must raise ConfigError.
-    git(tmp_git_repo, "config", "--local", "fossils.signingKey", "/no/such/key")
+    # Missing configured signing_key must raise ConfigError.
+    write_config(tmp_git_repo, signing_key="/no/such/key")
     with pytest.raises(ConfigError, match="signing key not found"):
         trusted_fingerprint_set(repo, Config.from_repo(repo), require_non_empty=True)
 
@@ -176,6 +180,6 @@ def test_trusted_fingerprint_set_require_non_empty(tmp_git_repo: Path) -> None:
     assert trusted_fingerprint_set(repo, cfg) == frozenset()
     with pytest.raises(
         ConfigError,
-        match=r"no trusted fingerprints configured \(set fossils\.signingKey or fossils\.trustedFingerprint\)",
+        match=r"no trusted fingerprints configured",
     ):
         trusted_fingerprint_set(repo, cfg, require_non_empty=True)

@@ -12,12 +12,13 @@ from conftest import (
     commit_file as _commit,
     git as _git,
     init_repo as _init_dev,
+    write_config,
 )
 
 from fossils.cli import main
+from fossils.config import Config
 from fossils.export import export_proof
 from fossils.git import (
-    Config,
     ConfigError,
     ConflictError,
     FossilsError,
@@ -70,8 +71,9 @@ def test_01_global_gitignore_delta_never_drops_upload(
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
 
     dev_a = _init_dev(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    write_config(
+        dev_a, work_branch="main", remote=bare_git_repo, remote_branch="main", age_recipients=[recipient]
+    )
     _commit(dev_a, "book.md", b"v1\n", "v1")
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
@@ -82,7 +84,7 @@ def test_01_global_gitignore_delta_never_drops_upload(
     assert r_delta.package_name == "delta/000001.age"
 
     dev_b = _init_dev(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(dev_b, work_branch="main", remote_branch="main", age_identities=[identity])
     repo_b = Repo.open(dev_b)
     epull(repo_b, Config.from_repo(repo_b), remote=str(bare_git_repo))
     assert (dev_b / "book.md").read_bytes() == b"v2-latest\n"
@@ -97,16 +99,18 @@ def test_02_epull_never_overwrites_gitignored_files(
     recipient, identity = age_keypair
 
     dev_a = _init_dev(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    write_config(
+        dev_a, work_branch="main", remote=bare_git_repo, remote_branch="main", age_recipients=[recipient]
+    )
     _commit(dev_a, "ch1.md", b"ch1\n", "c1")
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
 
     # Device B pulls ch1, then adds a local gitignored `memo.md`.
     dev_b = _init_dev(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_b, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[identity]
+    )
     repo_b = Repo.open(dev_b)
     epull(repo_b, Config.from_repo(repo_b))
     (dev_b / ".git" / "info" / "exclude").write_text("memo.md\n", encoding="utf-8")
@@ -121,7 +125,7 @@ def test_02_epull_never_overwrites_gitignored_files(
 
     # Also test initial checkout on brand-new device C with an ignored `memo.md`.
     dev_c = _init_dev(tmp_path / "dev_c")
-    _git(dev_c, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(dev_c, work_branch="main", remote_branch="main", age_identities=[identity])
     (dev_c / ".git" / "info" / "exclude").write_text("memo.md\n", encoding="utf-8")
     (dev_c / "memo.md").write_bytes(b"C LOCAL MEMO\n")
     repo_c = Repo.open(dev_c)
@@ -138,14 +142,15 @@ def test_03_dirty_unborn_epull_does_not_stage_deletions(
     """Finding #3: dirty unborn repo epull must skip checkout without staging `D` deletions."""
     recipient, identity = age_keypair
     dev_a = _init_dev(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    write_config(
+        dev_a, work_branch="main", remote=bare_git_repo, remote_branch="main", age_recipients=[recipient]
+    )
     c1 = _commit(dev_a, "doc.md", b"work\n", "c1")
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
 
     dev_b = _init_dev(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(dev_b, work_branch="main", remote_branch="main", age_identities=[identity])
     (dev_b / "local.txt").write_bytes(b"unsaved\n")
     repo_b = Repo.open(dev_b)
 
@@ -173,18 +178,23 @@ def test_04_missing_remote_records_ref_blocks_blind_epush(
     backend = FakeOtsBackend(block_height=805000, confirmed=True)
 
     dev_a = _init_dev(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
     c1 = _commit(dev_a, "doc.md", b"v1\n", "v1")
     _admit(dev_a, c1, ssh_ed25519_key, backend, 805000)
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
 
     dev_b = _init_dev(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_b, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_b, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[identity]
+    )
     repo_b = Repo.open(dev_b)
     epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
 
@@ -204,15 +214,19 @@ def test_05_gset_fast_forward_blocks_proof_deletion(
     ssh_ed25519_key: Path,
 ) -> None:
     """Finding #5: a fast-forward descendant records commit that drops proofs MUST be rejected."""
-    recipient, identity = age_keypair
+    _recipient, identity = age_keypair
     backend = FakeOtsBackend(block_height=806000, confirmed=True)
     author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
 
     dev_a = _init_dev(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_a, "config", "--local", "fossils.ageIdentity", str(identity))
-    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     c1 = _commit(dev_a, "doc.md", b"v1\n", "v1")
     h1 = _admit(dev_a, c1, ssh_ed25519_key, backend, 806000)
     repo_a = Repo.open(dev_a)
@@ -233,9 +247,14 @@ def test_05_gset_fast_forward_blocks_proof_deletion(
     # Also verify via full epush/epull cycle that device B refuses dropping its proof!
     epush(repo_a, Config.from_repo(repo_a))
     dev_b = _init_dev(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
-    _git(dev_b, "config", "--local", "fossils.trustedFingerprint", author_fp)
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        trusted_fingerprints=[author_fp],
+    )
     repo_b = Repo.open(dev_b)
     epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
     assert h1 in load_records_map(repo_b, repo_b.resolve_ref(RECORDS_REF) or "").proofs
@@ -269,9 +288,14 @@ def test_06_split_fetch_push_url_publish_and_sync(
     dev = _init_dev(tmp_path / "dev")
     _git(dev, "remote", "add", "split", str(fetch_bare))
     _git(dev, "remote", "set-url", "--push", "split", str(push_bare))
-    _git(dev, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
-    _git(dev, "config", "--local", "fossils.remote", "split")
-    _git(dev, "config", "--local", "fossils.ageRecipient", recipient)
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote="split",
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
     c1 = _commit(dev, "doc.md", b"hello\n", "c1")
     _admit(dev, c1, ssh_ed25519_key, backend, 807000)
 
@@ -319,7 +343,7 @@ def test_07_url_credentials_redacted_everywhere(
     assert redact_url(multi_at) == "https://***@example.com/user@org/repo.git"
 
     dev = _init_dev(tmp_path / "dev")
-    _git(dev, "config", "--local", "fossils.remote", secret_url)
+    write_config(dev, remote=secret_url)
     rendered = format_status(collect_status(dev))
     assert "ghp_SuperSecretToken123" not in rendered
     assert "https://***@example.com/org/repo.git" in rendered
@@ -357,6 +381,7 @@ def test_08_bundle_head_verification_catches_mid_epush_amend(
             stage,
             "base.age",
             recipients=(recipient,),
+            identities=[],
             chunk_size_bytes=64 * 1024,
             age_bin="age",
         )
@@ -367,11 +392,12 @@ def test_09_migrating_to_empty_remote_never_skips_push(
     bare_git_repo: Path,
     age_keypair: tuple[str, Path],
 ) -> None:
-    """Finding #9: switching fossils.remote to a brand-new empty bare repo must upload base.age."""
+    """Finding #9: switching [sync].remote to a brand-new empty bare repo must upload base.age."""
     recipient, identity = age_keypair
     dev_a = _init_dev(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    write_config(
+        dev_a, work_branch="main", remote=bare_git_repo, remote_branch="main", age_recipients=[recipient]
+    )
     _commit(dev_a, "book.md", b"migrated work\n", "c1")
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
@@ -380,7 +406,9 @@ def test_09_migrating_to_empty_remote_never_skips_push(
     new_bare = tmp_path / "new_remote.git"
     new_bare.mkdir()
     _git(new_bare, "init", "--bare", "-b", "main")
-    _git(dev_a, "config", "--local", "fossils.remote", str(new_bare))
+    write_config(
+        dev_a, work_branch="main", remote=new_bare, remote_branch="main", age_recipients=[recipient]
+    )
 
     res = epush(repo_a, Config.from_repo(repo_a))
     assert res.nothing_to_push is False
@@ -388,7 +416,7 @@ def test_09_migrating_to_empty_remote_never_skips_push(
     assert res.package_name == "base.age"
 
     dev_b = _init_dev(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(dev_b, work_branch="main", remote_branch="main", age_identities=[identity])
     repo_b = Repo.open(dev_b)
     epull(repo_b, Config.from_repo(repo_b), remote=str(new_bare))
     assert (dev_b / "book.md").read_bytes() == b"migrated work\n"
@@ -401,7 +429,7 @@ def test_10_export_atomic_replace_refuses_concurrent_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Finding #10: if export dest becomes non-empty mid-export, fail safely without overwriting."""
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     c1 = _commit(tmp_git_repo, "a.md", b"A\n", "c1")
     backend = FakeOtsBackend(block_height=808000, confirmed=True)
     _admit(tmp_git_repo, c1, ssh_ed25519_key, backend, 808000)
@@ -440,18 +468,28 @@ def test_11_missing_signing_key_still_recovers_work(
     backend = FakeOtsBackend(block_height=809000, confirmed=True)
 
     dev_a = _init_dev(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
     c1 = _commit(dev_a, "book.md", b"recoverable text\n", "c1")
     _admit(dev_a, c1, ssh_ed25519_key, backend, 809000)
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
 
     dev_b = _init_dev(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
-    _git(dev_b, "config", "--local", "fossils.signingKey", "/nonexistent/lost_key")
+    write_config(
+        dev_b,
+        signing_key="/nonexistent/lost_key",
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
 
     repo_b = Repo.open(dev_b)
     res = epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
@@ -465,7 +503,7 @@ def test_12_null_and_invalid_utf8_pending_meta_isolated(
     ssh_ed25519_key: Path,
 ) -> None:
     """Finding #12: `null` JSON or invalid UTF-8 in meta.json must not crash healthy stamps."""
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     _commit(tmp_git_repo, "doc.md", b"hello\n", "c1")
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
@@ -503,9 +541,14 @@ def test_13_sha256_git_repository_end_to_end(
     bare.mkdir()
     _git(bare, "init", "--bare", "-b", "main")
 
-    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare,
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
 
     c1 = _commit(dev_a, "a.md", b"A\n", "v1")
     assert len(c1) == 64
@@ -527,13 +570,12 @@ def test_13_sha256_git_repository_end_to_end(
     epush(repo_a, Config.from_repo(repo_a))
 
     dev_b = _init_dev(tmp_path / "sha256_b", object_format="sha256")
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
-    _git(
+    write_config(
         dev_b,
-        "config",
-        "--local",
-        "fossils.trustedFingerprint",
-        public_key_fingerprint(derive_public_key(ssh_ed25519_key)),
+        work_branch="main",
+        remote_branch="main",
+        age_identities=[identity],
+        trusted_fingerprints=[public_key_fingerprint(derive_public_key(ssh_ed25519_key))],
     )
     repo_b = Repo.open(dev_b)
     res_b = epull(
@@ -556,15 +598,19 @@ def test_15_16_17_outer_cache_incremental_verify_and_unified_pending(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Findings #15, #16, #17: bare outer cache, self-heal, incremental verify, unified pending."""
-    recipient, identity = age_keypair
+    _recipient, identity = age_keypair
     backend = FakeOtsBackend(block_height=812000, confirmed=True)
     author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
 
     dev_a = _init_dev(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_a, "config", "--local", "fossils.ageIdentity", str(identity))
-    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     c1 = _commit(dev_a, "doc.md", b"v1\n", "v1")
     _admit(dev_a, c1, ssh_ed25519_key, backend, 812000)
     repo_a = Repo.open(dev_a)
@@ -577,9 +623,14 @@ def test_15_16_17_outer_cache_incremental_verify_and_unified_pending(
     assert _git(cache_a, "rev-parse", "refs/fossils/synced/head") == push_a.outer_commit
 
     dev_b = _init_dev(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
-    _git(dev_b, "config", "--local", "fossils.trustedFingerprint", author_fp)
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        trusted_fingerprints=[author_fp],
+    )
     repo_b = Repo.open(dev_b)
     epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
     assert _outer_cache_dir(repo_b).is_dir()
@@ -628,11 +679,15 @@ def test_outer_cache_missing_loose_blob_self_heals_on_epush_and_epull(
     age_keypair: tuple[str, Path],
 ) -> None:
     """Deleting a ciphertext blob from outer_cache.git must trigger cache rebuild on sync."""
-    recipient, identity = age_keypair
+    _recipient, identity = age_keypair
     dev_a = _init_dev(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_a, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
     _commit(dev_a, "book.md", b"v1\n", "v1")
     repo_a = Repo.open(dev_a)
     res1 = epush(repo_a, Config.from_repo(repo_a))
@@ -651,7 +706,7 @@ def test_outer_cache_missing_loose_blob_self_heals_on_epush_and_epull(
 
     # Device B recovers cleanly and gets v2.
     dev_b = _init_dev(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(dev_b, work_branch="main", remote_branch="main", age_identities=[identity])
     repo_b = Repo.open(dev_b)
     epull(repo_b, Config.from_repo(repo_b), remote=str(bare_git_repo))
     assert (dev_b / "book.md").read_bytes() == b"v2\n"
@@ -670,18 +725,28 @@ def test_epull_local_records_cas_conflict_raises_conflict_error(
     author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
 
     dev_a = _init_dev(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
     c1 = _commit(dev_a, "doc.md", b"v1\n", "v1")
     _admit(dev_a, c1, ssh_ed25519_key, backend, 815000)
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
 
     dev_b = _init_dev(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
-    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
-    _git(dev_b, "config", "--local", "fossils.trustedFingerprint", author_fp)
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        trusted_fingerprints=[author_fp],
+    )
     repo_b = Repo.open(dev_b)
     epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
 
@@ -716,7 +781,7 @@ def test_epull_rejects_non_ascii_unicode_delta_filename(
     """Non-ASCII Unicode digits in outer `delta/` filenames must fail closed with VerificationError."""
     _, identity = age_keypair
     dev = _init_dev(tmp_path / "dev")
-    _git(dev, "config", "--local", "fossils.ageIdentity", str(identity))
+    write_config(dev, work_branch="main", remote_branch="main", age_identities=[identity])
     repo = Repo.open(dev)
     cfg = Config.from_repo(repo)
 

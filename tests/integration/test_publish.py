@@ -12,12 +12,13 @@ from conftest import (
     commit_file as _commit_file,
     git as _git,
     init_repo as _init_repo,
+    write_config,
 )
 
 from fossils.cli import main
+from fossils.config import Config
 from fossils.dirhash import format_h1, hash_tree
 from fossils.git import (
-    Config,
     ConfigError,
     ConflictError,
     FossilsError,
@@ -66,9 +67,14 @@ def test_publish_same_repo_branch_and_independent_archive_with_zero_leakage(
 
     _git(dev, "remote", "add", "vault", str(bare_git_repo))
     _git(dev, "remote", "add", "archive", str(archive_bare))
-    _git(dev, "config", "--local", "fossils.remote", "vault")
-    _git(dev, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote="vault",
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
 
     c1 = _commit_file(dev, "secret_novel.md", b"TOP SECRET CHAPTER ONE\n", "c1")
     c2 = _commit_file(dev, "secret_novel.md", b"TOP SECRET CHAPTER TWO\n", "c2")
@@ -173,7 +179,7 @@ def test_publish_all_preserves_remote_proofs_and_template_updates_and_immutabili
 
     # Device A publishes proof for c1; Device B has only proof for c2 and runs `--all`.
     dev_a = _init_repo(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(dev_a, signing_key=ssh_ed25519_key)
     c1 = _commit_file(dev_a, "a.md", b"work A\n", "a")
     h1, pid1 = _admit_commit(dev_a, c1, ssh_ed25519_key, backend, block_height=860001)
     repo_a = Repo.open(dev_a)
@@ -187,7 +193,7 @@ def test_publish_all_preserves_remote_proofs_and_template_updates_and_immutabili
     )
 
     dev_b = _init_repo(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(dev_b, signing_key=ssh_ed25519_key)
     c2 = _commit_file(dev_b, "b.md", b"work B\n", "b")
     h2, pid2 = _admit_commit(dev_b, c2, ssh_ed25519_key, backend, block_height=860002)
     repo_b = Repo.open(dev_b)
@@ -253,13 +259,13 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
     backend = FakeOtsBackend(confirmed=True)
 
     dev_a = _init_repo(tmp_path / "dev_a")
-    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(dev_a, signing_key=ssh_ed25519_key)
     c1 = _commit_file(dev_a, "c1.md", b"first\n", "c1")
     h1, pid1 = _admit_commit(dev_a, c1, ssh_ed25519_key, backend, block_height=870001)
     repo_a = Repo.open(dev_a)
 
     dev_b = _init_repo(tmp_path / "dev_b")
-    _git(dev_b, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(dev_b, signing_key=ssh_ed25519_key)
     c2 = _commit_file(dev_b, "c2.md", b"second\n", "c2")
     h2, pid2 = _admit_commit(dev_b, c2, ssh_ed25519_key, backend, block_height=870002)
     repo_b = Repo.open(dev_b)
@@ -346,10 +352,14 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
     _git(dev, "remote", "add", "vault", str(bare_git_repo))
     # Different alias with file:// URL pointing to the SAME encrypted bare repo!
     _git(dev, "remote", "add", "vault_alias", f"file://{bare_git_repo}/")
-    _git(dev, "config", "--local", "fossils.remote", "vault")
-    _git(dev, "config", "--local", "fossils.remoteBranch", "main")
-    _git(dev, "config", "--local", "fossils.ageRecipient", recipient)
-    _git(dev, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote="vault",
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
 
     c1 = _commit_file(dev, "work.md", b"work\n", "c1")
     h1, _pid1 = _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=880001)
@@ -379,7 +389,14 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
     assert _normalize_url_key("https://example.com/org/repo.git") == _normalize_url_key(
         "ssh://git@example.com:22/org/repo/"
     )
-    _git(dev, "config", "--local", "fossils.remote", "https://alice:tok@example.com/org/repo.git")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote="https://alice:tok@example.com/org/repo.git",
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
     for alt_url in (
         "https://example.com/org/repo.git",
         "https://example.com:443/org/repo.git",
@@ -391,19 +408,40 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
             _guard_publish_target(repo, Config.from_repo(repo), alt_url, "main")
 
     # IPv6 cross-protocol guard + malformed IPv6 URL error handling.
-    _git(dev, "config", "--local", "fossils.remote", "https://[2001:db8::1]/org/vault.git")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote="https://[2001:db8::1]/org/vault.git",
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
     with pytest.raises(ConfigError, match="encrypted sync branch"):
         _guard_publish_target(
             repo, Config.from_repo(repo), "ssh://git@[2001:db8::1]/org/vault.git", "main"
         )
     # Different custom ports on the same host must NOT false-positive.
-    _git(dev, "config", "--local", "fossils.remote", "https://example.com:8443/org/vault.git")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote="https://example.com:8443/org/vault.git",
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
     _guard_publish_target(repo, Config.from_repo(repo), "https://example.com:9443/org/vault.git", "main")
 
     for malformed in ("https://example.com:abc/org/repo.git", "https://[::1/org/repo.git"):
         with pytest.raises(ConfigError, match="invalid URL"):
             _normalize_url_key(malformed)
-    _git(dev, "config", "--local", "fossils.remote", "vault")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote="vault",
+        remote_branch="main",
+        age_recipients=[recipient],
+    )
 
     # 2. Publishing to an encrypted branch on ANOTHER remote (base.age) -> VerificationError.
     other_bare = tmp_path / "other_enc.git"
@@ -449,7 +487,16 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
     capsys.readouterr()
 
     _git(dev, "remote", "add", "pub_alias", str(pub_bare))
-    _git(dev, "config", "--local", "fossils.publishRemote", "pub_alias")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote="vault",
+        remote_branch="main",
+        age_recipients=[recipient],
+        publish_remote="pub_alias",
+        publish_branch="proofs",
+    )
     h1_b64 = format_h1(hash_tree(repo, c1)).decode("ascii").strip()
     assert main(["publish", h1_b64]) == 0
     assert "published to pub_alias (proofs @" in capsys.readouterr().out
@@ -494,7 +541,7 @@ def test_publish_merges_when_remote_advances_between_ls_remote_and_fetch(
     _git(pub_bare, "init", "--bare")
 
     dev1 = _init_repo(tmp_path / "dev1")
-    _git(dev1, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(dev1, signing_key=ssh_ed25519_key)
     c1 = _commit_file(dev1, "v.md", b"v1\n", "v1")
     h1, pid1 = _admit_commit(dev1, c1, ssh_ed25519_key, backend, block_height=890001)
     c2 = _commit_file(dev1, "v.md", b"v2\n", "v2")
@@ -587,7 +634,7 @@ def test_single_version_publish_rejects_stray_file_under_proofs_hash_dir(
     """Stray non-directory entry under local `proofs/h1/<H>/` must fail single-version publish."""
     backend = FakeOtsBackend(confirmed=True)
     dev = _init_repo(tmp_path / "dev")
-    _git(dev, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(dev, signing_key=ssh_ed25519_key)
     c1 = _commit_file(dev, "doc.md", b"hello\n", "c1")
     h1, _pid1 = _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=895000)
 
@@ -635,7 +682,7 @@ def test_publish_all_incremental_verifies_only_new_proofs(
     """Incremental `publish --all` never touches `snapshots/` and skips crypto for remote proofs."""
     backend = FakeOtsBackend(confirmed=True)
     dev = _init_repo(tmp_path / "dev")
-    _git(dev, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(dev, signing_key=ssh_ed25519_key)
 
     for i in range(1, 4):
         c = _commit_file(dev, f"v{i}.md", f"content {i}\n".encode(), f"c{i}")
@@ -735,7 +782,7 @@ def test_publish_all_rejects_tampered_local_existing_and_new_proof(
 
     backend = FakeOtsBackend(confirmed=True)
     dev = _init_repo(tmp_path / "dev")
-    _git(dev, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    write_config(dev, signing_key=ssh_ed25519_key)
 
     c1 = _commit_file(dev, "doc.md", b"v1\n", "c1")
     h1, pid1 = _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=897001)
