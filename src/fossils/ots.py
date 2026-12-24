@@ -177,27 +177,48 @@ class CliOtsBackend:
                 env=env,
             )
 
-        combined = (
-            proc.stdout.decode("utf-8", errors="replace")
-            + "\n"
-            + proc.stderr.decode("utf-8", errors="replace")
-        )
-        if proc.returncode != 0:
-            if "Pending confirmation" in combined:
-                raise PendingOtsError("OTS proof is still pending Bitcoin confirmation")
-            raise VerificationError(
-                f"ots verify failed (exit {proc.returncode}): {combined.strip()}"
+            combined = (
+                proc.stdout.decode("utf-8", errors="replace")
+                + "\n"
+                + proc.stderr.decode("utf-8", errors="replace")
             )
+            if proc.returncode != 0:
+                if "Pending confirmation" in combined:
+                    raise PendingOtsError("OTS proof is still pending Bitcoin confirmation")
+                raise VerificationError(
+                    f"ots verify failed (exit {proc.returncode}): {combined.strip()}"
+                )
 
-        matches = _VERIFY_BTC_RE.findall(combined)
-        if not matches:
-            if "Pending confirmation" in combined:
-                raise PendingOtsError("OTS proof is still pending Bitcoin confirmation")
+            matches = _VERIFY_BTC_RE.findall(combined)
+            if not matches:
+                if "Pending confirmation" in combined:
+                    raise PendingOtsError("OTS proof is still pending Bitcoin confirmation")
+                raise VerificationError(
+                    "ots verify did not report a confirmed Bitcoin block attestation: "
+                    f"{combined.strip()}"
+                )
+            verified_heights = {int(height) for height in matches}
+            min_height = min(verified_heights)
+            if min_height <= 0:
+                raise VerificationError(
+                    f"invalid Bitcoin block height in OTS verify: {min_height}"
+                )
+
+            info_proc = self._run_ots(["info", str(ots_path)], cwd=tmp_path)
+
+        info_stdout = info_proc.stdout.decode("utf-8", errors="replace")
+        info_stderr = info_proc.stderr.decode("utf-8", errors="replace")
+        if info_proc.returncode != 0:
+            detail = (info_stderr or info_stdout).strip()
+            raise VerificationError(f"ots info failed (exit {info_proc.returncode}): {detail}")
+
+        info_heights = {int(height) for height in _INFO_BTC_RE.findall(info_stdout)}
+        if not info_heights:
+            raise VerificationError("ots info reported no Bitcoin block attestations")
+        unverified_heights = sorted(info_heights - verified_heights)
+        if unverified_heights:
+            unverified_list = ", ".join(str(height) for height in unverified_heights)
             raise VerificationError(
-                "ots verify did not report a confirmed Bitcoin block attestation: "
-                f"{combined.strip()}"
+                f"OTS proof contains unverified Bitcoin block attestations: {unverified_list}"
             )
-        min_height = min(int(height) for height in matches)
-        if min_height <= 0:
-            raise VerificationError(f"invalid Bitcoin block height in OTS verify: {min_height}")
         return OtsResult(block_height=min_height)
