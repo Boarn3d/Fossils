@@ -798,23 +798,11 @@ class WorkRepo(Repo):
 
     def resolve_sync_remote_url(self, remote_or_url: str) -> str:
         """Resolve a sync remote URL, rejecting remotes with split fetch/push URLs."""
-        if not remote_or_url or any(ch in remote_or_url for ch in ("\x00", "\n", "\r")):
-            raise ConfigError(f"invalid remote target: {redact_url(remote_or_url)!r}")
-        fetch_proc = self._git(["remote", "get-url", "--", remote_or_url], check=False)
-        if fetch_proc.returncode != 0:
-            return self._normalize_local_target(remote_or_url)
-
-        fetch_url = self._normalize_local_target(
-            fetch_proc.stdout.decode("utf-8", errors="surrogateescape").strip()
-        )
-        push_proc = self._git(["remote", "get-url", "--push", "--", remote_or_url], check=False)
-        if push_proc.returncode == 0:
-            push_url = self._normalize_local_target(
-                push_proc.stdout.decode("utf-8", errors="surrogateescape").strip()
+        fetch_url = self.resolve_remote_url(remote_or_url, push=False)
+        push_url = self.resolve_remote_url(remote_or_url, push=True)
+        if push_url != fetch_url:
+            raise ConfigError(
+                f"encrypted sync remote {remote_or_url!r} has separate fetch and push URLs; "
+                "use a single URL for both"
             )
-            if push_url != fetch_url:
-                raise ConfigError(
-                    f"encrypted sync remote {remote_or_url!r} has separate fetch and push URLs; "
-                    "use a single URL for both"
-                )
         return fetch_url
