@@ -109,7 +109,7 @@ Pick only the sections your workflow needs:
   ```
 - **Third-party verification** (`fossils verify ./proof ./work`): **zero configuration required** (doesn't even need a Git repo).
 
-For multi-device signing keys, append extra fingerprints to `[keys].trusted_fingerprints`. For encrypted sync across devices, either share the same dedicated `age` key across your devices or list every other device's public key in `[keys].age_recipients` on every writing device (after adding a new recipient, run `fossils epush --full` to re-encrypt `base.age` so the new device can recover full history). Optional tuning fields live under `[sync]` (`chunk_size_mib = 32`) and `[tools]` (`ots_bin`, `age_bin`).
+For multi-device signing keys, append extra fingerprints to `[keys].trusted_fingerprints`. For encrypted sync across devices, either share the same dedicated `age` key across your devices or list every other device's public key in `[keys].age_recipients` on every writing device. Whenever you add, remove, or rotate an `age` key/recipient, run `fossils epush --full` to re-encrypt `base.age` so every intended device can independently recover from scratch (note: `epush --full` does not revoke a removed key's access to previously saved ciphertext history on the remote or in backups). Optional tuning fields live under `[sync]` (`chunk_size_mib = 32`) and `[tools]` (`ots_bin`, `age_bin`).
 
 ## Commands
 

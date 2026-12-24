@@ -1012,3 +1012,103 @@ def test_protocol_manual_recovery_script_end_to_end(
     r_256 = _run_manual_recovery(tmp_path / "rec_256", bare256, "main", "main")
     assert _git(r_256, "rev-parse", "refs/heads/main") == c256
     assert (r_256 / "note.md").read_bytes() == b"sha256 work\n"
+
+
+def test_recipient_and_key_rotation_require_full_push_for_independent_recovery(
+    tmp_path: Path,
+    bare_git_repo: Path,
+) -> None:
+    """Adding, removing, or rotating age keys blocks delta epush until --full rebuilds base.age."""
+    from conftest import make_age_keypair
+
+    rec_a, id_a = make_age_keypair(tmp_path, "a.key")
+    rec_b, id_b = make_age_keypair(tmp_path, "b.key")
+    rec_c, id_c = make_age_keypair(tmp_path, "c.key")
+
+    dev_a = _init_device(tmp_path / "dev_a")
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[id_a],
+        age_recipients=[rec_b],
+    )
+    _commit_file(dev_a, "doc.md", b"v1\n", "c1")
+    repo_a = Repo.open(dev_a)
+    epush(repo_a, Config.from_repo(repo_a))
+
+    # 1. Adding recipient C (without --full) must be rejected on delta push.
+    _commit_file(dev_a, "doc.md", b"v2\n", "c2")
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[id_a],
+        age_recipients=[rec_b, rec_c],
+    )
+    with pytest.raises(ConflictError, match="epush --full"):
+        epush(repo_a, Config.from_repo(repo_a))
+
+    # After --full, A, B, and C can each independently recover from an empty repo!
+    epush(repo_a, Config.from_repo(repo_a), full=True)
+    for label, id_path in (("a", id_a), ("b", id_b), ("c", id_c)):
+        fresh = _init_device(tmp_path / f"rec_{label}")
+        write_config(
+            fresh,
+            work_branch="main",
+            remote=bare_git_repo,
+            remote_branch="main",
+            age_identities=[id_path],
+        )
+        res = epull(Repo.open(fresh), Config.from_repo(Repo.open(fresh)))
+        assert res.work_status == "checked_out"
+        assert (fresh / "doc.md").read_bytes() == b"v2\n"
+
+    # 2. Removing recipient B also blocks delta push until --full; afterward B cannot decrypt new tip.
+    _commit_file(dev_a, "doc.md", b"v3\n", "c3")
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[id_a],
+        age_recipients=[rec_c],
+    )
+    with pytest.raises(ConflictError, match="epush --full"):
+        epush(repo_a, Config.from_repo(repo_a))
+    epush(repo_a, Config.from_repo(repo_a), full=True)
+
+    fresh_b_after = _init_device(tmp_path / "rec_b_removed")
+    write_config(
+        fresh_b_after,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[id_b],
+    )
+    with pytest.raises(VerificationError, match="age decryption failed"):
+        epull(Repo.open(fresh_b_after), Config.from_repo(Repo.open(fresh_b_after)))
+
+    # 3. Rotating key IN-PLACE at the exact same identity file path must ALSO block delta push!
+    _rec_a2, id_a2 = make_age_keypair(tmp_path, "a_new.key")
+    id_a.write_bytes(id_a2.read_bytes())
+    _commit_file(dev_a, "doc.md", b"v4\n", "c4")
+    with pytest.raises(ConflictError, match="epush --full"):
+        epush(repo_a, Config.from_repo(repo_a))
+    epush(repo_a, Config.from_repo(repo_a), full=True)
+
+    # Both rotated A (same path) and C can independently recover v4 from scratch.
+    for label, id_path in (("a2", id_a), ("c2", id_c)):
+        fresh = _init_device(tmp_path / f"rec_{label}")
+        write_config(
+            fresh,
+            work_branch="main",
+            remote=bare_git_repo,
+            remote_branch="main",
+            age_identities=[id_path],
+        )
+        assert epull(Repo.open(fresh), Config.from_repo(Repo.open(fresh))).work_status == "checked_out"
+        assert (fresh / "doc.md").read_bytes() == b"v4\n"
+    assert rec_a != _rec_a2

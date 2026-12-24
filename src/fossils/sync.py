@@ -7,6 +7,7 @@ or read local `pending/`.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import re
 import tempfile
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ REMOTE_WORK_REF = "refs/fossils/remote/work"
 REMOTE_RECORDS_REF = "refs/fossils/remote/records"
 SYNCED_HEAD_REF = "refs/fossils/synced/head"
 SYNCED_WORK_BRANCH_REF = "refs/fossils/synced/work-branch"
+SYNCED_RECIPIENTS_REF = "refs/fossils/synced/recipients"
 _TMP_WORK_REF = "refs/fossils/tmp/work"
 _TMP_RECORDS_REF = "refs/fossils/tmp/records"
 _DELTA_NAME_RE = re.compile(r"\A([0-9]{6})\.age\Z")
@@ -103,11 +105,11 @@ class _OuterCache:
             return None
         return self.open(object_format=object_format).resolve_ref(SYNCED_HEAD_REF)
 
-    def synced_work_branch(self, *, object_format: str | None = None) -> str | None:
+    def _read_small_ref_text(self, ref: str, *, object_format: str | None = None) -> str | None:
         if not (self.path / "HEAD").is_file():
             return None
         outer = self.open(object_format=object_format)
-        oid = outer.resolve_ref(SYNCED_WORK_BRANCH_REF)
+        oid = outer.resolve_ref(ref)
         if oid is None:
             return None
         try:
@@ -115,6 +117,12 @@ class _OuterCache:
             return data.decode("utf-8").strip() or None
         except (FossilsError, UnicodeDecodeError):
             return None
+
+    def synced_work_branch(self, *, object_format: str | None = None) -> str | None:
+        return self._read_small_ref_text(SYNCED_WORK_BRANCH_REF, object_format=object_format)
+
+    def synced_recipients(self, *, object_format: str | None = None) -> str | None:
+        return self._read_small_ref_text(SYNCED_RECIPIENTS_REF, object_format=object_format)
 
     @staticmethod
     def _has_readable_head(outer: Repo, commit_oid: str) -> bool:
@@ -302,6 +310,28 @@ def _create_verified_encrypted_bundle(
     return dest_dir / pkg_name
 
 
+def _encryption_targets_digest(
+    recipients: tuple[str, ...],
+    identity_paths: list[str],
+) -> str:
+    """Return a local SHA-256 digest of effective encryption recipients and identity key contents."""
+    items: set[bytes] = set()
+    for recipient in recipients:
+        items.add(b"r:" + recipient.strip().encode("utf-8"))
+    for path_str in identity_paths:
+        raw = Path(path_str).read_bytes()
+        lines = [
+            line.strip()
+            for line in raw.splitlines()
+            if line.strip() and not line.lstrip().startswith(b"#")
+        ]
+        items.add(b"i:" + hashlib.sha256(b"\n".join(lines)).digest())
+    hasher = hashlib.sha256(b"fossils-age-targets-v1\n")
+    for item in sorted(items):
+        hasher.update(str(len(item)).encode("ascii") + b"\x00" + item + b"\n")
+    return hasher.hexdigest()
+
+
 def _resolve_identity_paths(
     repo: WorkRepo,
     identities: tuple[str, ...],
@@ -409,6 +439,8 @@ def _epush_locked(
     cache = _OuterCache(repo)
     synced_oid = cache.synced_head(object_format=remote_fmt)
     synced_work_branch = cache.synced_work_branch(object_format=remote_fmt)
+    synced_recipients = cache.synced_recipients(object_format=remote_fmt)
+    targets_digest = _encryption_targets_digest(config.age_recipients, identity_paths)
 
     records_untouched = False
     local_records: str | None
@@ -432,6 +464,16 @@ def _epush_locked(
             raise ConflictError(
                 f"work_branch changed ({synced_work_branch!r} -> {work_branch!r}); "
                 "run epush --full to rebuild base.age for the new branch"
+            )
+        if (
+            mode == "delta"
+            and synced_recipients is not None
+            and synced_recipients != targets_digest
+        ):
+            raise ConflictError(
+                "age encryption recipients or identity key contents changed since the last "
+                "synced baseline; run epush --full so every current device can decrypt the "
+                "full backup chain from scratch"
             )
         if mode == "full":
             if not records_contains_remote:
@@ -562,11 +604,13 @@ def _epush_locked(
         ]
     )
     wb_blob = outer_repo.hash_object_write(work_branch.encode("utf-8"))
+    rec_blob = outer_repo.hash_object_write(targets_digest.encode("ascii"))
     outer_repo.update_refs_atomic(
         [
             (f"refs/fossils/outer/{remote_branch}", new_outer_oid, ""),
             (SYNCED_HEAD_REF, new_outer_oid, ""),
             (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
+            (SYNCED_RECIPIENTS_REF, rec_blob, ""),
         ]
     )
     if mode == "full":
@@ -663,6 +707,8 @@ def _epull_locked(
     cache = _OuterCache(repo)
     synced_oid = cache.synced_head(object_format=remote_fmt)
     synced_work_branch = cache.synced_work_branch(object_format=remote_fmt)
+    synced_recipients = cache.synced_recipients(object_format=remote_fmt)
+    targets_digest = _encryption_targets_digest(config.age_recipients, identity_paths)
 
     if (
         synced_oid == outer_head
@@ -707,6 +753,7 @@ def _epull_locked(
                         (f"delta/{e.path.decode('ascii')}", e) for e in new_layout.deltas[n_old:]
                     ]
 
+        replayed_base = replay_entries is None
         if replay_entries is not None:
             tmp_work: str | None = cur_remote_work
             tmp_records: str | None = cur_remote_records
@@ -775,12 +822,13 @@ def _epull_locked(
                 raise
 
         wb_blob = outer_repo.hash_object_write(work_branch.encode("utf-8"))
-        outer_repo.update_refs_atomic(
-            [
-                (SYNCED_HEAD_REF, outer_head, ""),
-                (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
-            ]
-        )
+        cache_updates: list[tuple[str, str | None, str | None]] = [
+            (SYNCED_HEAD_REF, outer_head, ""),
+            (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
+        ]
+        if replayed_base and (old_rec_oid := outer_repo.resolve_ref(SYNCED_RECIPIENTS_REF)) is not None:
+            cache_updates.append((SYNCED_RECIPIENTS_REF, None, old_rec_oid))
+        outer_repo.update_refs_atomic(cache_updates)
         cur_remote_work = tmp_work
         cur_remote_records = tmp_records
 
