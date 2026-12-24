@@ -24,7 +24,6 @@ from fossils.records import (
     ProofMaterials,
     build_proofs_subtree,
     compute_proof_id,
-    load_hash_proofs,
     parse_version_selector,
     read_proofs_subtree_batch,
     select_earliest_proof,
@@ -168,11 +167,10 @@ def _select_and_verify_proofs(
     h_tree = repo.resolve_ref(f"{records_oid}:proofs/h1/{h_hex}")
     if h_tree is None:
         raise VerificationError(f"no formal proof found for h1/{h_hex}")
-    pid_map = load_hash_proofs(repo, h_tree, h_hex)
 
     chosen_pid, chosen_materials, _ = select_earliest_proof(
         repo,
-        pid_map,
+        h_tree,
         h_hex,
         trusted_fps=trusted_fps,
         ots_backend=backend,

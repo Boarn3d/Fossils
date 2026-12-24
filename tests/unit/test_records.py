@@ -32,6 +32,7 @@ from fossils.records import (
     normalize_snapshot_tree,
     parse_version_selector,
     read_proofs_subtree_batch,
+    select_earliest_proof,
     validate_digest_h1,
     validate_normalized_snapshot,
     validate_records_tree,
@@ -855,3 +856,97 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     bad_remote = repo.commit_tree(bad_root, [local_oid], "untrusted remote proof")
     with pytest.raises(VerificationError, match="untrusted"):
         merge_records_commits(repo, local_oid, bad_remote, trusted_fps=trusted, ots_backend=backend)
+
+
+def test_select_earliest_proof_selection_tiebreak_and_validation(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """select_earliest_proof chooses earliest block, breaks ties by proof_id, and rejects bad trees."""
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"select-test\n"})
+    repo = Repo.open(tmp_git_repo)
+    backend = FakeOtsBackend(confirmed=True)
+
+    second_key = tmp_path / "second_ed25519"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(second_key), "-q"],
+        check=True,
+        capture_output=True,
+    )
+    trusted = frozenset(
+        {
+            public_key_fingerprint(derive_public_key(ssh_ed25519_key)),
+            public_key_fingerprint(derive_public_key(second_key)),
+        }
+    )
+
+    # 1. Earliest block height wins regardless of proof_id ordering.
+    mat_later = _make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=820010)
+    mat_earlier = _make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=820005)
+    h_hex = validate_digest_h1(mat_later.digest_h1)
+    pid_later = compute_proof_id(mat_later)
+    pid_earlier = compute_proof_id(mat_earlier)
+    h_tree = repo.mktree(
+        [
+            TreeEntry("040000", "tree", write_proof_tree(repo, mat_later), pid_later.encode("ascii")),
+            TreeEntry(
+                "040000", "tree", write_proof_tree(repo, mat_earlier), pid_earlier.encode("ascii")
+            ),
+        ]
+    )
+    chosen_pid, chosen_mat, chosen_height = select_earliest_proof(
+        repo, h_tree, h_hex, trusted_fps=trusted, ots_backend=backend, strict_ots=True
+    )
+    assert (chosen_pid, chosen_mat, chosen_height) == (pid_earlier, mat_earlier, 820005)
+
+    # 2. Equal block height breaks ties deterministically by lexicographically smallest proof_id.
+    mat_tie_a = _make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=820005)
+    mat_tie_b = _make_materials(tmp_git_repo, c1, second_key, block_height=820005)
+    pid_tie_a = compute_proof_id(mat_tie_a)
+    pid_tie_b = compute_proof_id(mat_tie_b)
+    assert pid_tie_a != pid_tie_b
+    tie_tree = repo.mktree(
+        [
+            TreeEntry("040000", "tree", write_proof_tree(repo, mat_tie_a), pid_tie_a.encode("ascii")),
+            TreeEntry("040000", "tree", write_proof_tree(repo, mat_tie_b), pid_tie_b.encode("ascii")),
+        ]
+    )
+    expected_pid, expected_mat = (
+        (pid_tie_a, mat_tie_a) if pid_tie_a < pid_tie_b else (pid_tie_b, mat_tie_b)
+    )
+    tie_pid, tie_mat, tie_height = select_earliest_proof(
+        repo, tie_tree, h_hex, trusted_fps=trusted, ots_backend=backend, strict_ots=False
+    )
+    assert (tie_pid, tie_mat, tie_height) == (expected_pid, expected_mat, 820005)
+
+    # 3. Empty proofs/h1/<H>/ tree is rejected.
+    with pytest.raises(VerificationError, match=f"proofs/h1/{h_hex}/ must contain at least one proof"):
+        select_earliest_proof(
+            repo,
+            repo.empty_tree_oid(),
+            h_hex,
+            trusted_fps=trusted,
+            ots_backend=backend,
+            strict_ots=False,
+        )
+
+    # 4. Non-directory entry under proofs/h1/<H>/ is rejected.
+    stray_blob = repo.hash_object_write(b"not a dir")
+    bad_blob_tree = repo.mktree([TreeEntry("100644", "blob", stray_blob, b"stray.txt")])
+    with pytest.raises(VerificationError, match=f"expected proof directory under proofs/h1/{h_hex}/"):
+        select_earliest_proof(
+            repo, bad_blob_tree, h_hex, trusted_fps=trusted, ots_backend=backend, strict_ots=False
+        )
+
+    # 5. Non-64-hex directory name under proofs/h1/<H>/ is rejected.
+    bad_name_tree = repo.mktree(
+        [TreeEntry("040000", "tree", write_proof_tree(repo, mat_earlier), b"not-a-hex64-name")]
+    )
+    with pytest.raises(
+        VerificationError, match=f"invalid 64-hex directory name under proofs/h1/{h_hex}/"
+    ):
+        select_earliest_proof(
+            repo, bad_name_tree, h_hex, trusted_fps=trusted, ots_backend=backend, strict_ots=False
+        )
+

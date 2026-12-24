@@ -18,7 +18,6 @@ from fossils.records import (
     PROOF_MAX_SIZES,
     RECORDS_REF,
     ProofMaterials,
-    load_hash_proofs,
     parse_version_selector,
     select_earliest_proof,
     validate_normalized_snapshot,
@@ -85,10 +84,9 @@ def export_proof(
 
     validate_normalized_snapshot(repo, snap_oid, h_hex)
     snap_entries = repo.ls_tree_recursive(snap_oid)
-    pid_map = load_hash_proofs(repo, h_proof_oid, h_hex)
     selected_pid, selected_materials, selected_height = select_earliest_proof(
         repo,
-        pid_map,
+        h_proof_oid,
         h_hex,
         trusted_fps=trusted_fps,
         ots_backend=backend,

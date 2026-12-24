@@ -233,20 +233,6 @@ def decode_hex64(raw_name: bytes, context: str) -> str:
     return name
 
 
-def load_hash_proofs(repo: Repo, h_tree_oid: str, h_hex: str) -> dict[str, str]:
-    """Parse `proofs/h1/<H>/` strictly, rejecting any non-directory or invalid entry."""
-    pid_map: dict[str, str] = {}
-    for pid_entry in repo.ls_tree(h_tree_oid):
-        if pid_entry.mode != "040000" or pid_entry.obj_type != "tree":
-            raise VerificationError(
-                f"expected proof directory under proofs/h1/{h_hex}/: {pid_entry.path!r}"
-            )
-        pid_map[decode_hex64(pid_entry.path, f"proofs/h1/{h_hex}/")] = pid_entry.oid
-    if not pid_map:
-        raise VerificationError(f"proofs/h1/{h_hex}/ must contain at least one proof")
-    return pid_map
-
-
 def _scan_proofs_subtree(
     repo: Repo,
     proofs_tree_oid: str,
@@ -483,32 +469,9 @@ def collect_records_fingerprints(repo: Repo, treeish: str) -> tuple[str, ...]:
     return tuple(fps)
 
 
-def verify_proof_tree_entry(
-    repo: Repo,
-    proof_tree_oid: str,
-    expected_h: str,
-    expected_pid: str,
-    *,
-    trusted_fps: frozenset[str],
-    ots_backend: OtsBackend,
-    strict_ots: bool,
-) -> tuple[ProofMaterials, int]:
-    """Read, verify, and check path-key integrity for a single proof tree entry."""
-    materials = read_proof_tree(repo, proof_tree_oid)
-    _, _, block_height = verify_proof_materials(
-        materials,
-        trusted_fps=trusted_fps,
-        ots_backend=ots_backend,
-        strict_ots=strict_ots,
-        expected_h=expected_h,
-        expected_pid=expected_pid,
-    )
-    return materials, block_height
-
-
 def select_earliest_proof(
     repo: Repo,
-    pid_map: dict[str, str],
+    h_tree_oid: str,
     h_hex: str,
     *,
     trusted_fps: frozenset[str],
@@ -516,16 +479,26 @@ def select_earliest_proof(
     strict_ots: bool,
 ) -> tuple[str, ProofMaterials, int]:
     """Verify all proofs for `h_hex` and return `(proof_id, materials, earliest_block_height)`."""
+    pid_map: dict[str, str] = {}
+    for pid_entry in repo.ls_tree(h_tree_oid):
+        if pid_entry.mode != "040000" or pid_entry.obj_type != "tree":
+            raise VerificationError(
+                f"expected proof directory under proofs/h1/{h_hex}/: {pid_entry.path!r}"
+            )
+        pid_map[decode_hex64(pid_entry.path, f"proofs/h1/{h_hex}/")] = pid_entry.oid
+    if not pid_map:
+        raise VerificationError(f"proofs/h1/{h_hex}/ must contain at least one proof")
+
     candidates: list[tuple[int, str, ProofMaterials]] = []
     for pid in sorted(pid_map):
-        materials, block_height = verify_proof_tree_entry(
-            repo,
-            pid_map[pid],
-            h_hex,
-            pid,
+        materials = read_proof_tree(repo, pid_map[pid])
+        _, _, block_height = verify_proof_materials(
+            materials,
             trusted_fps=trusted_fps,
             ots_backend=ots_backend,
             strict_ots=strict_ots,
+            expected_h=h_hex,
+            expected_pid=pid,
         )
         candidates.append((block_height, pid, materials))
     candidates.sort(key=lambda item: (item[0], item[1]))
