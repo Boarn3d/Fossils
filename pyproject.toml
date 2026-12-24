@@ -4,13 +4,43 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fossils"
-version = "0.1.0"
+version = "0.2.0"
 description = "A Git-native tool that timestamps private work on Bitcoin, syncs it with age encryption, and publishes verifiable proofs without exposing the work itself."
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = []
+keywords = [
+    "git",
+    "timestamp",
+    "opentimestamps",
+    "bitcoin",
+    "age",
+    "encryption",
+    "ed25519",
+    "proof-of-existence",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security :: Cryptography",
+    "Topic :: Software Development :: Version Control :: Git",
+    "Topic :: System :: Archiving :: Backup",
+]
+
+[project.urls]
+Homepage = "https://github.com/Boarn3d/Fossils"
+Repository = "https://github.com/Boarn3d/Fossils"
+Issues = "https://github.com/Boarn3d/Fossils/issues"
+Specification = "https://github.com/Boarn3d/Fossils/blob/main/docs/PROTOCOL.md"
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff"]

@@ -1,5 +1,10 @@
 # Fossils
 
+[![CI](https://github.com/Boarn3d/Fossils/actions/workflows/ci.yml/badge.svg)](https://github.com/Boarn3d/Fossils/actions/workflows/ci.yml)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
+![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-brightgreen)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-lightgrey)](./LICENSE)
+
 **Cryptographically timestamp and sign Git snapshots of private work—without exposing the work itself or relying on a single notary.**
 
 Fossils is a Git-native CLI for writers, researchers, artists, and engineers who want independently verifiable proof that a specific work snapshot and signature existed by a given time. It lets you anchor Ed25519-signed digests to Bitcoin via OpenTimestamps, sync `age`-encrypted Git bundles across devices, publish verifiable proof records without exposing work contents or private history, and export standalone evidence folders built on open formats and standard tools.
@@ -14,6 +19,23 @@ Fossils is a Git-native CLI for writers, researchers, artists, and engineers who
 ## How It Works
 
 Fossils builds directly on Git's content-addressed object database instead of inventing a custom database:
+
+```mermaid
+flowchart LR
+    Work["Work Branch (refs/heads/main)"]
+    Pending[".git/fossils/pending/"]
+    Records["refs/fossils/records (append-only G-Set)"]
+    Vault["Encrypted Sync Remote (base.age + delta/*.age)"]
+    Public["Public Proofs Branch (proofs + VERIFY.md)"]
+    Export["Standalone Evidence (work/ + proof/ + VERIFY.md)"]
+
+    Work -->|"stamp (dirhash + Ed25519 + OTS)"| Pending
+    Pending -->|"stamp --update (Bitcoin verify)"| Records
+    Work -->|"epush / epull (age bundles)"| Vault
+    Records -->|"epush / epull (age bundles)"| Vault
+    Records -->|"publish (no work content)"| Public
+    Records -->|"export"| Export
+```
 
 ```text
 Your local repo
@@ -62,13 +84,35 @@ fossils export HEAD ./evidence-v1
 fossils verify ./evidence-v1/proof ./evidence-v1/work
 ```
 
-## Requirements (Linux)
+## Installation & Requirements (Linux)
 
-- Python 3.12+
+### Prerequisites
+
+- Python 3.12+ (zero third-party Python runtime dependencies)
 - `git`
 - `openssh-client` (`ssh-keygen`)
 - `age` (for `epush` / `epull` encrypted sync)
 - `ots` (OpenTimestamps client, for `stamp`, `export`, and on-chain verification)
+
+### Install
+
+```sh
+# Isolated CLI install with pipx (recommended)
+pipx install git+https://github.com/Boarn3d/Fossils.git
+
+# Or with uv
+uv tool install git+https://github.com/Boarn3d/Fossils.git
+
+# Or into an existing Python 3.12+ environment
+pip install git+https://github.com/Boarn3d/Fossils.git
+```
+
+Verify the installation and external tool availability:
+
+```sh
+fossils --version
+fossils status
+```
 
 ## Configuration (`.git/fossils/config.toml`)
 
@@ -153,12 +197,12 @@ ruff check src tests
 pytest
 ```
 
-## License
-
-[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) (`LicenseRef-MITNC-1.0`).
-
 ## Specification & Contributing
 
 - [docs/PROTOCOL.md](./docs/PROTOCOL.md) — Exact cryptographic formats, encrypted sync bundle layout, and manual recovery without Fossils.
-- [docs/SYNC_MATRIX.md](./docs/SYNC_MATRIX.md) — Complete MECE state-space matrices for `epush` / `epull` mapped 1-to-1 to integration test suites.
+- [docs/SYNC_MATRIX.md](./docs/SYNC_MATRIX.md) — Formal state-transition specification and decision matrices for `epush` / `epull` mapped 1-to-1 to integration test suites.
 - [AGENTS.md](./AGENTS.md) — Engineering guidelines and minimalist code style rules.
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) (`LicenseRef-MITNC-1.0`).
