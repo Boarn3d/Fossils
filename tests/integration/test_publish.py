@@ -381,6 +381,9 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
     assert _normalize_url_key("git@example.com.:org/repo.git") == _normalize_url_key(
         "ssh://otheruser@example.com:22/org/repo/"
     )
+    assert _normalize_url_key("https://example.com/org/repo.git") == _normalize_url_key(
+        "ssh://git@example.com:22/org/repo/"
+    )
     _git(dev, "config", "--local", "fossils.remote", "https://alice:tok@example.com/org/repo.git")
     for alt_url in (
         "https://example.com/org/repo.git",
