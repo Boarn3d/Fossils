@@ -405,3 +405,47 @@ def test_repo_lock_creates_lockfile_and_releases_on_exit_and_exception(tmp_git_r
             assert not _try_nonblocking_lock()
             raise RuntimeError("boom")
     assert _try_nonblocking_lock()
+
+
+def test_push_ref_with_lease_enforces_exact_expected_remote_tip(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """`push_ref` with lease covers initial creation, concurrent advance, rollback, and deletion."""
+    c1 = commit_file(tmp_git_repo, "a.txt", b"1", "c1")
+    c2 = commit_file(tmp_git_repo, "a.txt", b"2", "c2")
+    c3 = commit_file(tmp_git_repo, "a.txt", b"3", "c3")
+
+    bare = tmp_path / "remote.git"
+    bare.mkdir()
+    git(bare, "init", "--bare")
+    repo = Repo.open(tmp_git_repo)
+    ref = "refs/heads/main"
+
+    # Initial creation with empty lease succeeds; repeating empty lease after creation fails.
+    repo.push_ref(str(bare), f"{c1}:{ref}", lease=(ref, None))
+    assert git(bare, "rev-parse", ref) == c1
+    with pytest.raises(ConflictError) as exc_create:
+        repo.push_ref(str(bare), f"{c2}:{ref}", lease=(ref, None))
+    assert exc_create.value.exit_code == 4
+
+    # Matching lease advances c1 -> c2; stale lease c1 after advance fails.
+    repo.push_ref(str(bare), f"{c2}:{ref}", lease=(ref, c1))
+    assert git(bare, "rev-parse", ref) == c2
+    with pytest.raises(ConflictError) as exc_adv:
+        repo.push_ref(str(bare), f"{c3}:{ref}", lease=(ref, c1))
+    assert exc_adv.value.exit_code == 4
+
+    # Rollback remote c2 -> c1: even though c1 -> c3 is fast-forward, lease expecting c2 MUST fail.
+    git(bare, "update-ref", ref, c1, c2)
+    with pytest.raises(ConflictError) as exc_rollback:
+        repo.push_ref(str(bare), f"{c3}:{ref}", lease=(ref, c2))
+    assert exc_rollback.value.exit_code == 4
+    assert git(bare, "rev-parse", ref) == c1
+
+    # Deletion of remote ref: lease expecting c1 MUST fail instead of recreating the branch.
+    git(bare, "update-ref", "-d", ref)
+    with pytest.raises(ConflictError) as exc_del:
+        repo.push_ref(str(bare), f"{c3}:{ref}", lease=(ref, c1))
+    assert exc_del.value.exit_code == 4
+    assert git(bare, "show-ref") == ""

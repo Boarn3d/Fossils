@@ -28,7 +28,7 @@ _ISOLATED_GIT_ENV_KEYS = (
     "GIT_COMMON_DIR",
     "GIT_NAMESPACE",
 )
-_PUSH_CONFLICT_TOKENS = ("rejected", "non-fast-forward", "fetch first")
+_PUSH_CONFLICT_TOKENS = ("rejected", "non-fast-forward", "fetch first", "stale info")
 
 
 class FossilsError(Exception):
@@ -569,10 +569,29 @@ class Repo:
         proc = self._git(args, check=check)
         return proc.returncode == 0
 
-    def push_ref(self, remote_url: str, refspec: str, *, context: str = "remote") -> None:
-        """Push a single refspec to `remote_url` with `--no-verify`, mapping rejection to Conflict."""
+    def push_ref(
+        self,
+        remote_url: str,
+        refspec: str,
+        *,
+        lease: tuple[str, str | None] | None = None,
+        context: str = "remote",
+    ) -> None:
+        """Push a single refspec to `remote_url` with `--no-verify` and optional CAS lease."""
         _validate_remote_url(remote_url)
-        proc = self._git(["push", "--no-verify", "--", remote_url, refspec], check=False)
+        args = ["push", "--no-verify"]
+        if lease is not None:
+            lease_ref, expected_oid = lease
+            if not lease_ref or any(ch in lease_ref for ch in ("\x00", "\n", "\r", ":")):
+                raise FossilsError(f"invalid lease ref name: {lease_ref!r}")
+            expect_str = (
+                ""
+                if expected_oid is None
+                else _validate_oid(expected_oid, "lease").decode("ascii")
+            )
+            args.append(f"--force-with-lease={lease_ref}:{expect_str}")
+        args.extend(["--", remote_url, refspec])
+        proc = self._git(args, check=False)
         if proc.returncode == 0:
             return
         stderr = redact_url(proc.stderr.decode("utf-8", errors="replace").strip())

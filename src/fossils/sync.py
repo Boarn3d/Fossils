@@ -527,6 +527,7 @@ def _epush_locked(
     outer_repo.push_ref(
         remote_url,
         f"{new_outer_oid}:refs/heads/{remote_branch}",
+        lease=(f"refs/heads/{remote_branch}", outer_head),
         context="encrypted remote",
     )
 

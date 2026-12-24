@@ -843,3 +843,69 @@ def test_publish_all_rejects_tampered_local_existing_and_new_proof(
             ots_backend=backend,
         )
 
+
+def test_epush_and_publish_reject_concurrent_remote_rollback_via_lease(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If remote rolls back between read and push, both epush and publish fail with ConflictError."""
+    _recipient, identity = age_keypair
+    backend = FakeOtsBackend(confirmed=True)
+    dev = _init_repo(tmp_path / "dev")
+    pub_bare = tmp_path / "pub_remote.git"
+    pub_bare.mkdir()
+    _git(pub_bare, "init", "--bare")
+
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        publish_remote=pub_bare,
+        publish_branch="proofs",
+    )
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+
+    c1 = _commit_file(dev, "doc.md", b"v1\n", "c1")
+    _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=898001)
+    r1 = epush(repo, cfg)
+    p1 = publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
+    assert r1.outer_commit is not None
+
+    c2 = _commit_file(dev, "doc.md", b"v2\n", "c2")
+    _admit_commit(dev, c2, ssh_ed25519_key, backend, block_height=898002)
+    r2 = epush(repo, cfg)
+    p2 = publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
+    assert r2.outer_commit is not None
+
+    # Simulate remote rolling back to r1/p1 right after local commit_tree, before push_ref!
+    orig_commit_tree = Repo.commit_tree
+
+    def _rewind_on_commit(self: Repo, tree_oid: str, parents: list[str], message: str) -> str:
+        oid = orig_commit_tree(self, tree_oid, parents, message)
+        if "fossils: sync" in message:
+            _git(bare_git_repo, "update-ref", "refs/heads/main", r1.outer_commit, r2.outer_commit)
+        elif "fossils: publish" in message:
+            _git(pub_bare, "update-ref", "refs/heads/proofs", p1.commit_oid, p2.commit_oid)
+        return oid
+
+    c3 = _commit_file(dev, "doc.md", b"v3\n", "c3")
+    _admit_commit(dev, c3, ssh_ed25519_key, backend, block_height=898003)
+    monkeypatch.setattr(Repo, "commit_tree", _rewind_on_commit)
+
+    with pytest.raises(ConflictError) as exc_sync:
+        epush(repo, cfg)
+    assert exc_sync.value.exit_code == 4
+    assert _git(bare_git_repo, "rev-parse", "refs/heads/main") == r1.outer_commit
+
+    with pytest.raises(ConflictError) as exc_pub:
+        publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
+    assert exc_pub.value.exit_code == 4
+    assert _git(pub_bare, "rev-parse", "refs/heads/proofs") == p1.commit_oid
+

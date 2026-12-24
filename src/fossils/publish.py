@@ -336,6 +336,7 @@ def publish_proofs(
         pub_repo.push_ref(
             target_url,
             f"{new_commit}:refs/heads/{target_branch}",
+            lease=(f"refs/heads/{target_branch}", remote_head),
             context="public branch",
         )
         return PublishResult(
