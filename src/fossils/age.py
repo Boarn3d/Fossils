@@ -10,7 +10,7 @@ import subprocess
 import threading
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import BinaryIO, TypeVar
+from typing import BinaryIO, IO, TypeVar
 
 from fossils.git import ConfigError, FossilsError, Repo, VerificationError, stream_blobs_batch
 
@@ -54,7 +54,7 @@ def _pump_git_blobs(
     dst: BinaryIO,
     errors: list[BaseException],
 ) -> None:
-    def _forward_blob(_idx: int, oid: str, size: int, stream: BinaryIO) -> None:
+    def _forward_blob(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
         remaining = size
         while remaining > 0:
             chunk = stream.read(min(_IO_CHUNK, remaining))

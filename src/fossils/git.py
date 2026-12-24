@@ -9,7 +9,7 @@ import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import IO
 
 _CHUNK_SIZE = 65536
 _OID_RE = re.compile(r"\A(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
@@ -451,7 +451,7 @@ def commit_tree(
 def stream_blobs_batch(
     repo: Repo,
     oids: Sequence[str],
-    on_blob: Callable[[int, str, int, BinaryIO], None],
+    on_blob: Callable[[int, str, int, IO[bytes]], None],
 ) -> None:
     """Single-process `git cat-file --batch` reader shared by hashing, export, proof read & age."""
     if not oids:
@@ -520,7 +520,7 @@ def read_blobs_batch(
     unique_oids = list(dict.fromkeys(oids))
     blobs: dict[str, bytes] = {}
 
-    def _read_one(_idx: int, oid: str, size: int, stream: BinaryIO) -> None:
+    def _read_one(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
         if max_sizes is not None and oid in max_sizes and size > max_sizes[oid]:
             raise VerificationError(
                 f"Git blob {oid} size {size} exceeds maximum allowed {max_sizes[oid]} bytes"
@@ -544,7 +544,7 @@ def hash_blobs_batch(repo: Repo, oids: Sequence[str]) -> dict[str, str]:
     unique_oids = list(dict.fromkeys(oids))
     digests: dict[str, str] = {}
 
-    def _hash_one(_idx: int, oid: str, size: int, stream: BinaryIO) -> None:
+    def _hash_one(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
         hasher = hashlib.sha256()
         remaining = size
         while remaining > 0:
@@ -565,7 +565,7 @@ def extract_blobs_batch(repo: Repo, items: Sequence[tuple[str, Path]]) -> None:
         return
     written: list[Path] = []
 
-    def _write_one(idx: int, oid: str, size: int, stream: BinaryIO) -> None:
+    def _write_one(idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
         dest = items[idx][1]
         dest.parent.mkdir(parents=True, exist_ok=True)
         written.append(dest)
