@@ -16,6 +16,7 @@ from fossils.git import (
     TreeEntry,
     VerificationError,
     commit_tree,
+    empty_tree_oid,
     find_repo,
     hash_object_write,
     load_config,
@@ -33,7 +34,9 @@ from fossils.records import (
     normalize_snapshot_tree,
     parse_version_selector,
     validate_digest_h1,
+    validate_normalized_snapshot,
     validate_records_tree,
+    write_proof_tree,
 )
 from fossils.signing import (
     derive_public_key,
@@ -611,3 +614,205 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     )
     with pytest.raises(VerificationError, match="too deep"):
         normalize_snapshot_tree(repo, c1)
+
+
+def test_validate_normalized_snapshot_rejects_empty_subtrees_and_bad_modes(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fossils import dirhash as dirhash_mod
+    from fossils import git as git_mod
+
+    repo = find_repo(tmp_git_repo)
+    empty_oid = empty_tree_oid(repo)
+    blob_a = hash_object_write(repo, b"hello\n")
+
+    # 1. Empty root snapshot tree is allowed when expected_hex matches empty dirhash.
+    empty_digest_hex = hashlib.sha256(b"").hexdigest()
+    validate_normalized_snapshot(repo, empty_oid, empty_digest_hex)
+
+    # 2. Direct empty subtree alongside a valid file is rejected with the offending path.
+    direct_empty_snap = mktree(
+        repo,
+        [
+            TreeEntry("100644", "blob", blob_a, b"a.txt"),
+            TreeEntry("040000", "tree", empty_oid, b"empty_dir"),
+        ],
+    )
+    expected_hex = digest_hex(hash_tree(repo, direct_empty_snap))
+    with pytest.raises(VerificationError, match="empty_dir"):
+        validate_normalized_snapshot(repo, direct_empty_snap, expected_hex)
+
+    # 3. Nested empty subtrees (`a/b/`) are rejected with the offending leaf path.
+    a_tree = mktree(repo, [TreeEntry("040000", "tree", empty_oid, b"b")])
+    nested_empty_snap = mktree(
+        repo,
+        [
+            TreeEntry("040000", "tree", a_tree, b"a"),
+            TreeEntry("100644", "blob", blob_a, b"a.txt"),
+        ],
+    )
+    assert digest_hex(hash_tree(repo, nested_empty_snap)) == expected_hex
+    with pytest.raises(VerificationError, match="a/b"):
+        validate_normalized_snapshot(repo, nested_empty_snap, expected_hex)
+
+    # 4. Canonical tree produced by normalize_snapshot_tree passes validation in a single ls-tree call.
+    canonical_snap = normalize_snapshot_tree(repo, nested_empty_snap)
+    ls_tree_calls: list[list[str]] = []
+    orig_run_git = git_mod.run_git
+
+    def _spy_run_git(args, **kwargs):
+        if args and args[0] == "ls-tree":
+            ls_tree_calls.append(list(args))
+        return orig_run_git(args, **kwargs)
+
+    monkeypatch.setattr(git_mod, "run_git", _spy_run_git)
+    validate_normalized_snapshot(repo, canonical_snap, expected_hex, empty_oid=empty_oid)
+    assert len(ls_tree_calls) == 1
+    assert "-t" in ls_tree_calls[0]
+    monkeypatch.undo()
+
+    # 5. Non-100644 leaf mode (100755) is rejected by validate_normalized_snapshot,
+    #    while default hash_tree still accepts it.
+    exec_snap = mktree(repo, [TreeEntry("100755", "blob", blob_a, b"a.txt")])
+    assert digest_hex(hash_tree(repo, exec_snap)) == expected_hex
+    with pytest.raises(VerificationError, match="100755"):
+        validate_normalized_snapshot(repo, exec_snap, expected_hex)
+
+    # 6. Non-040000 tree mode is rejected by validate_normalized_snapshot.
+    monkeypatch.setattr(
+        dirhash_mod,
+        "ls_tree_recursive_with_trees",
+        lambda _r, _t: [TreeEntry("040755", "tree", canonical_snap, b"bad_tree")],
+    )
+    with pytest.raises(VerificationError, match="040755"):
+        validate_normalized_snapshot(repo, canonical_snap, expected_hex, empty_oid=empty_oid)
+
+
+def test_records_admission_and_merge_reject_non_canonical_empty_subtree_snapshot(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduce the empty-subtree admission bypass and verify rejection + single empty_tree_oid."""
+    from fossils import records as rec_mod
+
+    repo = find_repo(tmp_git_repo)
+    backend = FakeOtsBackend(block_height=808000)
+    trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
+    empty_oid = empty_tree_oid(repo)
+
+    # Build a non-canonical snapshot tree with `a.txt` and an empty subtree `empty_dir`.
+    blob_a = hash_object_write(repo, b"hello\n")
+    non_canonical_snap = mktree(
+        repo,
+        [
+            TreeEntry("100644", "blob", blob_a, b"a.txt"),
+            TreeEntry("040000", "tree", empty_oid, b"empty_dir"),
+        ],
+    )
+    non_canonical_commit = commit_tree(repo, non_canonical_snap, [], "non-canonical work")
+    mat = _make_materials(tmp_git_repo, non_canonical_commit, ssh_ed25519_key, block_height=808000)
+    _, h_hex = validate_digest_h1(mat.digest_h1)
+    pid = compute_proof_id(mat)
+    proof_tree = write_proof_tree(repo, mat)
+
+    # Assemble a synthetic remote records commit containing the non-canonical snapshot.
+    base_records = ensure_records_root(repo)
+    pid_tree = mktree(repo, [TreeEntry("040000", "tree", proof_tree, pid.encode("ascii"))])
+    proofs_h1 = mktree(repo, [TreeEntry("040000", "tree", pid_tree, h_hex.encode("ascii"))])
+    proofs_root = mktree(repo, [TreeEntry("040000", "tree", proofs_h1, b"h1")])
+    snaps_h1 = mktree(
+        repo, [TreeEntry("040000", "tree", non_canonical_snap, h_hex.encode("ascii"))]
+    )
+    snaps_root = mktree(repo, [TreeEntry("040000", "tree", snaps_h1, b"h1")])
+    bad_records_tree = mktree(
+        repo,
+        [
+            TreeEntry("040000", "tree", proofs_root, b"proofs"),
+            TreeEntry("040000", "tree", snaps_root, b"snapshots"),
+        ],
+    )
+    remote_bad_records = commit_tree(repo, bad_records_tree, [base_records], "bad remote records")
+
+    # Both validate_records_tree and merge_records_commits must reject the non-canonical snapshot.
+    with pytest.raises(VerificationError, match="empty_dir"):
+        validate_records_tree(repo, remote_bad_records, trusted_fps=trusted, ots_backend=backend)
+
+    with pytest.raises(VerificationError, match="empty_dir"):
+        merge_records_commits(
+            repo, base_records, remote_bad_records, trusted_fps=trusted, ots_backend=backend
+        )
+
+    # Verify validate_records_tree and merge_records_commits call empty_tree_oid at most once
+    # even when validating multiple snapshots.
+    c1 = _commit_files(tmp_git_repo, {"one.txt": b"1\n"}, msg="c1")
+    c2 = _commit_files(tmp_git_repo, {"two.txt": b"2\n"}, msg="c2")
+    admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=808001),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    admit_proof_for_test(
+        repo,
+        commit_oid=c2,
+        materials=_make_materials(tmp_git_repo, c2, ssh_ed25519_key, block_height=808002),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    two_snaps_records = resolve_ref(repo, RECORDS_REF)
+    assert two_snaps_records is not None
+
+    empty_oid_calls = 0
+    orig_empty_tree_oid = rec_mod.empty_tree_oid
+
+    def _counting_empty_tree_oid(r):
+        nonlocal empty_oid_calls
+        empty_oid_calls += 1
+        return orig_empty_tree_oid(r)
+
+    monkeypatch.setattr(rec_mod, "empty_tree_oid", _counting_empty_tree_oid)
+
+    validate_records_tree(repo, two_snaps_records, trusted_fps=trusted, ots_backend=backend)
+    assert empty_oid_calls == 1
+
+    empty_oid_calls = 0
+    merge_records_commits(
+        repo, base_records, two_snaps_records, trusted_fps=trusted, ots_backend=backend
+    )
+    assert empty_oid_calls == 1
+
+
+def test_validate_normalized_snapshot_sha256_repo(tmp_path: Path) -> None:
+    """Empty-subtree rejection and empty root acceptance work in SHA-256 Git repos."""
+    sha256_dir = tmp_path / "sha256_repo"
+    sha256_dir.mkdir()
+    subprocess.run(
+        ["git", "init", "--object-format=sha256", "-b", "main"],
+        cwd=sha256_dir,
+        check=True,
+        capture_output=True,
+    )
+    repo = find_repo(sha256_dir)
+    empty_oid = empty_tree_oid(repo)
+    assert len(empty_oid) == 64
+
+    validate_normalized_snapshot(repo, empty_oid, hashlib.sha256(b"").hexdigest())
+
+    blob_a = hash_object_write(repo, b"sha256-content\n")
+    bad_snap = mktree(
+        repo,
+        [
+            TreeEntry("100644", "blob", blob_a, b"a.txt"),
+            TreeEntry("040000", "tree", empty_oid, b"empty_sub"),
+        ],
+    )
+    expected_hex = digest_hex(hash_tree(repo, bad_snap))
+    with pytest.raises(VerificationError, match="empty_sub"):
+        validate_normalized_snapshot(repo, bad_snap, expected_hex)
+
+    good_snap = normalize_snapshot_tree(repo, bad_snap)
+    validate_normalized_snapshot(repo, good_snap, expected_hex)
+

@@ -8,7 +8,13 @@ import os
 import stat
 from pathlib import Path
 
-from fossils.git import Repo, VerificationError, hash_blobs_batch, ls_tree_recursive
+from fossils.git import (
+    Repo,
+    VerificationError,
+    hash_blobs_batch,
+    ls_tree_recursive,
+    ls_tree_recursive_with_trees,
+)
 
 _CHUNK_SIZE = 65536
 _ALLOWED_BLOB_MODES = frozenset({"100644", "100755"})
@@ -108,13 +114,27 @@ def hash_tree(
     treeish: str,
     *,
     allowed_modes: frozenset[str] = _ALLOWED_BLOB_MODES,
+    reject_empty_tree_oid: str | None = None,
 ) -> bytes:
     """Compute the 32-byte Go dirhash.Hash1 raw digest directly from a Git tree."""
-    entries = ls_tree_recursive(repo, treeish)
+    if reject_empty_tree_oid is not None:
+        entries = ls_tree_recursive_with_trees(repo, treeish)
+    else:
+        entries = ls_tree_recursive(repo, treeish)
     seen_casefold: set[str] = set()
     validated: list[tuple[bytes, str]] = []
 
     for entry in entries:
+        if reject_empty_tree_oid is not None and entry.obj_type == "tree":
+            if entry.mode != "040000":
+                raise VerificationError(
+                    f"unsupported Git tree entry ({entry.mode} {entry.obj_type}): {entry.path!r}"
+                )
+            if entry.oid == reject_empty_tree_oid:
+                raise VerificationError(
+                    f"empty subtree not allowed in snapshot tree: {entry.path!r}"
+                )
+            continue
         if entry.mode == "120000":
             raise VerificationError(f"symlink not allowed in Git tree: {entry.path!r}")
         if entry.mode == "160000" or entry.obj_type == "commit":

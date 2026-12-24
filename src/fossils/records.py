@@ -541,12 +541,16 @@ def validate_normalized_snapshot(
     repo: Repo,
     snap_tree_oid: str,
     expected_hex: str,
+    *,
+    empty_oid: str | None = None,
 ) -> None:
-    """Validate that a snapshot tree contains only `100644` blobs matching `expected_hex`."""
+    """Validate that a snapshot tree contains only `100644` blobs, no empty subtrees, and matches `expected_hex`."""
+    resolved_empty_oid = empty_oid if empty_oid is not None else empty_tree_oid(repo)
     raw_digest = hash_tree(
         repo,
         snap_tree_oid,
         allowed_modes=_CANONICAL_MODES,
+        reject_empty_tree_oid=resolved_empty_oid,
     )
     actual_hex = digest_hex(raw_digest)
     if actual_hex != expected_hex:
@@ -568,8 +572,10 @@ def validate_records_tree(
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(ots_bin)
     rmap = load_records_map(repo, tree_oid)
 
-    for h_hex, snap_oid in sorted(rmap.snapshots.items()):
-        validate_normalized_snapshot(repo, snap_oid, h_hex)
+    if rmap.snapshots:
+        empty_oid = empty_tree_oid(repo)
+        for h_hex, snap_oid in sorted(rmap.snapshots.items()):
+            validate_normalized_snapshot(repo, snap_oid, h_hex, empty_oid=empty_oid)
 
     for h_hex, pid_map in sorted(rmap.proofs.items()):
         for pid, proof_tree_oid in sorted(pid_map.items()):
@@ -688,8 +694,10 @@ def merge_records_commits(
 
     if new_snapshots or new_proofs:
         backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(ots_bin)
-        for h_hex, snap_oid in new_snapshots:
-            validate_normalized_snapshot(repo, snap_oid, h_hex)
+        if new_snapshots:
+            empty_oid = empty_tree_oid(repo)
+            for h_hex, snap_oid in new_snapshots:
+                validate_normalized_snapshot(repo, snap_oid, h_hex, empty_oid=empty_oid)
         for h_hex, pid, proof_tree_oid in new_proofs:
             verify_proof_tree_entry(
                 repo,
