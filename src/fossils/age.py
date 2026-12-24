@@ -20,7 +20,7 @@ from fossils.git import (
 )
 
 _IO_CHUNK = 65536
-_PART_RE = re.compile(r"\A(\d{6})\.part\Z")
+_PART_RE = re.compile(r"\A([0-9]{6})\.part\Z")
 
 
 def ordered_part_items[T](items: Iterable[tuple[str, T]], context: str) -> list[T]:

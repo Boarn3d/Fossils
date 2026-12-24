@@ -22,6 +22,7 @@ from fossils.git import (
     ConflictError,
     FossilsError,
     Repo,
+    TreeEntry,
     VerificationError,
     ls_remote_head,
     redact_url,
@@ -705,3 +706,41 @@ def test_epull_local_records_cas_conflict_raises_conflict_error(
     with pytest.raises(ConflictError) as exc_info:
         epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
     assert exc_info.value.exit_code == 4
+
+
+def test_epull_rejects_non_ascii_unicode_delta_filename(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    """Non-ASCII Unicode digits in outer `delta/` filenames must fail closed with VerificationError."""
+    _, identity = age_keypair
+    dev = _init_dev(tmp_path / "dev")
+    _git(dev, "config", "--local", "fossils.ageIdentity", str(identity))
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+
+    outer = Repo.open_bare(bare_git_repo)
+    dummy_blob = outer.hash_object_write(b"not-a-real-bundle")
+    delta_tree = outer.mktree(
+        [
+            TreeEntry(
+                "100644",
+                "blob",
+                dummy_blob,
+                "\uff10\uff10\uff10\uff10\uff10\uff11.age".encode("utf-8"),
+            )
+        ]
+    )
+    root_tree = outer.mktree(
+        [
+            TreeEntry("100644", "blob", dummy_blob, b"base.age"),
+            TreeEntry("040000", "tree", delta_tree, b"delta"),
+        ]
+    )
+    commit_oid = outer.commit_tree(root_tree, [], "outer with non-ascii delta name")
+    outer.update_refs_atomic([(f"refs/heads/{cfg.remote_branch}", commit_oid, None)])
+
+    with pytest.raises(VerificationError, match="unexpected file in outer delta/") as exc_info:
+        epull(repo, cfg, remote=str(bare_git_repo))
+    assert exc_info.value.exit_code == 3

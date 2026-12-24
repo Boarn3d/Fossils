@@ -33,7 +33,7 @@ REMOTE_RECORDS_REF = "refs/fossils/remote/records"
 SYNCED_HEAD_REF = "refs/fossils/synced/head"
 _TMP_WORK_REF = "refs/fossils/tmp/work"
 _TMP_RECORDS_REF = "refs/fossils/tmp/records"
-_DELTA_NAME_RE = re.compile(r"\A(\d{6})\.age\Z")
+_DELTA_NAME_RE = re.compile(r"\A([0-9]{6})\.age\Z")
 _VALID_BLOB_MODES = frozenset({"100644", "100755"})
 # High-entropy `age` ciphertext is incompressible; skip pointless zlib deflate & delta search.
 _OUTER_CACHE_CONFIG: dict[str, str] = {
