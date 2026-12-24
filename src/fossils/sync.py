@@ -33,12 +33,14 @@ from fossils.records import RECORDS_REF, ensure_records_root, sync_pulled_record
 
 REMOTE_WORK_REF = "refs/fossils/remote/work"
 REMOTE_RECORDS_REF = "refs/fossils/remote/records"
+REMOTE_RECIPIENTS_REF = "refs/fossils/remote/recipients"
 SYNCED_HEAD_REF = "refs/fossils/synced/head"
 SYNCED_WORK_BRANCH_REF = "refs/fossils/synced/work-branch"
-SYNCED_RECIPIENTS_REF = "refs/fossils/synced/recipients"
 _TMP_WORK_REF = "refs/fossils/tmp/work"
 _TMP_RECORDS_REF = "refs/fossils/tmp/records"
 _DELTA_NAME_RE = re.compile(r"\A([0-9]{6})\.age\Z")
+_OID_HEX_RE = re.compile(r"\A[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _VALID_BLOB_MODES = frozenset({"100644", "100755"})
 # High-entropy `age` ciphertext is incompressible; skip pointless zlib deflate & delta search.
 _OUTER_CACHE_CONFIG: dict[str, str] = {
@@ -135,9 +137,6 @@ class _OuterCache:
 
     def synced_work_branch(self, *, object_format: str | None = None) -> str | None:
         return self._read_small_ref_text(SYNCED_WORK_BRANCH_REF, object_format=object_format)
-
-    def synced_recipients(self, *, object_format: str | None = None) -> str | None:
-        return self._read_small_ref_text(SYNCED_RECIPIENTS_REF, object_format=object_format)
 
     @staticmethod
     def _has_readable_head(outer: Repo, commit_oid: str) -> bool:
@@ -347,6 +346,30 @@ def _encryption_targets_digest(
     return hasher.hexdigest()
 
 
+def _read_recipient_baseline(repo: WorkRepo) -> tuple[str, str] | None:
+    """Read durable `(base_oid, targets_digest)` from `REMOTE_RECIPIENTS_REF`, or None if unknown."""
+    oid = repo.resolve_ref(REMOTE_RECIPIENTS_REF)
+    if oid is None:
+        return None
+    try:
+        data = repo.read_blobs_batch([oid], max_sizes={oid: 512})[oid]
+        text = data.decode("ascii").strip()
+    except (FossilsError, UnicodeDecodeError):
+        return None
+    parts = text.split()
+    if (
+        len(parts) != 2
+        or _OID_HEX_RE.fullmatch(parts[0]) is None
+        or _SHA256_HEX_RE.fullmatch(parts[1]) is None
+    ):
+        return None
+    return parts[0], parts[1]
+
+
+def _write_recipient_baseline_blob(repo: WorkRepo, base_oid: str, targets_digest: str) -> str:
+    return repo.hash_object_write(f"{base_oid} {targets_digest}\n".encode("ascii"))
+
+
 def _resolve_identity_paths(
     repo: WorkRepo,
     identities: tuple[str, ...],
@@ -447,6 +470,7 @@ def _epush_locked(
 
     remote_work = repo.resolve_ref(REMOTE_WORK_REF)
     remote_records = repo.resolve_ref(REMOTE_RECORDS_REF)
+    cur_remote_recipients = repo.resolve_ref(REMOTE_RECIPIENTS_REF)
     remote_url = repo.resolve_sync_remote_url(remote)
     outer_head = ls_remote_head(remote_url, remote_branch)
     remote_fmt = detect_remote_object_format(remote_url, outer_head)
@@ -454,22 +478,26 @@ def _epush_locked(
     cache = _OuterCache(repo)
     synced_oid = cache.synced_head(object_format=remote_fmt)
     synced_work_branch = cache.synced_work_branch(object_format=remote_fmt)
-    synced_recipients = cache.synced_recipients(object_format=remote_fmt)
+    recipient_baseline = _read_recipient_baseline(repo)
     targets_digest = _encryption_targets_digest(config.age_recipients, identity_paths)
 
     records_untouched = False
     local_records: str | None
+    prev_layout: _OuterLayout | None = None
     if outer_head is None:
         if delta:
             raise ConfigError("cannot run --delta on an empty remote branch; run epush --full")
         local_records = ensure_records_root(repo)
         mode = "full"
+        outer_repo = cache.open(object_format=remote_fmt)
     else:
         if remote_work is None or remote_records is None or synced_oid != outer_head:
             raise ConflictError(
                 "remote encrypted branch does not match local tracking state/cache; "
                 "run epull first"
             )
+        outer_repo = cache.fetch_head(remote_url, remote_branch, outer_head)
+        prev_layout = _parse_outer_layout(outer_repo, outer_head)
         local_records = repo.resolve_ref(RECORDS_REF)
         records_contains_remote = local_records is not None and repo.is_ancestor(
             remote_records, local_records
@@ -480,16 +508,26 @@ def _epush_locked(
                 f"work_branch changed ({synced_work_branch!r} -> {work_branch!r}); "
                 "run epush --full to rebuild base.age for the new branch"
             )
-        if (
-            mode == "delta"
-            and synced_recipients is not None
-            and synced_recipients != targets_digest
-        ):
-            raise ConflictError(
-                "age encryption recipients or identity key contents changed since the last "
-                "synced baseline; run epush --full so every current device can decrypt the "
-                "full backup chain from scratch"
-            )
+        if mode == "delta":
+            if recipient_baseline is None:
+                raise ConflictError(
+                    "cannot verify age encryption recipient baseline for current remote base.age; "
+                    "run epush --full so every current device can decrypt the full backup chain "
+                    "from scratch"
+                )
+            baseline_base_oid, baseline_digest = recipient_baseline
+            if baseline_base_oid != prev_layout.base.oid:
+                raise ConflictError(
+                    "local age encryption recipient baseline does not match current remote "
+                    "base.age; run epush --full so every current device can decrypt the full "
+                    "backup chain from scratch"
+                )
+            if baseline_digest != targets_digest:
+                raise ConflictError(
+                    "age encryption recipients or identity key contents changed since the last "
+                    "synced baseline; run epush --full so every current device can decrypt the "
+                    "full backup chain from scratch"
+                )
         if mode == "full":
             if not records_contains_remote:
                 raise ConflictError(
@@ -537,12 +575,6 @@ def _epush_locked(
     eff_chunk_bytes = (
         chunk_size_bytes if chunk_size_bytes is not None else config.chunk_size_mib * 1024 * 1024
     )
-    prev_layout: _OuterLayout | None = None
-    if outer_head is not None:
-        outer_repo = cache.fetch_head(remote_url, remote_branch, outer_head)
-        prev_layout = _parse_outer_layout(outer_repo, outer_head)
-    else:
-        outer_repo = cache.open(object_format=remote_fmt)
 
     stage_parent = repo.common_dir / "fossils"
     stage_parent.mkdir(parents=True, exist_ok=True)
@@ -614,20 +646,25 @@ def _epush_locked(
     assert new_remote_records is not None
 
     # Update main repo tracking refs BEFORE cache synced ref (matches epull crash safety).
+    if mode == "full":
+        new_base_oid = new_entry.oid
+    else:
+        assert prev_layout is not None
+        new_base_oid = prev_layout.base.oid
+    rec_baseline_blob = _write_recipient_baseline_blob(repo, new_base_oid, targets_digest)
     repo.update_refs_atomic(
         [
             (REMOTE_WORK_REF, local_work, remote_work),
             (REMOTE_RECORDS_REF, new_remote_records, remote_records),
+            (REMOTE_RECIPIENTS_REF, rec_baseline_blob, cur_remote_recipients),
         ]
     )
     wb_blob = outer_repo.hash_object_write(work_branch.encode("utf-8"))
-    rec_blob = outer_repo.hash_object_write(targets_digest.encode("ascii"))
     outer_repo.update_refs_atomic(
         [
             (f"refs/fossils/outer/{remote_branch}", new_outer_oid, ""),
             (SYNCED_HEAD_REF, new_outer_oid, ""),
             (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
-            (SYNCED_RECIPIENTS_REF, rec_blob, ""),
         ]
     )
     if mode == "full":
@@ -723,6 +760,8 @@ def _epull_locked(
     remote_fmt = _oid_object_format(outer_head)
     cur_remote_work = repo.resolve_ref(REMOTE_WORK_REF)
     cur_remote_records = repo.resolve_ref(REMOTE_RECORDS_REF)
+    cur_remote_recipients = repo.resolve_ref(REMOTE_RECIPIENTS_REF)
+    existing_baseline = _read_recipient_baseline(repo)
     cache = _OuterCache(repo)
     synced_oid = cache.synced_head(object_format=remote_fmt)
     synced_work_branch = cache.synced_work_branch(object_format=remote_fmt)
@@ -770,7 +809,6 @@ def _epull_locked(
                         (f"delta/{e.path.decode('ascii')}", e) for e in new_layout.deltas[n_old:]
                     ]
 
-        replayed_base = replay_entries is None
         if replay_entries is not None:
             tmp_work: str | None = cur_remote_work
             tmp_records: str | None = cur_remote_records
@@ -805,6 +843,29 @@ def _epull_locked(
                     (REMOTE_WORK_REF, tmp_work, cur_remote_work),
                     (REMOTE_RECORDS_REF, tmp_records, cur_remote_records),
                 ]
+                # Initialize durable recipient baseline on a fresh device pull, or advance it
+                # when the remote switched to a brand-new `base.age`. Never overwrite a stored
+                # baseline for the same `base.age` (e.g. after cache deletion/rebuild), and
+                # never silently heal a missing/corrupted baseline on an already-synced repo.
+                is_fresh_sync = (
+                    cur_remote_work is None
+                    and cur_remote_records is None
+                    and cur_remote_recipients is None
+                )
+                is_new_remote_base = (
+                    existing_baseline is not None
+                    and existing_baseline[0] != new_layout.base.oid
+                )
+                if is_fresh_sync or is_new_remote_base:
+                    targets_digest = _encryption_targets_digest(
+                        config.age_recipients, identity_paths
+                    )
+                    rec_baseline_blob = _write_recipient_baseline_blob(
+                        repo, new_layout.base.oid, targets_digest
+                    )
+                    atomic_updates.append(
+                        (REMOTE_RECIPIENTS_REF, rec_baseline_blob, cur_remote_recipients)
+                    )
                 for tmp_ref in (_TMP_WORK_REF, _TMP_RECORDS_REF):
                     if (tmp_oid := repo.resolve_ref(tmp_ref)) is not None:
                         atomic_updates.append((tmp_ref, None, tmp_oid))
@@ -814,13 +875,12 @@ def _epull_locked(
                 raise
 
         wb_blob = outer_repo.hash_object_write(work_branch.encode("utf-8"))
-        cache_updates: list[tuple[str, str | None, str | None]] = [
-            (SYNCED_HEAD_REF, outer_head, ""),
-            (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
-        ]
-        if replayed_base and (old_rec_oid := outer_repo.resolve_ref(SYNCED_RECIPIENTS_REF)) is not None:
-            cache_updates.append((SYNCED_RECIPIENTS_REF, None, old_rec_oid))
-        outer_repo.update_refs_atomic(cache_updates)
+        outer_repo.update_refs_atomic(
+            [
+                (SYNCED_HEAD_REF, outer_head, ""),
+                (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
+            ]
+        )
         cur_remote_work = tmp_work
         cur_remote_records = tmp_records
 

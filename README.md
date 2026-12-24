@@ -109,7 +109,7 @@ Pick only the sections your workflow needs:
   ```
 - **Third-party verification** (`fossils verify ./proof ./work`): **zero configuration required** (doesn't even need a Git repo).
 
-For multi-device signing keys, append extra fingerprints to `[keys].trusted_fingerprints`. For encrypted sync across devices, either share the same dedicated `age` key across your devices or list every other device's public key in `[keys].age_recipients` on every writing device. Whenever you add, remove, or rotate an `age` key/recipient, run `fossils epush --full` to re-encrypt `base.age` so every intended device can independently recover from scratch (note: `epush --full` does not revoke a removed key's access to previously saved ciphertext history on the remote or in backups). Optional tuning fields live under `[sync]` (`chunk_size_mib = 32`) and `[tools]` (`ots_bin`, `age_bin`).
+For multi-device signing keys, append extra fingerprints to `[keys].trusted_fingerprints`. For encrypted sync across devices, either share the same dedicated `age` key across your devices or list every other device's public key in `[keys].age_recipients` on every writing device. Whenever you add, remove, or rotate an `age` key/recipient (or if the local recipient baseline for the current remote `base.age` cannot be verified), `epush` refuses incremental deltas and requires `fossils epush --full` to re-encrypt `base.age` so every intended device can independently recover from scratch (note: `epush --full` does not revoke a removed key's access to previously saved ciphertext history on the remote or in backups). Optional tuning fields live under `[sync]` (`chunk_size_mib = 32`) and `[tools]` (`ots_bin`, `age_bin`).
 
 ## Commands
 
@@ -124,7 +124,7 @@ For multi-device signing keys, append extra fingerprints to `[keys].trusted_fing
 | `fossils publish <version> [--remote <r>] [--branch <b>]`<br>`fossils publish --all [--remote <r>] [--branch <b>]` | Strictly verify and publish formal proofs to an independent public Git branch |
 | `fossils export <version> <dir>` | Offline-verify and export `work/`, `proof/`, and standalone `VERIFY.md` |
 | `fossils verify <proof_dir> [<work_dir> \| --work <work_dir>]` | Independently verify a proof directory (and optionally match a `work/` directory's Go `dirhash`) |
-| `fossils fsck [--local] [--remote] [--publish] [--offline]` | Read-only consistency check and disaster-recovery drill (checks all configured scopes by default; strict Bitcoin OTS verification unless `--offline` is passed) |
+| `fossils fsck [--local] [--remote] [--publish] [--offline]` | Read-only consistency check and disaster-recovery drill (checks all configured scopes by default; strict Bitcoin OTS verification unless `--offline` is passed; `--remote` covers only the locally configured `age_identities`, not other devices' keys) |
 
 `<version>` accepts a Git commit revision or `h1:<base64>`.
 

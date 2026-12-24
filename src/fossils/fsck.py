@@ -239,7 +239,8 @@ def format_fsck(report: FsckReport) -> str:
             f"  remote:  ok ({rp.remote_url} [{rp.remote_branch}] @ {rp.outer_commit[:12]}, "
             f"base.age + {rp.delta_count} delta(s), inner={rp.inner_object_format}, "
             f"records={rem.snapshot_count} snapshot(s) / {rem.proof_count} proof(s), "
-            f"work={rem.work_relation}, records_sync={rem.records_relation})"
+            f"work={rem.work_relation}, records_sync={rem.records_relation}; "
+            "decrypted with local identities only)"
         )
 
     if report.publish is not None:
