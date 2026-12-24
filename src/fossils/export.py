@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,12 +13,10 @@ from fossils.dirhash import digest_hex, format_h1, hash_directory
 from fossils.git import ConfigError, Repo, VerificationError
 from fossils.ots import CliOtsBackend, OtsBackend
 from fossils.records import (
-    PROOF_FILENAMES,
-    PROOF_MAX_SIZES,
     RECORDS_REF,
-    ProofMaterials,
     load_hash_proofs,
     parse_version_selector,
+    read_proof_dir,
     select_earliest_proof,
     validate_normalized_snapshot,
     verify_proof_materials,
@@ -139,30 +136,6 @@ def export_proof(
     )
 
 
-def _read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
-    if path.is_symlink():
-        raise VerificationError(f"symlink not allowed in proof directory: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise VerificationError(f"missing or unreadable proof file: {path}") from exc
-    with os.fdopen(fd, "rb") as handle:
-        st = os.fstat(handle.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise VerificationError(f"proof file must be a regular file: {path}")
-        if st.st_size > max_bytes:
-            raise VerificationError(
-                f"proof file {path.name!r} exceeds maximum allowed {max_bytes} bytes"
-            )
-        data = handle.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise VerificationError(
-            f"proof file {path.name!r} exceeds maximum allowed {max_bytes} bytes"
-        )
-    return data
-
-
 def verify_proof_dir(
     proof_dir: Path,
     *,
@@ -171,19 +144,7 @@ def verify_proof_dir(
     ots_backend: OtsBackend | None = None,
 ) -> VerifyResult:
     """Strictly verify a proof directory and optionally compare a work directory's dirhash."""
-    if proof_dir.is_symlink() or not proof_dir.is_dir():
-        raise VerificationError(f"proof directory does not exist: {proof_dir}")
-
-    raw_files = {
-        fname: _read_bounded_regular_file(proof_dir / fname, PROOF_MAX_SIZES[fname])
-        for fname in PROOF_FILENAMES
-    }
-    materials = ProofMaterials(
-        digest_h1=raw_files["digest.h1"],
-        author_pub=raw_files["author.pub"],
-        work_sig=raw_files["work.sig"],
-        signed_ots=raw_files["signed.ots"],
-    )
+    materials = read_proof_dir(proof_dir)
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend()
     h_hex, proof_id, block_height = verify_proof_materials(
         materials,
