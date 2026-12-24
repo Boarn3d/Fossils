@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import FakeOtsBackend, admit_proof_for_test, make_fake_ots_proof
+from conftest import FakeOtsBackend, admit_proof_for_test, commit_files, git, make_fake_ots_proof
 
 from fossils.dirhash import digest_hex, format_h1, hash_tree
 from fossils.git import (
@@ -41,27 +41,6 @@ from fossils.signing import (
     sign_digest,
 )
 from fossils.stamp import PENDING_REF_PREFIX, stamp
-
-
-def _git(repo_dir: Path, *args: str, input_bytes: bytes | None = None) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=repo_dir,
-        input=input_bytes,
-        capture_output=True,
-        check=True,
-    )
-    return proc.stdout.decode("ascii").strip()
-
-
-def _commit_files(repo_dir: Path, files: dict[str, bytes], msg: str = "commit") -> str:
-    for rel, content in files.items():
-        p = repo_dir / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(content)
-    _git(repo_dir, "add", "-A")
-    _git(repo_dir, "commit", "-m", msg)
-    return _git(repo_dir, "rev-parse", "HEAD")
 
 
 def _make_materials(
@@ -106,7 +85,7 @@ def test_validate_digest_h1_and_proof_id_framing() -> None:
 
 
 def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
-    c1 = _commit_files(tmp_git_repo, {"a.md": b"A\n", "b.md": b"B"})
+    c1 = commit_files(tmp_git_repo, {"a.md": b"A\n", "b.md": b"B"})
     repo = find_repo(tmp_git_repo)
     expected_h = "775aa5a3ebfcea30faf7ebee326de1c10ecced87873905efac50607fcbb3cad3"
 
@@ -153,7 +132,7 @@ def test_normalize_snapshot_tree_reuses_unchanged_and_rebuilds_only_affected(
     assert script_entries == [TreeEntry("100644", "blob", blob_sh, b"run.sh")]
 
     # Symlink (120000) and submodule (160000) are rejected.
-    c1 = _commit_files(tmp_git_repo, {"f.txt": b"x"})
+    c1 = commit_files(tmp_git_repo, {"f.txt": b"x"})
     sym_tree = mktree(repo, [TreeEntry("120000", "blob", blob_doc, b"link")])
     sub_tree = mktree(repo, [TreeEntry("160000", "commit", c1, b"sub")])
     with pytest.raises(VerificationError):
@@ -167,7 +146,7 @@ def test_admission_four_rules_and_trust_enforcement(
     tmp_path: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    c1 = _commit_files(tmp_git_repo, {"a.md": b"A\n", "b.md": b"B"})
+    c1 = commit_files(tmp_git_repo, {"a.md": b"A\n", "b.md": b"B"})
     repo = find_repo(tmp_git_repo)
     backend = FakeOtsBackend(block_height=800001)
 
@@ -239,7 +218,7 @@ def test_admission_four_rules_and_trust_enforcement(
         validate_records_tree(repo, broken_pid_root, trusted_fps=trusted_set, ots_backend=backend)
 
     # Snapshot content does not match H.
-    c2 = _commit_files(tmp_git_repo, {"a.md": b"CHANGED\n"})
+    c2 = commit_files(tmp_git_repo, {"a.md": b"CHANGED\n"})
     wrong_snap = normalize_snapshot_tree(repo, c2)
     bad_snaps_h1 = mktree(repo, [TreeEntry("040000", "tree", wrong_snap, h_hex.encode("ascii"))])
     bad_snaps = mktree(repo, [TreeEntry("040000", "tree", bad_snaps_h1, b"h1")])
@@ -258,7 +237,7 @@ def test_gset_merge_reuses_snapshot_and_creates_two_parent_commit_when_trees_equ
     tmp_git_repo: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    c1 = _commit_files(tmp_git_repo, {"doc.md": b"chapter 1\n"})
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"chapter 1\n"})
     repo = find_repo(tmp_git_repo)
     backend = FakeOtsBackend()
     trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
@@ -274,7 +253,7 @@ def test_gset_merge_reuses_snapshot_and_creates_two_parent_commit_when_trees_equ
     assert local_oid is not None
 
     # Build a diverged commit directly from base_oid containing proof B (same H, different block).
-    _git(repo.toplevel, "update-ref", RECORDS_REF, base_oid)
+    git(repo.toplevel, "update-ref", RECORDS_REF, base_oid)
     mat_b = _make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=800005)
     _, pid_b, _ = admit_proof_for_test(
         repo, commit_oid=c1, materials=mat_b, trusted_fps=trusted, ots_backend=backend
@@ -290,7 +269,7 @@ def test_gset_merge_reuses_snapshot_and_creates_two_parent_commit_when_trees_equ
     assert set(rmap.snapshots.keys()) == {h_hex}
     assert set(rmap.proofs[h_hex].keys()) == {pid_a, pid_b}
 
-    parents = _git(repo.toplevel, "rev-list", "--parents", "-n", "1", merged_oid).split()[1:]
+    parents = git(repo.toplevel, "rev-list", "--parents", "-n", "1", merged_oid).split()[1:]
     assert parents == [local_oid, remote_oid]
 
     # Two diverged commits with identical root trees must still create a 2-parent merge commit.
@@ -303,7 +282,7 @@ def test_gset_merge_reuses_snapshot_and_creates_two_parent_commit_when_trees_equ
     merged_same_tree = merge_records_commits(
         repo, side1, side2, trusted_fps=trusted, ots_backend=backend
     )
-    parents_same = _git(
+    parents_same = git(
         repo.toplevel, "rev-list", "--parents", "-n", "1", merged_same_tree
     ).split()[1:]
     assert parents_same == [side1, side2]
@@ -313,8 +292,8 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     tmp_git_repo: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
-    c1 = _commit_files(tmp_git_repo, {"novel.md": b"original draft\n"})
+    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    c1 = commit_files(tmp_git_repo, {"novel.md": b"original draft\n"})
     repo = find_repo(tmp_git_repo)
     cfg = load_config(repo)
     expected_h = digest_hex(hash_tree(repo, c1))
@@ -323,7 +302,7 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     offline_backend = FakeOtsBackend(calendar_offline=True)
     with pytest.raises(FossilsError):
         stamp(repo, cfg, ots_backend=offline_backend)
-    assert _git(tmp_git_repo, "for-each-ref", PENDING_REF_PREFIX) == ""
+    assert git(tmp_git_repo, "for-each-ref", PENDING_REF_PREFIX) == ""
     assert not (repo.common_dir / "fossils" / "pending").exists()
 
     # 2. Normal stamp creates pending request and anchors c1.
@@ -350,9 +329,9 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     # 5. Amend HEAD on main to different content while pending; --update must NOT stamp new HEAD,
     # and once confirmed must still admit original anchored c1!
     (tmp_git_repo / "novel.md").write_bytes(b"rewritten draft\n")
-    _git(tmp_git_repo, "add", "novel.md")
-    _git(tmp_git_repo, "commit", "--amend", "-m", "amended")
-    amended_head = _git(tmp_git_repo, "rev-parse", "HEAD")
+    git(tmp_git_repo, "add", "novel.md")
+    git(tmp_git_repo, "commit", "--amend", "-m", "amended")
+    amended_head = git(tmp_git_repo, "rev-parse", "HEAD")
     assert amended_head != c1
 
     backend.confirmed = True
@@ -361,11 +340,11 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     assert rep_done.admitted[0][0] == expected_h
     assert rep_done.admitted[0][2] == 801000
     assert rep_done.pending_remaining == ()
-    assert _git(tmp_git_repo, "for-each-ref", PENDING_REF_PREFIX) == ""
+    assert git(tmp_git_repo, "for-each-ref", PENDING_REF_PREFIX) == ""
     assert list((repo.common_dir / "fossils" / "pending").iterdir()) == []
 
     # 6. Stamping an already-admitted content hash reuses formal proof.
-    c_same = _commit_files(tmp_git_repo, {"novel.md": b"original draft\n"}, msg="restore")
+    c_same = commit_files(tmp_git_repo, {"novel.md": b"original draft\n"}, msg="restore")
     assert digest_hex(hash_tree(repo, c_same)) == expected_h
     rep_reuse = stamp(repo, cfg, ots_backend=backend)
     assert rep_reuse.reused_proof_hash == expected_h
@@ -382,8 +361,8 @@ def test_concurrent_pending_cleanup_after_admission_does_not_crash(
 
     from fossils import stamp as stamp_mod
 
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
-    _commit_files(tmp_git_repo, {"doc.md": b"race\n"})
+    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    commit_files(tmp_git_repo, {"doc.md": b"race\n"})
     repo = find_repo(tmp_git_repo)
     cfg = load_config(repo)
 
@@ -397,7 +376,7 @@ def test_concurrent_pending_cleanup_after_admission_does_not_crash(
     def _racy_commit(*args, **kwargs):
         result = orig_commit(*args, **kwargs)
         # Simulate another concurrent process deleting both the pending ref and directory.
-        _git(tmp_git_repo, "update-ref", "-d", f"{PENDING_REF_PREFIX}{req_id}")
+        git(tmp_git_repo, "update-ref", "-d", f"{PENDING_REF_PREFIX}{req_id}")
         shutil.rmtree(repo.common_dir / "fossils" / "pending" / req_id)
         return result
 
@@ -425,8 +404,8 @@ def test_stamp_rejects_mismatched_companion_pub_before_calling_ots(
     pub_sibling = ssh_ed25519_key.with_name(f"{ssh_ed25519_key.name}.pub")
     orig_pub_bytes = pub_sibling.read_bytes()
 
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
-    _commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
+    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
     repo = find_repo(tmp_git_repo)
     cfg = load_config(repo)
 
@@ -448,7 +427,7 @@ def test_stamp_rejects_mismatched_companion_pub_before_calling_ots(
     with pytest.raises(FossilsError):
         stamp(repo, cfg, ots_backend=_RecordingBackend())
     assert ots_called is False
-    assert _git(tmp_git_repo, "for-each-ref", PENDING_REF_PREFIX) == ""
+    assert git(tmp_git_repo, "for-each-ref", PENDING_REF_PREFIX) == ""
     assert not (repo.common_dir / "fossils" / "pending").exists()
 
     # Case 2: If derived public key mismatches the signing key (e.g. encrypted key fallback to
@@ -460,7 +439,7 @@ def test_stamp_rejects_mismatched_companion_pub_before_calling_ots(
     with pytest.raises(VerificationError):
         stamp(repo, cfg, ots_backend=_RecordingBackend())
     assert ots_called is False
-    assert _git(tmp_git_repo, "for-each-ref", PENDING_REF_PREFIX) == ""
+    assert git(tmp_git_repo, "for-each-ref", PENDING_REF_PREFIX) == ""
     assert not (repo.common_dir / "fossils" / "pending").exists()
 
 
@@ -468,8 +447,8 @@ def test_stamp_calls_verify_strict_once_and_isolates_corrupt_pending(
     tmp_git_repo: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
-    c1 = _commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
+    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
     repo = find_repo(tmp_git_repo)
     cfg = load_config(repo)
     expected_h = digest_hex(hash_tree(repo, c1))
@@ -525,7 +504,7 @@ def test_records_commits_succeed_without_git_user_identity(
         check=True,
         capture_output=True,
     )
-    c1 = _git(clean_repo_dir, "rev-parse", "HEAD")
+    c1 = git(clean_repo_dir, "rev-parse", "HEAD")
 
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -540,7 +519,7 @@ def test_records_commits_succeed_without_git_user_identity(
     trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
     admit_proof_for_test(repo, commit_oid=c1, materials=mat, trusted_fps=trusted, ots_backend=backend)
 
-    ident = _git(
+    ident = git(
         clean_repo_dir,
         "show",
         "-s",
@@ -560,8 +539,8 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     from fossils import records as rec_mod
     from fossils import stamp as stamp_mod
 
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
-    c1 = _commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
+    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
     repo = find_repo(tmp_git_repo)
     cfg = load_config(repo)
 

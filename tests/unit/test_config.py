@@ -6,12 +6,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import git
 
 from fossils.git import Config, ConfigError, find_repo, load_config
-
-
-def _git(repo_dir: Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=repo_dir, check=True, capture_output=True)
 
 
 def test_load_config_defaults(tmp_git_repo: Path) -> None:
@@ -34,22 +31,22 @@ def test_load_config_defaults(tmp_git_repo: Path) -> None:
 
 
 def test_load_config_single_override_and_multivalue_order(tmp_git_repo: Path) -> None:
-    _git(tmp_git_repo, "config", "--local", "fossils.workBranch", "draft")
-    _git(tmp_git_repo, "config", "--local", "--add", "fossils.workBranch", "release")
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", "~/.ssh/id_ed25519")
-    _git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:first")
-    _git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:second")
-    _git(tmp_git_repo, "config", "--local", "fossils.remote", "vault")
-    _git(tmp_git_repo, "config", "--local", "fossils.remoteBranch", "encrypted")
-    _git(tmp_git_repo, "config", "--local", "--add", "fossils.ageRecipient", "age1aaa")
-    _git(tmp_git_repo, "config", "--local", "--add", "fossils.ageRecipient", "age1bbb")
-    _git(tmp_git_repo, "config", "--local", "--add", "fossils.ageIdentity", "/keys/a.key")
-    _git(tmp_git_repo, "config", "--local", "--add", "fossils.ageIdentity", "/keys/b.key")
-    _git(tmp_git_repo, "config", "--local", "fossils.chunkSizeMiB", "64")
-    _git(tmp_git_repo, "config", "--local", "fossils.publishRemote", "public")
-    _git(tmp_git_repo, "config", "--local", "fossils.publishBranch", "attestations")
-    _git(tmp_git_repo, "config", "--local", "fossils.otsBin", "/opt/bin/ots")
-    _git(tmp_git_repo, "config", "--local", "fossils.ageBin", "/opt/bin/age")
+    git(tmp_git_repo, "config", "--local", "fossils.workBranch", "draft")
+    git(tmp_git_repo, "config", "--local", "--add", "fossils.workBranch", "release")
+    git(tmp_git_repo, "config", "--local", "fossils.signingKey", "~/.ssh/id_ed25519")
+    git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:first")
+    git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:second")
+    git(tmp_git_repo, "config", "--local", "fossils.remote", "vault")
+    git(tmp_git_repo, "config", "--local", "fossils.remoteBranch", "encrypted")
+    git(tmp_git_repo, "config", "--local", "--add", "fossils.ageRecipient", "age1aaa")
+    git(tmp_git_repo, "config", "--local", "--add", "fossils.ageRecipient", "age1bbb")
+    git(tmp_git_repo, "config", "--local", "--add", "fossils.ageIdentity", "/keys/a.key")
+    git(tmp_git_repo, "config", "--local", "--add", "fossils.ageIdentity", "/keys/b.key")
+    git(tmp_git_repo, "config", "--local", "fossils.chunkSizeMiB", "64")
+    git(tmp_git_repo, "config", "--local", "fossils.publishRemote", "public")
+    git(tmp_git_repo, "config", "--local", "fossils.publishBranch", "attestations")
+    git(tmp_git_repo, "config", "--local", "fossils.otsBin", "/opt/bin/ots")
+    git(tmp_git_repo, "config", "--local", "fossils.ageBin", "/opt/bin/age")
 
     repo = find_repo(tmp_git_repo)
     cfg = load_config(repo)
@@ -104,7 +101,7 @@ def test_load_config_empty_optional_and_valueless_keys(tmp_git_repo: Path) -> No
 
 @pytest.mark.parametrize("bad_value", ["0", "-5", "abc", "3.5", "", "²"])
 def test_load_config_invalid_chunk_size_raises(tmp_git_repo: Path, bad_value: str) -> None:
-    _git(tmp_git_repo, "config", "--local", "fossils.chunkSizeMiB", bad_value)
+    git(tmp_git_repo, "config", "--local", "fossils.chunkSizeMiB", bad_value)
     repo = find_repo(tmp_git_repo)
     with pytest.raises(ConfigError) as exc_info:
         load_config(repo)
@@ -112,7 +109,7 @@ def test_load_config_invalid_chunk_size_raises(tmp_git_repo: Path, bad_value: st
 
 
 def test_load_config_empty_work_branch_raises(tmp_git_repo: Path) -> None:
-    _git(tmp_git_repo, "config", "--local", "fossils.workBranch", "")
+    git(tmp_git_repo, "config", "--local", "fossils.workBranch", "")
     repo = find_repo(tmp_git_repo)
     with pytest.raises(ConfigError):
         load_config(repo)

@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import commit_file, git
 
 from fossils.git import (
     ConflictError,
@@ -21,21 +22,9 @@ from fossils.git import (
 )
 
 
-def _git(repo_dir: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=repo_dir, check=True, capture_output=True)
-    return proc.stdout.decode("ascii").strip()
-
-
-def _commit(repo_dir: Path, filename: str, content: str, msg: str) -> str:
-    (repo_dir / filename).write_text(content, encoding="utf-8")
-    _git(repo_dir, "add", filename)
-    _git(repo_dir, "commit", "-m", msg)
-    return _git(repo_dir, "rev-parse", "HEAD")
-
-
 def test_update_refs_atomic_create_update_delete_and_rollback(tmp_git_repo: Path) -> None:
-    c1 = _commit(tmp_git_repo, "a.txt", "1", "c1")
-    c2 = _commit(tmp_git_repo, "a.txt", "2", "c2")
+    c1 = commit_file(tmp_git_repo, "a.txt", b"1", "c1")
+    c2 = commit_file(tmp_git_repo, "a.txt", b"2", "c2")
     repo = find_repo(tmp_git_repo)
 
     # Atomic batch create.
@@ -93,13 +82,13 @@ def test_update_refs_atomic_create_update_delete_and_rollback(tmp_git_repo: Path
 
 
 def test_ahead_behind_all_relations(tmp_git_repo: Path) -> None:
-    c1 = _commit(tmp_git_repo, "file.txt", "v1", "c1")
-    c2 = _commit(tmp_git_repo, "file.txt", "v2", "c2")
-    c3 = _commit(tmp_git_repo, "file.txt", "v3", "c3")
+    c1 = commit_file(tmp_git_repo, "file.txt", b"v1", "c1")
+    c2 = commit_file(tmp_git_repo, "file.txt", b"v2", "c2")
+    c3 = commit_file(tmp_git_repo, "file.txt", b"v3", "c3")
 
-    _git(tmp_git_repo, "checkout", "-b", "other", c1)
-    c4 = _commit(tmp_git_repo, "other.txt", "side", "c4")
-    _git(tmp_git_repo, "checkout", "main")
+    git(tmp_git_repo, "checkout", "-b", "other", c1)
+    c4 = commit_file(tmp_git_repo, "other.txt", b"side", "c4")
+    git(tmp_git_repo, "checkout", "main")
 
     repo = find_repo(tmp_git_repo)
     assert ahead_behind(repo, c3, c3) == (0, 0)
@@ -110,7 +99,7 @@ def test_ahead_behind_all_relations(tmp_git_repo: Path) -> None:
 
 
 def test_hash_blobs_batch_edge_cases(tmp_git_repo: Path) -> None:
-    c1 = _commit(tmp_git_repo, "a.txt", "hello", "c1")
+    c1 = commit_file(tmp_git_repo, "a.txt", b"hello", "c1")
     repo = find_repo(tmp_git_repo)
 
     assert hash_blobs_batch(repo, []) == {}
@@ -135,7 +124,7 @@ def test_hash_blobs_batch_edge_cases(tmp_git_repo: Path) -> None:
     ],
 )
 def test_update_refs_atomic_rejects_invalid_oids(tmp_git_repo: Path, bad_oid: str) -> None:
-    c1 = _commit(tmp_git_repo, "a.txt", "1", "c1")
+    c1 = commit_file(tmp_git_repo, "a.txt", b"1", "c1")
     repo = find_repo(tmp_git_repo)
 
     # Invalid new_oid must raise FossilsError (NOT ConflictError).
@@ -226,13 +215,13 @@ def test_bundle_list_heads_valid_utf8_and_rejects_non_utf8_ref(
     tmp_path: Path,
 ) -> None:
     """Valid UTF-8 bundle heads parse normally; non-UTF-8 refnames fail closed with exit code 3."""
-    c1 = _commit(tmp_git_repo, "a.txt", "1", "c1")
+    c1 = commit_file(tmp_git_repo, "a.txt", b"1", "c1")
     repo = find_repo(tmp_git_repo)
 
     utf8_ref = "refs/heads/café"
-    _git(tmp_git_repo, "update-ref", utf8_ref, c1)
+    git(tmp_git_repo, "update-ref", utf8_ref, c1)
     valid_bundle = tmp_path / "valid.bundle"
-    _git(tmp_git_repo, "bundle", "create", str(valid_bundle), "refs/heads/main", utf8_ref)
+    git(tmp_git_repo, "bundle", "create", str(valid_bundle), "refs/heads/main", utf8_ref)
     bundle_verify(repo, valid_bundle)
     assert set(bundle_list_heads(repo, valid_bundle)) == {
         (c1, "refs/heads/main"),
