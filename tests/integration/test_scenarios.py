@@ -31,7 +31,7 @@ from fossils.records import RECORDS_REF, load_proofs_subtree, load_records_map
 from fossils.signing import derive_public_key, public_key_fingerprint
 from fossils.stamp import list_pending_ids, stamp
 from fossils.status import collect_status, format_status
-from fossils.sync import REMOTE_WORK_REF, epull, epush
+from fossils.sync import REMOTE_RECORDS_REF, REMOTE_WORK_REF, epull, epush
 
 
 def _configure_device(
@@ -133,7 +133,7 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
     v2 = commit_file(dev_b, "novel.md", b"Chapter 1 + Chapter 2 on the train\n", "v2")
     push_b2 = epush(repo_b, Config.from_repo(repo_b))
     assert push_b2.mode == "delta"
-    assert push_b2.work_oid == v2
+    assert repo_b.resolve_ref(REMOTE_WORK_REF) == v2
 
     # 4. Back on desktop A: epull advances main to V2 while V1 pending ref still protects V1.
     pull_a2 = epull(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
@@ -182,7 +182,7 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
     push_b4 = epush(repo_b, Config.from_repo(repo_b))
     assert push_b4.mode == "delta"
     assert push_b4.records_untouched is True
-    assert push_b4.work_oid == v3
+    assert repo_b.resolve_ref(REMOTE_WORK_REF) == v3
 
     # 9. Desktop A pulls V3 while preserving both V1 and V2 formal proofs.
     pull_a4 = epull(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
@@ -589,7 +589,11 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
     stamped_h1s: list[str] = []
     fresh_c_counter = 0
 
-    def _verify_fresh_recovery(expected_work_oid: str, expected_records_oid: str) -> None:
+    def _verify_fresh_recovery(
+        expected_work_oid: str | None, expected_records_oid: str | None
+    ) -> None:
+        assert expected_work_oid is not None
+        assert expected_records_oid is not None
         nonlocal fresh_c_counter
         fresh_c_counter += 1
         dev_c = init_repo(tmp_path / f"fresh_c_{fresh_c_counter}")
@@ -650,15 +654,21 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
             try:
                 res = epush(repo, cfg)
                 if not res.nothing_to_push:
-                    _verify_fresh_recovery(res.work_oid, res.records_oid)
+                    _verify_fresh_recovery(
+                        repo.resolve_ref(REMOTE_WORK_REF),
+                        repo.resolve_ref(REMOTE_RECORDS_REF),
+                    )
             except ConflictError:
                 pass
 
         elif action == "epush_full":
             force = rng.choice([False, True])
             try:
-                res = epush(repo, cfg, full=True, force=force)
-                _verify_fresh_recovery(res.work_oid, res.records_oid)
+                epush(repo, cfg, full=True, force=force)
+                _verify_fresh_recovery(
+                    repo.resolve_ref(REMOTE_WORK_REF),
+                    repo.resolve_ref(REMOTE_RECORDS_REF),
+                )
             except ConflictError:
                 pass
 
@@ -712,10 +722,16 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
         try:
             res = epush(repo, cfg)
             if not res.nothing_to_push:
-                _verify_fresh_recovery(res.work_oid, res.records_oid)
+                _verify_fresh_recovery(
+                    repo.resolve_ref(REMOTE_WORK_REF),
+                    repo.resolve_ref(REMOTE_RECORDS_REF),
+                )
         except ConflictError:
-            res = epush(repo, cfg, full=True, force=True)
-            _verify_fresh_recovery(res.work_oid, res.records_oid)
+            epush(repo, cfg, full=True, force=True)
+            _verify_fresh_recovery(
+                repo.resolve_ref(REMOTE_WORK_REF),
+                repo.resolve_ref(REMOTE_RECORDS_REF),
+            )
 
     epull(repos["B"], Config.from_repo(repos["B"]), ots_backend=backend)
     assert _snapshot_files(dev_a) == _snapshot_files(dev_b)

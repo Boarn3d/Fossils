@@ -52,8 +52,6 @@ class PushResult:
     mode: str
     outer_commit: str | None
     package_name: str | None
-    work_oid: str
-    records_oid: str
     nothing_to_push: bool = False
     records_untouched: bool = False
 
@@ -424,10 +422,6 @@ def _epush_locked(
                 mode="delta",
                 outer_commit=None,
                 package_name=None,
-                work_oid=local_work,
-                records_oid=(
-                    remote_records if records_untouched else (local_records or remote_records)
-                ),
                 nothing_to_push=True,
                 records_untouched=records_untouched,
             )
@@ -529,8 +523,6 @@ def _epush_locked(
         mode=mode,
         outer_commit=new_outer_oid,
         package_name=pkg_display,
-        work_oid=local_work,
-        records_oid=new_remote_records,
         records_untouched=records_untouched,
     )
 
