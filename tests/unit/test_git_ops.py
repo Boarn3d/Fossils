@@ -94,17 +94,20 @@ def test_ahead_behind_all_relations(tmp_git_repo: Path) -> None:
     assert repo.ahead_behind(c2, c4) == (1, 1)
 
 
-def test_hash_blobs_batch_edge_cases(tmp_git_repo: Path) -> None:
+def test_stream_blobs_batch_edge_cases(tmp_git_repo: Path) -> None:
     c1 = commit_file(tmp_git_repo, "a.txt", b"hello", "c1")
     repo = Repo.open(tmp_git_repo)
 
-    assert repo.hash_blobs_batch([]) == {}
+    def _unexpected_blob(*_args: object) -> None:
+        pytest.fail("on_blob callback should not be invoked")
+
+    repo.stream_blobs_batch([], _unexpected_blob)
 
     with pytest.raises(FossilsError):
-        repo.hash_blobs_batch([c1])  # commit, not blob
+        repo.stream_blobs_batch([c1], _unexpected_blob)  # commit, not blob
 
     with pytest.raises(FossilsError):
-        repo.hash_blobs_batch(["0" * 40])  # missing object
+        repo.stream_blobs_batch(["0" * 40], _unexpected_blob)  # missing object
 
 
 def test_hash_files_write_batch_and_errors(tmp_git_repo: Path, tmp_path: Path) -> None:

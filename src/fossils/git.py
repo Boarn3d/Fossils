@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import hashlib
 import os
 import re
 import shutil
@@ -548,20 +547,6 @@ class Repo:
 
         self.stream_blobs_batch(unique_oids, _read_one)
         return blobs
-
-    def hash_blobs_batch(self, oids: Sequence[str]) -> dict[str, str]:
-        """Stream raw blobs via one `git cat-file --batch` and return SHA-256 hex digests."""
-        unique_oids = list(dict.fromkeys(oids))
-        digests: dict[str, str] = {}
-
-        def _hash_one(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
-            hasher = hashlib.sha256()
-            for chunk in iter_blob_chunks(stream, size, oid):
-                hasher.update(chunk)
-            digests[oid] = hasher.hexdigest()
-
-        self.stream_blobs_batch(unique_oids, _hash_one)
-        return digests
 
     def extract_blobs_batch(self, items: Sequence[tuple[str, Path]]) -> None:
         """Stream multiple Git blobs to regular files (respecting umask) in one batch process."""
