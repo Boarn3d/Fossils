@@ -122,30 +122,40 @@ def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.Monk
         env = kwargs.get("env")
         cwd = kwargs.get("cwd")
         calls.append((cmd, env if isinstance(env, dict) else None, cwd if isinstance(cwd, Path) else None))
-        return subprocess.CompletedProcess(
-            args=cmd,
-            returncode=0,
-            stdout=b"",
-            stderr=(
-                b"Success! Bitcoin block 820005 attests existence as of 2024-01-01\n"
-                b"Success! Bitcoin block 820000 attests existence as of 2024-01-01\n"
-            ),
-        )
+        if "verify" in cmd:
+            # Real `ots verify` sorts attestations ascending and breaks on the first verified block.
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout=b"",
+                stderr=b"Success! Bitcoin block 820000 attests existence as of 2024-01-01\n",
+            )
+        if cmd[1] == "info":
+            # Later confirmed block (820005), duplicate 820000, and PendingAttestation must pass.
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout=_info_stdout(signed, 820005, 820000, 820000, include_pending=True),
+                stderr=b"",
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
     backend = CliOtsBackend("/usr/local/bin/ots")
     result = backend.verify_strict(signed, valid_ots)
     assert result == OtsResult(block_height=820000)
-    # Single subprocess per proof: calls `ots verify` directly without redundant `ots info`.
-    assert len(calls) == 1
-    cmd, env, cwd = calls[0]
-    assert cmd[0] == "/usr/local/bin/ots"
-    assert "--no-cache" not in cmd
-    assert "--no-default-whitelist" in cmd
-    assert "verify" in cmd
-    assert env is not None and cwd is not None
-    assert env["XDG_CACHE_HOME"] == str(cwd / "cache")
-    assert env.get("HOME") == os.environ.get("HOME")
+    assert len(calls) == 2
+    verify_cmd, verify_env, verify_cwd = calls[0]
+    info_cmd, _info_env, info_cwd = calls[1]
+    assert verify_cmd[0] == "/usr/local/bin/ots"
+    assert "--no-cache" not in verify_cmd
+    assert "--no-default-whitelist" in verify_cmd
+    assert "verify" in verify_cmd
+    assert verify_env is not None and verify_cwd is not None
+    assert verify_env["XDG_CACHE_HOME"] == str(verify_cwd / "cache")
+    assert verify_env.get("HOME") == os.environ.get("HOME")
+    assert info_cmd == ["/usr/local/bin/ots", "info", verify_cmd[-1]]
+    assert info_cwd == verify_cwd
 
     # Pending-only output from `ots verify` maps cleanly to PendingOtsError.
     monkeypatch.setattr(
@@ -177,6 +187,60 @@ def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.Monk
     )
     with pytest.raises(VerificationError):
         backend.verify_strict(signed, valid_ots)
+
+
+def test_cli_ots_backend_verify_strict_rejects_unverified_bitcoin_branch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signed = b"signed-material"
+    forked_ots = make_fake_ots_proof(signed, block_height=850000)
+    backend = CliOtsBackend("ots")
+
+    def _run_with_info(
+        info_returncode: int, info_stdout: bytes, info_stderr: bytes = b""
+    ) -> object:
+        def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            if "verify" in cmd:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=b"",
+                    stderr=(
+                        b"BitcoinBlockHeaderAttestation(1) verification failed\n"
+                        b"Success! Bitcoin block 850000 attests existence as of 2024-06-01\n"
+                    ),
+                )
+            if cmd[1] == "info":
+                return subprocess.CompletedProcess(cmd, info_returncode, info_stdout, info_stderr)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        return _fake_run
+
+    # Forked receipt with confirmed 850000 + unverified forged block 1 must be rejected.
+    monkeypatch.setattr(
+        subprocess, "run", _run_with_info(0, _info_stdout(signed, 850000, 1))
+    )
+    with pytest.raises(VerificationError, match="unverified Bitcoin block attestations: 1"):
+        backend.verify_strict(signed, forked_ots)
+
+    # Earlier unverified block (849999) is rejected while higher unvisited block (850001) is not flagged.
+    monkeypatch.setattr(
+        subprocess, "run", _run_with_info(0, _info_stdout(signed, 850000, 849999, 850001))
+    )
+    with pytest.raises(VerificationError, match=r"unverified Bitcoin block attestations: 849999$"):
+        backend.verify_strict(signed, forked_ots)
+
+    # Non-zero exit from `ots info` cross-check must fail closed.
+    monkeypatch.setattr(subprocess, "run", _run_with_info(1, b"", b"Invalid timestamp"))
+    with pytest.raises(VerificationError, match="ots info failed"):
+        backend.verify_strict(signed, forked_ots)
+
+    # `ots info` reporting no Bitcoin block attestations must fail closed.
+    monkeypatch.setattr(
+        subprocess, "run", _run_with_info(0, _info_stdout(signed, include_pending=True))
+    )
+    with pytest.raises(VerificationError, match="no Bitcoin block attestations"):
+        backend.verify_strict(signed, forked_ots)
 
 
 def test_cli_ots_backend_stamp_and_upgrade(monkeypatch: pytest.MonkeyPatch) -> None:
