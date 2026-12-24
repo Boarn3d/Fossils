@@ -60,8 +60,7 @@ def _make_materials(
 
 def test_validate_digest_h1_and_proof_id_framing() -> None:
     d = b"h1:d1qlo+v86jD69+vuMm3hwQ7M7YeHOQXvrFBgf8uzytM=\n"
-    raw, h_hex = validate_digest_h1(d)
-    assert len(raw) == 32
+    h_hex = validate_digest_h1(d)
     assert h_hex == "775aa5a3ebfcea30faf7ebee326de1c10ecced87873905efac50607fcbb3cad3"
 
     for bad in (d[:-1], b"h1:short=\n", b"h2:" + d[3:], d + b"x"):
@@ -89,11 +88,12 @@ def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
     repo = find_repo(tmp_git_repo)
     expected_h = "775aa5a3ebfcea30faf7ebee326de1c10ecced87873905efac50607fcbb3cad3"
 
-    assert parse_version_selector(repo, "HEAD") == (c1, expected_h)
-    assert parse_version_selector(repo, c1[:7]) == (c1, expected_h)
-    assert parse_version_selector(
-        repo, "h1:d1qlo+v86jD69+vuMm3hwQ7M7YeHOQXvrFBgf8uzytM="
-    ) == (None, expected_h)
+    assert parse_version_selector(repo, "HEAD") == expected_h
+    assert parse_version_selector(repo, c1[:7]) == expected_h
+    assert (
+        parse_version_selector(repo, "h1:d1qlo+v86jD69+vuMm3hwQ7M7YeHOQXvrFBgf8uzytM=")
+        == expected_h
+    )
 
     for bad in ("", "h1:invalid", f"h1-hex:{expected_h}", "nonexistent-ref"):
         with pytest.raises(ConfigError):

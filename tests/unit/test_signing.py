@@ -165,5 +165,17 @@ def test_trusted_fingerprint_set_combines_signing_key_and_config(
 
     # Missing configured signingKey must raise ConfigError.
     git(tmp_git_repo, "config", "--local", "fossils.signingKey", "/no/such/key")
-    with pytest.raises(ConfigError):
-        trusted_fingerprint_set(repo, load_config(repo))
+    with pytest.raises(ConfigError, match="signing key not found"):
+        trusted_fingerprint_set(repo, load_config(repo), require_non_empty=True)
+
+
+def test_trusted_fingerprint_set_require_non_empty(tmp_git_repo: Path) -> None:
+    repo = find_repo(tmp_git_repo)
+    cfg = load_config(repo)
+
+    assert trusted_fingerprint_set(repo, cfg) == frozenset()
+    with pytest.raises(
+        ConfigError,
+        match=r"no trusted fingerprints configured \(set fossils\.signingKey or fossils\.trustedFingerprint\)",
+    ):
+        trusted_fingerprint_set(repo, cfg, require_non_empty=True)

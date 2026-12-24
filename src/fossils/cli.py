@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fossils import __version__
 from fossils.export import export_proof, verify_proof_dir
-from fossils.git import ConfigError, FossilsError, find_repo, load_config
+from fossils.git import ConfigError, FossilsError, find_repo, load_config, redact_url
 from fossils.ots import CliOtsBackend
 from fossils.publish import publish_proofs
 from fossils.signing import trusted_fingerprint_set
@@ -197,15 +197,17 @@ def _cmd_epull(args: argparse.Namespace) -> int:
 
 def _cmd_publish(args: argparse.Namespace) -> int:
     repo = find_repo()
+    config = load_config(repo)
     result = publish_proofs(
         repo,
-        load_config(repo),
+        config,
         version=args.version,
         publish_all=args.publish_all,
         remote=args.remote,
         branch=args.branch,
     )
-    display_target = result.remote_display or result.remote_url
+    target_remote = args.remote if args.remote is not None else config.publish_remote
+    display_target = redact_url(target_remote) if target_remote else result.remote_url
     if result.nothing_to_publish:
         print(f"up to date: {display_target} ({result.branch} @ {result.commit_oid[:12]})")
         return 0

@@ -57,7 +57,6 @@ class PublishResult:
     commit_oid: str
     published_paths: tuple[str, ...]
     nothing_to_publish: bool = False
-    remote_display: str = ""
 
 
 def _strip_git_suffix(path: str) -> str:
@@ -69,8 +68,8 @@ def _strip_git_suffix(path: str) -> str:
     return path
 
 
-def _parse_network_url(url: str) -> tuple[str, str, int | None, str]:
-    """Parse network URL (`scheme://...` or SCP `host:path`) into `(scheme, host, port, path)`."""
+def _parse_network_url(url: str) -> tuple[str, int | None, str]:
+    """Parse network URL (`scheme://...` or SCP `host:path`) into `(host, port, path)`."""
     text = url.strip()
     if "://" in text:
         try:
@@ -83,8 +82,8 @@ def _parse_network_url(url: str) -> tuple[str, str, int | None, str]:
         if not host:
             raise ConfigError(f"missing host in URL: {redact_url(url)!r}")
         port = None if raw_port == _DEFAULT_PORTS.get(scheme) else raw_port
-        path = _strip_git_suffix(unquote(parsed.path))
-        return scheme, host, port, path
+        path = _strip_git_suffix(unquote(parsed.path)).lstrip("/")
+        return host, port, path
 
     host_part, path_part = text.split(":", 1)
     host = host_part.rsplit("@", 1)[-1].lower().rstrip(".")
@@ -92,12 +91,12 @@ def _parse_network_url(url: str) -> tuple[str, str, int | None, str]:
         host = host[1:-1].rstrip(".")
     if not host:
         raise ConfigError(f"missing host in URL: {redact_url(url)!r}")
-    path = "/" + _strip_git_suffix(unquote(path_part)).lstrip("/")
-    return "ssh", host, None, path
+    path = _strip_git_suffix(unquote(path_part)).lstrip("/")
+    return host, None, path
 
 
 def _normalize_url_key(url: str) -> str:
-    """Normalize local, `file://`, HTTP(S), and SSH URLs (dropping userinfo/default port)."""
+    """Normalize local, `file://`, HTTP(S), and SSH URLs into a scheme-independent key."""
     text = url.strip()
     if text.startswith("file://"):
         try:
@@ -106,20 +105,11 @@ def _normalize_url_key(url: str) -> str:
             raise ConfigError(f"invalid URL: {redact_url(url)!r}") from exc
         return _strip_git_suffix(str(Path(unquote(parsed.path)).resolve()))
     if "://" in text or ":" in text.split("/", 1)[0]:
-        scheme, host, port, path = _parse_network_url(text)
+        host, port, path = _parse_network_url(text)
         host_fmt = f"[{host}]" if ":" in host else host
         netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
-        return f"{scheme}://{netloc}{path}"
+        return f"net://{netloc}/{path}"
     return _strip_git_suffix(str(Path(text).expanduser().resolve()))
-
-
-def _url_host_path(url: str) -> tuple[str, int | None, str] | None:
-    """Extract scheme-independent `(host, custom_port, normalized_path)` for network URLs."""
-    text = url.strip()
-    if text.startswith("file://") or ("://" not in text and ":" not in text.split("/", 1)[0]):
-        return None
-    _scheme, host, port, path = _parse_network_url(text)
-    return host, port, path.lstrip("/")
 
 
 def _guard_publish_target(repo: Repo, config: Config, target_url: str, branch: str) -> None:
@@ -129,7 +119,6 @@ def _guard_publish_target(repo: Repo, config: Config, target_url: str, branch: s
         raise ConfigError(f"invalid publish branch name: {branch!r}")
 
     target_key = _normalize_url_key(target_url)
-    target_hp = _url_host_path(target_url)
 
     if config.remote is not None:
         enc_urls = (
@@ -137,9 +126,7 @@ def _guard_publish_target(repo: Repo, config: Config, target_url: str, branch: s
             resolve_remote_url(repo, config.remote, push=True),
         )
         enc_keys = {_normalize_url_key(u) for u in enc_urls}
-        enc_hps = {hp for u in enc_urls if (hp := _url_host_path(u)) is not None}
-        same_remote = (target_key in enc_keys) or (target_hp is not None and target_hp in enc_hps)
-        if same_remote and branch == config.remote_branch:
+        if target_key in enc_keys and branch == config.remote_branch:
             raise ConfigError(
                 f"refusing to publish onto encrypted sync branch {branch!r} of "
                 f"{redact_url(target_url)}"
@@ -186,7 +173,7 @@ def _select_and_verify_proofs(
         return selected
 
     assert version is not None
-    _, h_hex = parse_version_selector(repo, version)
+    h_hex = parse_version_selector(repo, version)
     h_tree = resolve_ref(repo, f"{records_oid}:proofs/h1/{h_hex}")
     if h_tree is None:
         raise VerificationError(f"no formal proof found for h1/{h_hex}")
@@ -227,7 +214,7 @@ def _parse_public_tip(
 
     tree_oids, remote_proofs = read_proofs_subtree_batch(pub_repo, root[b"proofs"].oid)
     for (h_hex, pid), materials in remote_proofs.items():
-        _, actual_h = validate_digest_h1(materials.digest_h1)
+        actual_h = validate_digest_h1(materials.digest_h1)
         if actual_h != h_hex:
             raise VerificationError(
                 f"remote public proof digest mismatch at proofs/h1/{h_hex}/{pid}/"
@@ -285,15 +272,9 @@ def publish_proofs(
         raise ConfigError("no publish remote specified and fossils.publishRemote is not configured")
     target_branch = branch if branch is not None else config.publish_branch
     target_url = resolve_remote_url(repo, target_remote, push=True)
-    remote_display = redact_url(target_remote)
     _guard_publish_target(repo, config, target_url, target_branch)
 
-    trusted_fps = trusted_fingerprint_set(repo, config)
-    if not trusted_fps:
-        raise ConfigError(
-            "no trusted fingerprints configured (set fossils.signingKey or "
-            "fossils.trustedFingerprint)"
-        )
+    trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
 
     records_oid = resolve_ref(repo, RECORDS_REF)
     if records_oid is None:
@@ -361,7 +342,6 @@ def publish_proofs(
                 commit_oid=remote_head,
                 published_paths=(),
                 nothing_to_publish=True,
-                remote_display=remote_display,
             )
 
         parents = [remote_head] if remote_head is not None else []
@@ -378,7 +358,6 @@ def publish_proofs(
                 commit_oid=new_commit,
                 published_paths=tuple(newly_added),
                 nothing_to_publish=False,
-                remote_display=remote_display,
             )
 
         stderr = redact_url(push_proc.stderr.decode("utf-8", errors="replace").strip())
