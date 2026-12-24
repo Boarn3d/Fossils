@@ -435,6 +435,37 @@ class Repo:
             line.endswith(b" missing") for line in proc.stdout.splitlines()
         )
 
+    def list_small_blobs(
+        self,
+        rev_args: Sequence[str],
+        *,
+        max_bytes: int,
+    ) -> list[tuple[str, bytes]]:
+        """Return `(blob_oid, path_bytes)` for reachable blobs `<= max_bytes` in `rev_args`."""
+        if not rev_args:
+            return []
+        proc = self._git(["-c", "core.quotePath=false", "rev-list", "--objects", *rev_args])
+        oid_to_path: dict[str, bytes] = {}
+        for line in proc.stdout.splitlines():
+            if not line:
+                continue
+            oid_b, _, path_b = line.partition(b" ")
+            oid = oid_b.decode("ascii")
+            if oid not in oid_to_path:
+                oid_to_path[oid] = path_b
+        if not oid_to_path:
+            return []
+
+        payload = ("\n".join(oid_to_path) + "\n").encode("ascii")
+        check_proc = self._git(["cat-file", "--batch-check"], input_bytes=payload)
+        small: list[tuple[str, bytes]] = []
+        for line in check_proc.stdout.splitlines():
+            parts = line.split(b" ")
+            if len(parts) == 3 and parts[1] == b"blob" and int(parts[2]) <= max_bytes:
+                oid = parts[0].decode("ascii")
+                small.append((oid, oid_to_path[oid]))
+        return small
+
     def stream_blobs_batch(
         self,
         oids: Sequence[str],

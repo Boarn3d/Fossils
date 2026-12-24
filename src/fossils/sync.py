@@ -15,6 +15,7 @@ from pathlib import Path
 
 from fossils.age import decrypt_git_blobs_to_file, encrypt_stream_to_tree, ordered_part_items
 from fossils.config import Config
+from fossils.dirhash import LFS_POINTER_MAX_BYTES, is_git_lfs_pointer
 from fossils.git import (
     ConfigError,
     ConflictError,
@@ -255,6 +256,22 @@ def _store_encrypted_entry(outer_repo: Repo, pkg_path: Path) -> TreeEntry:
         ]
         return TreeEntry("040000", "tree", outer_repo.mktree(part_entries), name_b)
     raise FossilsError(f"missing generated ciphertext output: {pkg_path}")
+
+
+def _reject_git_lfs_pointers(repo: WorkRepo, rev_args: list[str]) -> None:
+    """Fail closed if any reachable blob in `rev_args` is a Git LFS v1 pointer."""
+    small_blobs = repo.list_small_blobs(rev_args, max_bytes=LFS_POINTER_MAX_BYTES)
+    if not small_blobs:
+        return
+    oids = [oid for oid, _ in small_blobs]
+    blobs = repo.read_blobs_batch(oids, max_sizes={oid: LFS_POINTER_MAX_BYTES for oid in oids})
+    for oid, path_b in small_blobs:
+        if is_git_lfs_pointer(blobs[oid]):
+            label = path_b.decode("utf-8", errors="replace") or oid
+            raise VerificationError(
+                f"Git LFS pointer detected in work history ({label!r}); "
+                "Fossils does not support external Git LFS objects"
+            )
 
 
 def _create_verified_encrypted_bundle(
@@ -536,6 +553,7 @@ def _epush_locked(
             assert local_records is not None
             pkg_name = "base.age"
             pkg_display = "base.age"
+            _reject_git_lfs_pointers(repo, [work_ref])
             bundle_args = [work_ref, RECORDS_REF]
             expected_heads = {(local_work, work_ref), (local_records, RECORDS_REF)}
         else:
@@ -545,6 +563,7 @@ def _epush_locked(
             bundle_args = []
             expected_heads = set()
             if push_work:
+                _reject_git_lfs_pointers(repo, [work_ref, f"^{remote_work}"])
                 bundle_args.extend([work_ref, f"^{remote_work}"])
                 expected_heads.add((local_work, work_ref))
             if push_records:

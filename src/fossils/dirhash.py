@@ -5,13 +5,43 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 import stat
 from pathlib import Path
+from typing import IO
 
-from fossils.git import Repo, VerificationError
+from fossils.git import Repo, VerificationError, iter_blob_chunks
 
 _CHUNK_SIZE = 65536
 _ALLOWED_BLOB_MODES = frozenset({"100644", "100755"})
+LFS_POINTER_MAX_BYTES = 1024
+_LFS_VERSION_LINE = b"version https://git-lfs.github.com/spec/v1"
+_LFS_OID_RE = re.compile(rb"\Aoid sha256:[0-9a-f]{64}\Z")
+_LFS_SIZE_RE = re.compile(rb"\Asize [0-9]+\Z")
+_LFS_EXT_RE = re.compile(rb"\Aext-[0-9]+-[a-z0-9.-]+ [^\r\n]+\Z")
+
+
+def is_git_lfs_pointer(data: bytes) -> bool:
+    """Return True iff `data` strictly matches the Git LFS v1 pointer specification."""
+    if len(data) > LFS_POINTER_MAX_BYTES or not data.startswith(_LFS_VERSION_LINE + b"\n"):
+        return False
+    lines = data.splitlines()
+    if len(lines) < 3 or lines[0] != _LFS_VERSION_LINE:
+        return False
+    has_oid = False
+    has_size = False
+    for line in lines[1:]:
+        if _LFS_OID_RE.fullmatch(line):
+            if has_oid:
+                return False
+            has_oid = True
+        elif _LFS_SIZE_RE.fullmatch(line):
+            if has_size:
+                return False
+            has_size = True
+        elif not _LFS_EXT_RE.fullmatch(line):
+            return False
+    return has_oid and has_size
 
 
 def validate_path(raw_path: bytes, seen_casefold: set[str]) -> bytes:
@@ -96,8 +126,16 @@ def hash_directory(root: Path) -> bytes:
         with os.fdopen(fd, "rb") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 raise VerificationError(f"unsupported non-regular file: {rel_bytes!r}")
+            prefix = bytearray()
             while chunk := handle.read(_CHUNK_SIZE):
+                if len(prefix) <= LFS_POINTER_MAX_BYTES:
+                    prefix.extend(chunk[: LFS_POINTER_MAX_BYTES + 1 - len(prefix)])
                 file_hash.update(chunk)
+            if len(prefix) <= LFS_POINTER_MAX_BYTES and is_git_lfs_pointer(bytes(prefix)):
+                raise VerificationError(
+                    f"Git LFS pointer not allowed in work snapshot: {rel_bytes!r}; "
+                    "Fossils only supports objects stored inside Git (not external Git LFS)"
+                )
         summary.update(file_hash.hexdigest().encode("ascii") + b"  " + rel_bytes + b"\n")
 
     return summary.digest()
@@ -129,7 +167,27 @@ def hash_tree(
     # Re-sort explicitly by full relative path UTF-8 bytes rather than trusting Git tree order.
     validated.sort(key=lambda item: item[0])
 
-    blob_hashes = repo.hash_blobs_batch([oid for _, oid in validated])
+    unique_oids = list(dict.fromkeys(oid for _, oid in validated))
+    oid_to_path: dict[str, bytes] = {}
+    for rel_bytes, oid in validated:
+        oid_to_path.setdefault(oid, rel_bytes)
+    blob_hashes: dict[str, str] = {}
+
+    def _hash_and_check(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
+        hasher = hashlib.sha256()
+        small_buf = bytearray() if size <= LFS_POINTER_MAX_BYTES else None
+        for chunk in iter_blob_chunks(stream, size, oid):
+            if small_buf is not None:
+                small_buf.extend(chunk)
+            hasher.update(chunk)
+        if small_buf is not None and is_git_lfs_pointer(bytes(small_buf)):
+            raise VerificationError(
+                f"Git LFS pointer not allowed in Git tree: {oid_to_path[oid]!r}; "
+                "Fossils only supports objects stored inside Git (not external Git LFS)"
+            )
+        blob_hashes[oid] = hasher.hexdigest()
+
+    repo.stream_blobs_batch(unique_oids, _hash_and_check)
 
     summary = hashlib.sha256()
     for rel_bytes, oid in validated:

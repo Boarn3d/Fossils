@@ -19,7 +19,7 @@ This document specifies the exact on-disk formats, cryptographic constructions, 
 
 Given a Git tree or exported `work/` directory:
 
-1. Walk all regular files (rejecting symlinks, submodules, FIFOs/devices, control characters, empty/`.`/`..` segments, `.git` components, non-UTF-8 paths, and case-folding path collisions).
+1. Walk all regular files (rejecting symlinks, submodules, Git LFS v1 pointers, FIFOs/devices, control characters, empty/`.`/`..` segments, `.git` components, non-UTF-8 paths, and case-folding path collisions).
 2. Read each file's raw bytes as-is (no CRLF conversion, no Unicode normalization). Ignore empty directories, file permissions, and timestamps.
 3. Sort relative paths (using `/` separators, no leading `/`) by UTF-8 byte order ascending.
 4. Compute:
@@ -240,6 +240,6 @@ Every exported folder (`fossils export`) and every published branch (`fossils pu
 - **Not protected / out of scope**:
   - **Authorship & identity**: Cryptographic proofs establish snapshot existence and possession of the signing private key by a Bitcoin block time; real-world identity, originality, and legal rights require separate evidence.
   - **Remote & network metadata**: The encrypted sync host can observe ciphertext sizes, chunk counts, push timestamps/frequency, outer commit history, and network/account metadata; published proofs expose digests, public keys, signatures, and timestamps (allowing correlation across records sharing a key or verification of candidate work).
-  - **Sync scope & availability**: Encrypted sync covers only the configured `work_branch` and `refs/fossils/records`—not uncommitted files, untracked files, other branches, `.git/fossils/pending/`, `.git/fossils/config.toml`, private keys, or external Git LFS objects. Tamper-evident proofs do not replace backup redundancy, key backups, or remote availability.
+  - **Sync scope & availability**: Encrypted sync covers only the configured `work_branch` and `refs/fossils/records`—not uncommitted files, untracked files, other branches, `.git/fossils/pending/`, `.git/fossils/config.toml`, private keys, or external Git LFS objects. Because Git LFS stores actual payloads outside Git's object database, Fossils explicitly refuses Git LFS v1 pointer blobs in `stamp`, `verify`, and `epush` rather than silently hashing or backing up pointer stubs. Tamper-evident proofs do not replace backup redundancy, key backups, or remote availability.
   - **Crash atomicity vs. hardware power-loss durability**: Fossils uses staged directory renames (`pending/`, `export`), atomic Git ref transactions, and non-destructive cache swaps so process crashes, network drops, or failed writes leave previously committed state intact for safe retry. Fossils does not issue explicit `fsync` barriers on files/directories or override Git's `core.fsync`; sudden hardware power-loss durability depends on the host OS, filesystem, and Git configuration.
 - **Assumed trusted**: Your local operating system and execution environment, custody of your OpenSSH signing key and `age` decryption identity, the underlying `git` / `openssh` / `age` / `ots` implementations, and the Bitcoin consensus and verification node used for `ots verify`.

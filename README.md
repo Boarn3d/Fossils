@@ -133,7 +133,7 @@ For multi-device signing keys, append extra fingerprints to `[keys].trusted_fing
 
 | Scope | Included / Visible | Not Included / Protected |
 | --- | --- | --- |
-| **Encrypted sync (`epush` / `epull`)** | Configured `[sync].work_branch` Git history and admitted `refs/fossils/records` (formal proofs + normalized snapshots) | Uncommitted working-tree edits, untracked files, other Git branches, unconfirmed `.git/fossils/pending/` requests, `.git/fossils/config.toml`, signing/decryption private keys, and external Git LFS objects |
+| **Encrypted sync (`epush` / `epull`)** | Configured `[sync].work_branch` Git history and admitted `refs/fossils/records` (formal proofs + normalized snapshots) | Uncommitted working-tree edits, untracked files, other Git branches, unconfirmed `.git/fossils/pending/` requests, `.git/fossils/config.toml`, signing/decryption private keys, and external Git LFS objects (Git LFS pointers are rejected fail-closed by `stamp`, `verify`, and `epush`) |
 | **Encrypted remote host** | Ciphertext sizes, `.part` chunk counts, push timestamps/frequency, outer commit history, and account/network metadata (no traffic obfuscation or anonymity) | Plaintext work contents, original filenames, private commit messages, and inner Git history (protected by `age` AEAD) |
 | **Public proofs branch (`publish`)** | `digest.h1`, `author.pub`, `work.sig`, `signed.ots`, `README.md`, and `VERIFY.md` (allows third parties to match candidate work or link records sharing a public key) | Work contents, `snapshots/`, original filenames, and private Git history |
 
