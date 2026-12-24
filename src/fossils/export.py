@@ -167,7 +167,6 @@ def verify_proof_dir(
     proof_dir: Path,
     *,
     work_dir: Path | None = None,
-    trusted_fps: frozenset[str] | None = None,
     ots_backend: OtsBackend | None = None,
 ) -> VerifyResult:
     """Strictly verify a proof directory and optionally compare a work directory's dirhash."""
@@ -187,7 +186,7 @@ def verify_proof_dir(
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend()
     h_hex, proof_id, block_height = verify_proof_materials(
         materials,
-        trusted_fps=trusted_fps,
+        trusted_fps=None,
         ots_backend=backend,
         strict_ots=True,
     )

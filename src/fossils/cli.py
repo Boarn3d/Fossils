@@ -374,7 +374,6 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     result = verify_proof_dir(
         Path(args.proof_dir),
         work_dir=work_path,
-        trusted_fps=None,
         ots_backend=CliOtsBackend(ots_bin),
     )
     lines = [

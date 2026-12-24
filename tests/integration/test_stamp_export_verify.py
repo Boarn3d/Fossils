@@ -147,10 +147,10 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     vr2 = verify_proof_dir(
         export_dir_h1 / "proof",
         work_dir=export_dir_h1 / "work",
-        trusted_fps=trusted,
         ots_backend=verify_backend,
     )
     assert vr2.work_verified is True
+    assert vr2.author_fingerprint in trusted
 
     # Step 6: 1-byte tamper in work, digest.h1, author.pub, work.sig, or signed.ots must fail!
     # 6a. Tamper work file

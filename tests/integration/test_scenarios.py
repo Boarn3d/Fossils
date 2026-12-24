@@ -211,10 +211,10 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
     vres = verify_proof_dir(
         export_v1 / "proof",
         work_dir=export_v1 / "work",
-        trusted_fps=frozenset({author_fp}),
         ots_backend=backend_a,
     )
     assert vres.work_verified is True
+    assert vres.author_fingerprint == author_fp
 
 
 def test_scenario_11_dual_device_offline_stamps_gset_merge_and_publish(
@@ -738,8 +738,8 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
         vres = verify_proof_dir(
             dest / "proof",
             work_dir=dest / "work",
-            trusted_fps=frozenset({author_fp}),
             ots_backend=backend,
         )
         assert vres.work_verified is True
         assert vres.digest_hex == h_hex
+        assert vres.author_fingerprint == author_fp
