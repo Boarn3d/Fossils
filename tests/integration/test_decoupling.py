@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -108,12 +107,9 @@ def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
     # Push to host1 with rec1 and 1 MiB chunks.
     epush(repo_a, load_config(repo_a), chunk_size_bytes=1024 * 1024)
 
-    # Migrate to host2 with rec2 and 64 KiB chunks (clear local tracking refs/cache for fresh host).
+    # Migrate to host2 with rec2 and 64 KiB chunks (per-remote state isolates the fresh host).
     _git(dev_a, "config", "--local", "fossils.remote", str(backend2))
     _git(dev_a, "config", "--local", "fossils.ageRecipient", rec2)
-    shutil.rmtree(repo_a.common_dir / "fossils" / "outer_cache.git")
-    _git(dev_a, "update-ref", "-d", "refs/fossils/remote/work")
-    _git(dev_a, "update-ref", "-d", "refs/fossils/remote/records")
     epush(repo_a, load_config(repo_a), full=True, chunk_size_bytes=64 * 1024)
 
     # Recover from host1 on dev_b1 and from host2 on dev_b2; compare every byte!

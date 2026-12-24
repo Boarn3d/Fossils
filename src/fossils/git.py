@@ -653,7 +653,8 @@ def _normalize_local_target(repo: Repo, target: str) -> str:
     if "://" not in target and ":" not in target.split("/", 1)[0]:
         candidate = Path(target).expanduser()
         if not candidate.is_absolute():
-            candidate = (repo.toplevel / candidate).resolve()
+            candidate = repo.toplevel / candidate
+        candidate = candidate.resolve()
         return _validate_remote_url(str(candidate))
     return target
 

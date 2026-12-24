@@ -179,12 +179,20 @@ def test_04_missing_remote_records_ref_blocks_blind_epush(
     _git(dev_b, "config", "--local", "fossils.ageRecipient", recipient)
     _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
     repo_b = find_repo(dev_b)
-    epull(repo_b, load_config(repo_b), ots_backend=backend)
+    pull_b = epull(repo_b, load_config(repo_b), ots_backend=backend)
 
     # Delete B's remote/records tracking ref while cache still exists.
+    scoped_rec = resolve_ref(repo_b, pull_b.records_ref)
     rem_rec = resolve_ref(repo_b, REMOTE_RECORDS_REF)
+    assert scoped_rec is not None
     assert rem_rec is not None
-    update_refs_atomic(repo_b, [(REMOTE_RECORDS_REF, None, rem_rec)])
+    update_refs_atomic(
+        repo_b,
+        [
+            (pull_b.records_ref, None, scoped_rec),
+            (REMOTE_RECORDS_REF, None, rem_rec),
+        ],
+    )
 
     with pytest.raises(ConflictError):
         epush(repo_b, load_config(repo_b))

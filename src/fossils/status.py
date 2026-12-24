@@ -23,7 +23,7 @@ from fossils.git import (
 from fossils.records import RECORDS_REF
 from fossils.signing import derive_public_key, public_key_fingerprint, resolve_signing_key_path
 from fossils.stamp import list_pending_ids
-from fossils.sync import REMOTE_RECORDS_REF, REMOTE_WORK_REF
+from fossils.sync import resolve_tracking_refs
 
 _TOOL_TIMEOUT_SECONDS = 5
 
@@ -177,6 +177,7 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
             + list(config.trusted_fingerprints)
         )
     )
+    remote_work_ref, remote_records_ref = resolve_tracking_refs(repo, config)
     return StatusReport(
         in_repo=True,
         tools=tools,
@@ -187,8 +188,8 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
         effective_trusted_fingerprints=tuple(effective_trusted),
         proof_count=_count_formal_proofs(repo),
         pending_ids=list_pending_ids(repo),
-        work_sync=_compute_sync_state(repo, f"refs/heads/{config.work_branch}", REMOTE_WORK_REF),
-        records_sync=_compute_sync_state(repo, RECORDS_REF, REMOTE_RECORDS_REF),
+        work_sync=_compute_sync_state(repo, f"refs/heads/{config.work_branch}", remote_work_ref),
+        records_sync=_compute_sync_state(repo, RECORDS_REF, remote_records_ref),
     )
 
 

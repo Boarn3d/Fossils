@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import re
 import shutil
 import tempfile
@@ -33,6 +34,7 @@ from fossils.git import (
     init_isolated_repo,
     is_ancestor,
     is_worktree_clean,
+    load_config,
     ls_remote_head,
     ls_tree,
     ls_tree_recursive,
@@ -58,10 +60,52 @@ from fossils.signing import trusted_fingerprint_set
 REMOTE_WORK_REF = "refs/fossils/remote/work"
 REMOTE_RECORDS_REF = "refs/fossils/remote/records"
 SYNCED_HEAD_REF = "refs/fossils/synced/head"
+REMOTE_TRACKING_PREFIX = "refs/fossils/remotes"
 _TMP_WORK_REF = "refs/fossils/tmp/work"
 _TMP_RECORDS_REF = "refs/fossils/tmp/records"
 _DELTA_NAME_RE = re.compile(r"\A(\d{6})\.age\Z")
 _VALID_BLOB_MODES = frozenset({"100644", "100755"})
+
+
+def remote_sync_key(remote_url: str, remote_branch: str) -> str:
+    """Return a deterministic, filesystem-safe SHA-256 key for `(remote_url, remote_branch)`."""
+    payload = f"{remote_url}\0{remote_branch}".encode("utf-8", errors="surrogateescape")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def remote_work_ref(remote_key: str) -> str:
+    """Return the per-remote work tracking ref for `remote_key`."""
+    return f"{REMOTE_TRACKING_PREFIX}/{remote_key}/work"
+
+
+def remote_records_ref(remote_key: str) -> str:
+    """Return the per-remote records tracking ref for `remote_key`."""
+    return f"{REMOTE_TRACKING_PREFIX}/{remote_key}/records"
+
+
+def resolve_tracking_refs(repo: Repo, config: Config) -> tuple[str, str]:
+    """Resolve work and records tracking ref names for `config.remote`, with legacy fallback."""
+    if config.remote:
+        try:
+            remote_url = resolve_sync_remote_url(repo, config.remote)
+        except ConfigError:
+            return REMOTE_WORK_REF, REMOTE_RECORDS_REF
+        key = remote_sync_key(remote_url, config.remote_branch)
+        scoped_work = remote_work_ref(key)
+        scoped_records = remote_records_ref(key)
+        if resolve_ref(repo, scoped_work) is not None or resolve_ref(repo, scoped_records) is not None:
+            return scoped_work, scoped_records
+    return REMOTE_WORK_REF, REMOTE_RECORDS_REF
+
+
+def _is_primary_remote(repo: Repo, config: Config, remote_url: str) -> bool:
+    """Return True when `remote_url` is the configured `fossils.remote` (or it is unset)."""
+    if not config.remote:
+        return True
+    try:
+        return resolve_sync_remote_url(repo, config.remote) == remote_url
+    except ConfigError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -87,6 +131,8 @@ class PullResult:
     work_status: str
     untrusted_fingerprints: tuple[str, ...] = ()
     deferred_reason: str | None = None
+    work_ref: str = REMOTE_WORK_REF
+    records_ref: str = REMOTE_RECORDS_REF
 
 
 @dataclass(frozen=True)
@@ -97,8 +143,22 @@ class _OuterLayout:
     deltas: tuple[TreeEntry, ...]
 
 
-def _outer_cache_dir(repo: Repo) -> Path:
+def _legacy_outer_cache_dir(repo: Repo) -> Path:
     return repo.common_dir / "fossils" / "outer_cache.git"
+
+
+def _outer_cache_dir(repo: Repo, remote_key: str | None = None) -> Path:
+    if remote_key is None:
+        try:
+            config = load_config(repo)
+            if config.remote:
+                remote_url = resolve_sync_remote_url(repo, config.remote)
+                remote_key = remote_sync_key(remote_url, config.remote_branch)
+        except ConfigError:
+            remote_key = None
+    if remote_key is None:
+        return _legacy_outer_cache_dir(repo)
+    return repo.common_dir / "fossils" / "outer_caches" / f"{remote_key}.git"
 
 
 @contextlib.contextmanager
@@ -120,9 +180,44 @@ def _oid_object_format(oid: str | None) -> str | None:
     return "sha256" if len(oid) == 64 else "sha1"
 
 
-def _rebuild_outer_cache(repo: Repo, *, object_format: str | None = None) -> Repo:
-    cache_dir = _outer_cache_dir(repo)
+def _is_valid_outer_cache(cache_dir: Path, *, object_format: str | None = None) -> bool:
+    if not (cache_dir / "HEAD").is_file():
+        return False
+    probe = run_git(["rev-parse", "--is-bare-repository"], cwd=cache_dir, check=False)
+    if probe.returncode != 0 or probe.stdout.strip() != b"true":
+        return False
+    if object_format is not None:
+        fmt_proc = run_git(["rev-parse", "--show-object-format"], cwd=cache_dir, check=False)
+        actual_fmt = fmt_proc.stdout.decode("ascii", errors="replace").strip()
+        if fmt_proc.returncode != 0 or actual_fmt != object_format:
+            return False
+    return True
+
+
+def _migrate_legacy_outer_cache(
+    repo: Repo,
+    *,
+    remote_key: str,
+    object_format: str | None = None,
+) -> Repo | None:
+    legacy_dir = _legacy_outer_cache_dir(repo)
+    if not _is_valid_outer_cache(legacy_dir, object_format=object_format):
+        return None
+    target_dir = _outer_cache_dir(repo, remote_key)
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    legacy_dir.rename(target_dir)
+    return Repo(toplevel=target_dir, common_dir=target_dir)
+
+
+def _rebuild_outer_cache(
+    repo: Repo,
+    *,
+    remote_key: str | None = None,
+    object_format: str | None = None,
+) -> Repo:
+    cache_dir = _outer_cache_dir(repo, remote_key)
     shutil.rmtree(cache_dir, ignore_errors=True)
+    cache_dir.parent.mkdir(parents=True, exist_ok=True)
     outer = init_isolated_repo(cache_dir, bare=True, object_format=object_format)
     # High-entropy `age` ciphertext is incompressible; skip pointless zlib deflate & delta search.
     for key, val in (
@@ -138,24 +233,33 @@ def _rebuild_outer_cache(repo: Repo, *, object_format: str | None = None) -> Rep
 def _open_outer_cache(
     repo: Repo,
     *,
+    remote_key: str | None = None,
     create: bool = True,
     object_format: str | None = None,
+    allow_legacy: bool = False,
 ) -> Repo | None:
-    cache_dir = _outer_cache_dir(repo)
-    if (cache_dir / "HEAD").is_file():
-        probe = run_git(["rev-parse", "--is-bare-repository"], cwd=cache_dir, check=False)
-        if probe.returncode == 0 and probe.stdout.strip() == b"true":
-            if object_format is not None:
-                fmt_proc = run_git(
-                    ["rev-parse", "--show-object-format"], cwd=cache_dir, check=False
-                )
-                actual_fmt = fmt_proc.stdout.decode("ascii", errors="replace").strip()
-                if fmt_proc.returncode != 0 or actual_fmt != object_format:
-                    return (
-                        _rebuild_outer_cache(repo, object_format=object_format) if create else None
-                    )
+    cache_dir = _outer_cache_dir(repo, remote_key)
+    if cache_dir.exists():
+        if _is_valid_outer_cache(cache_dir, object_format=object_format):
             return Repo(toplevel=cache_dir, common_dir=cache_dir)
-    return _rebuild_outer_cache(repo, object_format=object_format) if create else None
+        return (
+            _rebuild_outer_cache(repo, remote_key=remote_key, object_format=object_format)
+            if create
+            else None
+        )
+    if allow_legacy and remote_key is not None:
+        legacy_dir = _legacy_outer_cache_dir(repo)
+        if _is_valid_outer_cache(legacy_dir, object_format=object_format):
+            if create:
+                return _migrate_legacy_outer_cache(
+                    repo, remote_key=remote_key, object_format=object_format
+                )
+            return Repo(toplevel=legacy_dir, common_dir=legacy_dir)
+    return (
+        _rebuild_outer_cache(repo, remote_key=remote_key, object_format=object_format)
+        if create
+        else None
+    )
 
 
 def _has_readable_head(outer_repo: Repo, commit_oid: str) -> bool:
@@ -185,6 +289,8 @@ def _fetch_outer_head(
     remote_url: str,
     branch: str,
     outer_head: str,
+    *,
+    remote_key: str,
 ) -> Repo:
     """Fetch outer tip into bare cache repo, self-healing if any cached object is missing."""
     if _has_readable_head(outer_repo, outer_head):
@@ -207,7 +313,9 @@ def _fetch_outer_head(
         if _has_readable_head(outer_repo, outer_head):
             return outer_repo
 
-    rebuilt = _rebuild_outer_cache(repo, object_format=_oid_object_format(outer_head))
+    rebuilt = _rebuild_outer_cache(
+        repo, remote_key=remote_key, object_format=_oid_object_format(outer_head)
+    )
     run_git(fetch_args, cwd=rebuilt.toplevel)
     if resolve_ref(rebuilt, outer_ref) != outer_head:
         raise ConflictError("remote encrypted branch moved during fetch; retry sync")
@@ -391,14 +499,33 @@ def _epush_locked(
     if local_work is None:
         raise ConfigError(f"work branch {config.work_branch!r} has no commits")
 
-    remote_work = resolve_ref(repo, REMOTE_WORK_REF)
-    remote_records = resolve_ref(repo, REMOTE_RECORDS_REF)
     remote_url = resolve_sync_remote_url(repo, config.remote or "")
     remote_branch = config.remote_branch
+    remote_key = remote_sync_key(remote_url, remote_branch)
+    scoped_work_ref = remote_work_ref(remote_key)
+    scoped_records_ref = remote_records_ref(remote_key)
+
+    scoped_work = resolve_ref(repo, scoped_work_ref)
+    scoped_records = resolve_ref(repo, scoped_records_ref)
+    legacy_work = resolve_ref(repo, REMOTE_WORK_REF)
+    legacy_records = resolve_ref(repo, REMOTE_RECORDS_REF)
+    if scoped_work is None and scoped_records is None:
+        remote_work = legacy_work
+        remote_records = legacy_records
+    else:
+        remote_work = scoped_work
+        remote_records = scoped_records
+
     outer_head = ls_remote_head(remote_url, remote_branch)
     remote_fmt = detect_remote_object_format(remote_url, outer_head)
 
-    cached_repo = _open_outer_cache(repo, create=False, object_format=remote_fmt)
+    cached_repo = _open_outer_cache(
+        repo,
+        remote_key=remote_key,
+        create=False,
+        object_format=remote_fmt,
+        allow_legacy=True,
+    )
     synced_oid = resolve_ref(cached_repo, SYNCED_HEAD_REF) if cached_repo is not None else None
 
     records_untouched = False
@@ -465,11 +592,19 @@ def _epush_locked(
     eff_chunk_bytes = (
         chunk_size_bytes if chunk_size_bytes is not None else config.chunk_size_mib * 1024 * 1024
     )
-    outer_repo = _open_outer_cache(repo, create=True, object_format=remote_fmt)
+    outer_repo = _open_outer_cache(
+        repo,
+        remote_key=remote_key,
+        create=True,
+        object_format=remote_fmt,
+        allow_legacy=(outer_head is not None),
+    )
     assert outer_repo is not None
     prev_layout: _OuterLayout | None = None
     if outer_head is not None:
-        outer_repo = _fetch_outer_head(repo, outer_repo, remote_url, remote_branch, outer_head)
+        outer_repo = _fetch_outer_head(
+            repo, outer_repo, remote_url, remote_branch, outer_head, remote_key=remote_key
+        )
         prev_layout = _parse_outer_layout(outer_repo, outer_head)
 
     stage_parent = repo.common_dir / "fossils"
@@ -547,8 +682,10 @@ def _epush_locked(
     update_refs_atomic(
         repo,
         [
-            (REMOTE_WORK_REF, local_work, remote_work),
-            (REMOTE_RECORDS_REF, new_remote_records, remote_records),
+            (scoped_work_ref, local_work, scoped_work),
+            (scoped_records_ref, new_remote_records, scoped_records),
+            (REMOTE_WORK_REF, local_work, legacy_work),
+            (REMOTE_RECORDS_REF, new_remote_records, legacy_records),
         ],
     )
     update_refs_atomic(
@@ -710,6 +847,10 @@ def _epull_locked(
 ) -> PullResult:
     remote_url = resolve_sync_remote_url(repo, target_remote)
     remote_branch = config.remote_branch
+    remote_key = remote_sync_key(remote_url, remote_branch)
+    is_primary = _is_primary_remote(repo, config, remote_url)
+    scoped_work_ref = remote_work_ref(remote_key)
+    scoped_records_ref = remote_records_ref(remote_key)
     work_ref = f"refs/heads/{config.work_branch}"
     allowed_refs = {work_ref, RECORDS_REF}
 
@@ -720,18 +861,63 @@ def _epull_locked(
         )
 
     remote_fmt = _oid_object_format(outer_head)
-    cur_remote_work = resolve_ref(repo, REMOTE_WORK_REF)
-    cur_remote_records = resolve_ref(repo, REMOTE_RECORDS_REF)
-    cached_repo = _open_outer_cache(repo, create=False, object_format=remote_fmt)
+    scoped_work = resolve_ref(repo, scoped_work_ref)
+    scoped_records = resolve_ref(repo, scoped_records_ref)
+    legacy_work = resolve_ref(repo, REMOTE_WORK_REF) if is_primary else None
+    legacy_records = resolve_ref(repo, REMOTE_RECORDS_REF) if is_primary else None
+    used_legacy_refs = is_primary and scoped_work is None and scoped_records is None
+    if used_legacy_refs:
+        cur_remote_work = legacy_work
+        cur_remote_records = legacy_records
+    else:
+        cur_remote_work = scoped_work
+        cur_remote_records = scoped_records
+
+    cached_repo = _open_outer_cache(
+        repo,
+        remote_key=remote_key,
+        create=False,
+        object_format=remote_fmt,
+        allow_legacy=is_primary,
+    )
     synced_oid = resolve_ref(cached_repo, SYNCED_HEAD_REF) if cached_repo is not None else None
 
     skipped_download = False
     if synced_oid == outer_head and cur_remote_work is not None and cur_remote_records is not None:
         skipped_download = True
+        migration_updates: list[tuple[str, str | None, str | None]] = []
+        if used_legacy_refs:
+            migration_updates.extend(
+                [
+                    (scoped_work_ref, cur_remote_work, scoped_work),
+                    (scoped_records_ref, cur_remote_records, scoped_records),
+                ]
+            )
+        elif is_primary and (
+            legacy_work != cur_remote_work or legacy_records != cur_remote_records
+        ):
+            migration_updates.extend(
+                [
+                    (REMOTE_WORK_REF, cur_remote_work, legacy_work),
+                    (REMOTE_RECORDS_REF, cur_remote_records, legacy_records),
+                ]
+            )
+        if migration_updates:
+            update_refs_atomic(repo, migration_updates)
+        if is_primary and not _outer_cache_dir(repo, remote_key).exists():
+            _migrate_legacy_outer_cache(repo, remote_key=remote_key, object_format=remote_fmt)
     else:
-        outer_repo = _open_outer_cache(repo, create=True, object_format=remote_fmt)
+        outer_repo = _open_outer_cache(
+            repo,
+            remote_key=remote_key,
+            create=True,
+            object_format=remote_fmt,
+            allow_legacy=is_primary,
+        )
         assert outer_repo is not None
-        outer_repo = _fetch_outer_head(repo, outer_repo, remote_url, remote_branch, outer_head)
+        outer_repo = _fetch_outer_head(
+            repo, outer_repo, remote_url, remote_branch, outer_head, remote_key=remote_key
+        )
         new_layout = _parse_outer_layout(outer_repo, outer_head)
 
         # Replay only tail deltas when `synced_oid` shares the exact same base and delta prefix.
@@ -810,9 +996,16 @@ def _epull_locked(
                     raise VerificationError("replayed OIDs are not direct commit objects")
 
                 atomic_updates: list[tuple[str, str | None, str | None]] = [
-                    (REMOTE_WORK_REF, tmp_work, cur_remote_work),
-                    (REMOTE_RECORDS_REF, tmp_records, cur_remote_records),
+                    (scoped_work_ref, tmp_work, scoped_work),
+                    (scoped_records_ref, tmp_records, scoped_records),
                 ]
+                if is_primary:
+                    atomic_updates.extend(
+                        [
+                            (REMOTE_WORK_REF, tmp_work, legacy_work),
+                            (REMOTE_RECORDS_REF, tmp_records, legacy_records),
+                        ]
+                    )
                 for tmp_ref in (_TMP_WORK_REF, _TMP_RECORDS_REF):
                     if (tmp_oid := resolve_ref(repo, tmp_ref)) is not None:
                         atomic_updates.append((tmp_ref, None, tmp_oid))
@@ -838,4 +1031,6 @@ def _epull_locked(
         work_status=work_status,
         untrusted_fingerprints=untrusted_fps,
         deferred_reason=deferred_reason,
+        work_ref=scoped_work_ref,
+        records_ref=scoped_records_ref,
     )

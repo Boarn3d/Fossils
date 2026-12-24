@@ -171,7 +171,7 @@ def _cmd_epull(args: argparse.Namespace) -> int:
     if result.untrusted_fingerprints:
         lines.append(
             "notice: remote records contain proofs signed by unconfigured key(s); "
-            "work was recovered, but formal records were left in refs/fossils/remote/records:"
+            f"work was recovered, but formal records were left in {result.records_ref}:"
         )
         lines.extend(f"  - {fp}" for fp in result.untrusted_fingerprints)
         lines.append(
@@ -182,13 +182,13 @@ def _cmd_epull(args: argparse.Namespace) -> int:
     if result.deferred_reason is not None:
         lines.append(
             f"notice: remote records verification deferred ({result.deferred_reason}); "
-            "work was recovered while records remain in refs/fossils/remote/records."
+            f"work was recovered while records remain in {result.records_ref}."
         )
 
     if result.work_status in ("diverged", "dirty_skipped", "branch_not_checked_out"):
         lines.append(
             "notice: working branch was not modified automatically; "
-            "inspect or merge `refs/fossils/remote/work`."
+            f"inspect or merge `{result.work_ref}`."
         )
 
     print("\n".join(lines))

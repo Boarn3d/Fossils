@@ -616,7 +616,7 @@ def test_switching_remote_branch_and_sha256_remote_and_git_dir_hook_isolation(
     _git(dev_a, "config", "--local", "fossils.remote", str(sha256_bare))
     _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
     _git(dev_a, "config", "--local", "fossils.ageIdentity", str(identity))
-    _commit_file(dev_a, "book.md", b"main-v1\n", "v1")
+    c1 = _commit_file(dev_a, "book.md", b"main-v1\n", "v1")
     repo_a = find_repo(dev_a)
 
     # Simulate running inside a Git hook where GIT_DIR & core.autocrlf are set in host env!
@@ -625,15 +625,17 @@ def test_switching_remote_branch_and_sha256_remote_and_git_dir_hook_isolation(
     epush(repo_a, load_config(repo_a))
 
     # Push a different branch `backup` with newer content, switch back to `main`, and verify
-    # epull does NOT falsely skip download on `main`!
+    # per-(remote_url, remote_branch) isolation keeps `main` tracking state unskewed!
     _git(dev_a, "config", "--local", "fossils.remoteBranch", "backup")
     _commit_file(dev_a, "book.md", b"backup-v2\n", "v2")
     epush(repo_a, load_config(repo_a))
 
     _git(dev_a, "config", "--local", "fossils.remoteBranch", "main")
     p_back = epull(repo_a, load_config(repo_a))
-    assert p_back.skipped_download is False
+    assert p_back.skipped_download is True
     assert p_back.work_status == "ahead"
+    assert resolve_ref(repo_a, p_back.work_ref) == c1
+    assert resolve_ref(repo_a, REMOTE_WORK_REF) == c1
 
     # Fresh device B recovers cleanly from the SHA-256 bare remote!
     monkeypatch.undo()
