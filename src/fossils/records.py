@@ -50,6 +50,16 @@ _SCHEME_BYTES = DIGEST_SCHEME.encode("ascii")
 _DIGEST_FILENAME_BYTES = DIGEST_FILENAME.encode("ascii")
 _DIGEST_MERKLE_V1_RE = re.compile(rb"\Amerkle-v1:[A-Za-z0-9+/]{43}=\n\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_HEX64_BYTES_RE = re.compile(rb"\A[0-9a-f]{64}\Z")
+_ALLOWED_CONTAINER_PATHS = frozenset(
+    {
+        b"proofs",
+        b"proofs/" + _SCHEME_BYTES,
+        b"snapshots",
+        b"snapshots/" + _SCHEME_BYTES,
+    }
+)
+_PROOFS_DIGEST_DIR_PREFIX = b"proofs/" + _SCHEME_BYTES + b"/"
 _PROOF_FILENAMES_BYTES = frozenset(name.encode("ascii") for name in PROOF_FILENAMES)
 _PROOF_MAX_SIZES_BYTES = {k.encode("ascii"): v for k, v in PROOF_MAX_SIZES.items()}
 _CANONICAL_MODES = frozenset({"100644"})
@@ -673,6 +683,14 @@ def validate_normalized_snapshot(
         )
 
 
+def _is_allowed_records_container_path(path: bytes) -> bool:
+    if path in _ALLOWED_CONTAINER_PATHS:
+        return True
+    if path.startswith(_PROOFS_DIGEST_DIR_PREFIX):
+        return bool(_HEX64_BYTES_RE.fullmatch(path[len(_PROOFS_DIGEST_DIR_PREFIX) :]))
+    return False
+
+
 def validate_records_history(
     repo: Repo,
     records_commit: str,
@@ -683,28 +701,28 @@ def validate_records_history(
     tip = repo.resolve_commit(records_commit)
     if tip is None:
         raise VerificationError(f"cannot resolve records commit: {records_commit}")
-    rev_args = [tip, f"^{since_commit}"] if since_commit is not None else [tip]
-    edges = repo.rev_list_parents(rev_args)
-    if not edges:
-        return
+    load_records_map(repo, tip)
 
-    cache: dict[str, RecordsMap] = {}
+    rev_args = [tip]
+    if since_commit is not None:
+        since = repo.resolve_commit(since_commit)
+        if since is None:
+            raise VerificationError(f"cannot resolve records floor commit: {since_commit}")
+        rev_args.append(f"^{since}")
 
-    def _get_map(oid: str) -> RecordsMap:
-        if oid not in cache:
-            cache[oid] = load_records_map(repo, oid)
-        return cache[oid]
-
-    for child_oid, parent_oids in edges:
-        child_map = _get_map(child_oid)
-        for parent_oid in parent_oids:
-            parent_map = _get_map(parent_oid)
-            merged, _ = _merge_rmaps(parent_map, child_map)
-            if merged != child_map:
-                raise VerificationError(
-                    f"records commit {child_oid[:12]} dropped proofs/snapshots from parent "
-                    f"{parent_oid[:12]} (G-Set violation)"
-                )
+    for src_mode, dst_mode, status, path in repo.log_raw_non_additions(rev_args):
+        if (
+            status == "M"
+            and src_mode == "040000"
+            and dst_mode == "040000"
+            and _is_allowed_records_container_path(path)
+        ):
+            continue
+        path_display = path.decode("utf-8", errors="replace")
+        raise VerificationError(
+            f"records history G-Set violation: status={status} "
+            f"modes={src_mode}->{dst_mode} path={path_display!r}"
+        )
 
 
 def validate_records_tree(
@@ -889,12 +907,7 @@ def sync_pulled_records(
     try:
         remote_rmap = load_records_map(repo, remote_records)
         local_rmap = load_records_map(repo, local_records) if local_records is not None else None
-        since = (
-            local_records
-            if (local_records is not None and repo.is_ancestor(local_records, remote_records))
-            else None
-        )
-        validate_records_history(repo, remote_records, since_commit=since)
+        validate_records_history(repo, remote_records, since_commit=local_records)
     except FossilsError as exc:
         return "deferred", (), str(exc)
 
