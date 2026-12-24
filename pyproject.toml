@@ -12,7 +12,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff"]
+dev = ["pre-commit", "pytest", "ruff"]
 
 [project.scripts]
 fossils = "fossils.cli:main"

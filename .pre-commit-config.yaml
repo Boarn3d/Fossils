@@ -1,0 +1,21 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-toml
+      - id: check-merge-conflict
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8
+    hooks:
+      - id: ruff
+
+  - repo: local
+    hooks:
+      - id: guardrails
+        name: architecture and safety guardrails
+        entry: pytest tests/unit/test_guardrails.py
+        language: system
+        pass_filenames: false
+        files: ^(src|tests)/.*\.py$

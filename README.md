@@ -103,8 +103,9 @@ git config --local fossils.publishBranch proofs
 
 ```sh
 pip install -e ".[dev]"
+pre-commit install
 ruff check src tests
-pytest -m "not live_ots"
+pytest -v -m "not live_ots"
 ```
 
 ## License

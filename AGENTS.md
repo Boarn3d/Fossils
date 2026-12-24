@@ -67,3 +67,19 @@ Before writing code, verify that your change stays strictly inside these boundar
 12. **No unsolicited protocols, frameworks, CLI flags, or schema migrations (Gall's Law).**
     - Do not introduce new cryptographic envelopes, generic concurrency/cancellation frameworks (`CancelToken`, `StreamingSubprocess`), new CLI options, JSON state caches, or backward-compatibility migration layers unless explicitly specified.
     - Respect module isolation boundaries enforced by `tests/unit/test_guardrails.py` (e.g., `sync` must stay decoupled from `ots`, `stamp`, and `pending`).
+
+## Local Verification
+
+Run the exact checks executed by `.github/workflows/ci.yml` before pushing:
+
+```sh
+ruff check src tests
+pytest -v -m "not live_ots"
+```
+
+Install and run pre-commit hooks locally:
+
+```sh
+pre-commit install
+pre-commit run --all-files
+```
