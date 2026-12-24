@@ -288,12 +288,7 @@ def publish_proofs(
     remote_display = redact_url(target_remote)
     _guard_publish_target(repo, config, target_url, target_branch)
 
-    trusted_fps = trusted_fingerprint_set(repo, config)
-    if not trusted_fps:
-        raise ConfigError(
-            "no trusted fingerprints configured (set fossils.signingKey or "
-            "fossils.trustedFingerprint)"
-        )
+    trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
 
     records_oid = resolve_ref(repo, RECORDS_REF)
     if records_oid is None:

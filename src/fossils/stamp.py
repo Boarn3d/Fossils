@@ -213,12 +213,7 @@ def _stamp_locked(
 
     pending_dirs = _iter_pending_dirs(repo)
     if pending_dirs:
-        trusted_fps = trusted_fingerprint_set(repo, config)
-        if not trusted_fps:
-            raise ConfigError(
-                "no trusted fingerprints configured (set fossils.signingKey or "
-                "fossils.trustedFingerprint)"
-            )
+        trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
         for req_dir in pending_dirs:
             entry, pending_hex, err_msg = _advance_pending_item(
                 repo, req_dir, trusted_fps=trusted_fps, backend=backend
