@@ -251,6 +251,46 @@ def test_remote_url_rejects_option_injection(tmp_git_repo: Path) -> None:
             ls_remote_head(bad_url, "main")
 
 
+def test_resolve_sync_remote_url_aliases_local_paths_and_invalid_inputs(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """Sync remote resolution enforces matching fetch/push URLs, normalizes paths, and redacts errors."""
+    repo = Repo.open(tmp_git_repo)
+    bare_a = tmp_path / "bare_a.git"
+    bare_b = tmp_path / "bare_b.git"
+
+    # Matching fetch/push alias resolves to the normalized target.
+    git(tmp_git_repo, "remote", "add", "matching", str(bare_a))
+    assert repo.resolve_sync_remote_url("matching") == str(bare_a.resolve())
+
+    # Split fetch/push alias raises ConfigError.
+    git(tmp_git_repo, "remote", "add", "split", str(bare_a))
+    git(tmp_git_repo, "remote", "set-url", "--push", "split", str(bare_b))
+    with pytest.raises(ConfigError, match="separate fetch and push URLs"):
+        repo.resolve_sync_remote_url("split")
+
+    # Push-only alias fails closed as a split URL instead of falling back to a local path.
+    git(tmp_git_repo, "config", "--local", "remote.pushonly.pushurl", str(bare_b))
+    with pytest.raises(ConfigError, match="separate fetch and push URLs"):
+        repo.resolve_sync_remote_url("pushonly")
+
+    # Raw relative local path normalizes against the repo toplevel.
+    assert repo.resolve_sync_remote_url("../bare_a.git") == str(
+        (repo.toplevel / "../bare_a.git").resolve()
+    )
+
+    # Empty input and control characters fail with ConfigError and redact embedded URL credentials.
+    with pytest.raises(ConfigError, match="invalid remote target"):
+        repo.resolve_sync_remote_url("")
+
+    secret_bad = "https://alice:ghp_SecretToken999@example.com/org/repo.git\n"
+    with pytest.raises(ConfigError) as exc_info:
+        repo.resolve_sync_remote_url(secret_bad)
+    assert "ghp_SecretToken999" not in str(exc_info.value)
+    assert "https://***@example.com/org/repo.git" in str(exc_info.value)
+
+
 def test_bundle_list_heads_valid_utf8_and_rejects_non_utf8_ref(
     tmp_git_repo: Path,
     tmp_path: Path,
