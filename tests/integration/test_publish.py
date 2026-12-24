@@ -624,3 +624,165 @@ def test_single_version_publish_rejects_stray_file_under_proofs_hash_dir(
             branch="proofs",
             ots_backend=backend,
         )
+
+
+def test_publish_all_incremental_verifies_only_new_proofs(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Incremental `publish --all` skips crypto checks for byte-identical remote proofs."""
+    backend = FakeOtsBackend(confirmed=True)
+    dev = _init_repo(tmp_path / "dev")
+    _git(dev, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+
+    for i in range(1, 4):
+        c = _commit_file(dev, f"v{i}.md", f"content {i}\n".encode(), f"c{i}")
+        _admit_commit(dev, c, ssh_ed25519_key, backend, block_height=896000 + i)
+
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+
+    # Initial publish verifies all 3 proofs.
+    init_backend = FakeOtsBackend(confirmed=True)
+    res_init = publish_proofs(
+        repo,
+        cfg,
+        publish_all=True,
+        remote=str(bare_git_repo),
+        branch="proofs",
+        ots_backend=init_backend,
+    )
+    assert len(res_init.published_paths) == 3
+    assert init_backend.verify_strict_calls == 3
+
+    from fossils import records as records_mod
+
+    real_verify_sig = records_mod.verify_signature
+    sig_calls = 0
+
+    def _spy_verify_sig(digest_h1: bytes, author_pub: bytes, work_sig: bytes) -> None:
+        nonlocal sig_calls
+        sig_calls += 1
+        real_verify_sig(digest_h1, author_pub, work_sig)
+
+    monkeypatch.setattr(records_mod, "verify_signature", _spy_verify_sig)
+
+    # Repeat `publish --all` with no new proofs runs zero OTS or ssh-keygen checks.
+    offline_backend = FakeOtsBackend(no_bitcoin_node=True)
+    res_repeat = publish_proofs(
+        repo,
+        cfg,
+        publish_all=True,
+        remote=str(bare_git_repo),
+        branch="proofs",
+        ots_backend=offline_backend,
+    )
+    assert res_repeat.nothing_to_publish is True
+    assert offline_backend.verify_strict_calls == 0
+    assert sig_calls == 0
+
+    # Adding 1 new proof verifies ONLY that 1 new proof.
+    c4 = _commit_file(dev, "v4.md", b"content 4\n", "c4")
+    h4, pid4 = _admit_commit(dev, c4, ssh_ed25519_key, backend, block_height=896004)
+    sig_calls = 0
+    inc_backend = FakeOtsBackend(confirmed=True)
+    res_inc = publish_proofs(
+        repo,
+        cfg,
+        publish_all=True,
+        remote=str(bare_git_repo),
+        branch="proofs",
+        ots_backend=inc_backend,
+    )
+    assert res_inc.nothing_to_publish is False
+    assert res_inc.published_paths == (f"proofs/h1/{h4}/{pid4}/",)
+    assert inc_backend.verify_strict_calls == 1
+    assert sig_calls == 1
+
+    # A newly added proof still requires a working Bitcoin node for strict OTS verification.
+    c5 = _commit_file(dev, "v5.md", b"content 5\n", "c5")
+    _admit_commit(dev, c5, ssh_ed25519_key, backend, block_height=896005)
+    with pytest.raises(FossilsError):
+        publish_proofs(
+            repo,
+            cfg,
+            publish_all=True,
+            remote=str(bare_git_repo),
+            branch="proofs",
+            ots_backend=FakeOtsBackend(no_bitcoin_node=True),
+        )
+
+
+def test_publish_all_rejects_tampered_local_existing_and_new_proof(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Tampering either an already-published or newly added local proof must fail closed."""
+    from fossils.records import build_proofs_subtree, load_records_map, read_proof_tree, write_proof_tree
+
+    backend = FakeOtsBackend(confirmed=True)
+    dev = _init_repo(tmp_path / "dev")
+    _git(dev, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+
+    c1 = _commit_file(dev, "doc.md", b"v1\n", "c1")
+    h1, pid1 = _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=897001)
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+
+    publish_proofs(
+        repo, cfg, publish_all=True, remote=str(bare_git_repo), branch="proofs", ots_backend=backend
+    )
+
+    def _tamper_local_proof_sig(h_hex: str, pid: str) -> str:
+        rec_oid = repo.resolve_ref(RECORDS_REF)
+        assert rec_oid is not None
+        rmap = load_records_map(repo, rec_oid)
+        mat = read_proof_tree(repo, rmap.proofs[h_hex][pid])
+        bad_sig = mat.work_sig[:-1] + bytes([mat.work_sig[-1] ^ 0x01])
+        bad_mat = type(mat)(mat.digest_h1, mat.author_pub, bad_sig, mat.signed_ots)
+        proofs = {h: dict(pm) for h, pm in rmap.proofs.items()}
+        proofs[h_hex][pid] = write_proof_tree(repo, bad_mat)
+        snaps_tree = repo.resolve_ref(f"{rec_oid}:snapshots")
+        assert snaps_tree is not None
+        bad_root = repo.mktree(
+            [
+                TreeEntry("040000", "tree", build_proofs_subtree(repo, proofs), b"proofs"),
+                TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
+            ]
+        )
+        bad_commit = repo.commit_tree(bad_root, [rec_oid], "tamper local proof")
+        repo.update_refs_atomic([(RECORDS_REF, bad_commit, rec_oid)])
+        return rec_oid
+
+    # 1. Tampering an already-published local proof triggers an immutable path conflict.
+    clean_oid = _tamper_local_proof_sig(h1, pid1)
+    with pytest.raises(VerificationError, match="immutable proof path conflict"):
+        publish_proofs(
+            repo,
+            cfg,
+            publish_all=True,
+            remote=str(bare_git_repo),
+            branch="proofs",
+            ots_backend=backend,
+        )
+
+    # Restore clean records, add a new proof c2, and tamper c2 before publishing.
+    tampered_oid = repo.resolve_ref(RECORDS_REF)
+    repo.update_refs_atomic([(RECORDS_REF, clean_oid, tampered_oid)])
+    c2 = _commit_file(dev, "doc.md", b"v2\n", "c2")
+    h2, pid2 = _admit_commit(dev, c2, ssh_ed25519_key, backend, block_height=897002)
+    _tamper_local_proof_sig(h2, pid2)
+
+    with pytest.raises(VerificationError):
+        publish_proofs(
+            repo,
+            cfg,
+            publish_all=True,
+            remote=str(bare_git_repo),
+            branch="proofs",
+            ots_backend=backend,
+        )
+
