@@ -240,13 +240,33 @@ def _create_verified_encrypted_bundle(
     identities: list[str],
     chunk_size_bytes: int,
     age_bin: str,
+    verify_standalone: bool = False,
 ) -> Path:
-    """Build bundle, verify advertised heads match pinned OIDs, and encrypt with `age`."""
+    """Build bundle, verify heads (and standalone importability for full), and encrypt."""
     tmp_bundle = dest_dir / f".plain-{pkg_name}.bundle"
     try:
         repo.bundle_create(tmp_bundle, bundle_args)
         if set(repo.bundle_list_heads(tmp_bundle)) != expected_heads:
             raise ConflictError("repository refs changed while creating bundle; retry epush")
+        if verify_standalone:
+            with Repo.temporary(object_format=repo.object_format()) as verify_repo:
+                ordered_heads = sorted(expected_heads)
+                refspecs = [
+                    f"+{refname}:refs/fossils/verify/{idx}"
+                    for idx, (_oid, refname) in enumerate(ordered_heads)
+                ]
+                try:
+                    verify_repo.bundle_fetch(tmp_bundle, refspecs)
+                except FossilsError as exc:
+                    raise VerificationError(
+                        f"full bundle failed standalone import verification: {exc}"
+                    ) from exc
+                for idx, (oid, refname) in enumerate(ordered_heads):
+                    if verify_repo.resolve_commit(f"refs/fossils/verify/{idx}") != oid:
+                        raise VerificationError(
+                            f"full bundle standalone verification mismatch for {refname}"
+                        )
+                verify_repo.fsck_full()
         with tmp_bundle.open("rb") as bundle_stream:
             encrypt_stream_to_tree(
                 bundle_stream,
@@ -354,6 +374,11 @@ def _epush_locked(
     local_work = repo.resolve_commit(work_ref)
     if local_work is None:
         raise ConfigError(f"work branch {work_branch!r} has no commits")
+    if repo.is_shallow():
+        raise ConfigError(
+            "cannot run epush from a shallow Git repository; "
+            "run `git fetch --unshallow` first so encrypted bundles contain complete history"
+        )
 
     remote_work = repo.resolve_ref(REMOTE_WORK_REF)
     remote_records = repo.resolve_ref(REMOTE_RECORDS_REF)
@@ -475,6 +500,7 @@ def _epush_locked(
             identities=identity_paths,
             chunk_size_bytes=eff_chunk_bytes,
             age_bin=config.age_bin,
+            verify_standalone=(mode == "full"),
         )
         new_entry = _store_encrypted_entry(outer_repo, pkg_path)
 

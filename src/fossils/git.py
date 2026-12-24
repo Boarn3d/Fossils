@@ -580,6 +580,26 @@ class Repo:
             raise ConflictError(f"{context} push rejected (concurrent update): {stderr}")
         raise FossilsError(f"git push to {context} failed: {stderr}")
 
+    def is_shallow(self) -> bool:
+        """Return True if this repository is a shallow clone."""
+        return self._git(["rev-parse", "--is-shallow-repository"]).stdout.strip() == b"true"
+
+    def object_format(self) -> str:
+        """Return this repository's Git object format (`sha1` or `sha256`)."""
+        return self._git(["rev-parse", "--show-object-format"]).stdout.decode("ascii").strip()
+
+    def fsck_full(self) -> None:
+        """Run `git fsck --full`, raising VerificationError on any missing or corrupt object."""
+        proc = self._git(["fsck", "--full"], check=False)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+            raise VerificationError(f"git fsck --full failed: {detail}")
+
+    def bundle_fetch(self, bundle_path: Path, refspecs: Sequence[str]) -> None:
+        """Fetch selected refspecs from a Git bundle without importing tags."""
+        if refspecs:
+            self._git(["fetch", "--no-tags", "--", str(bundle_path.resolve()), *refspecs])
+
     def prune_now(self) -> None:
         """Best-effort immediate prune of unreachable loose objects (for rebuildable caches)."""
         self._git(["prune", "--expire=now"], check=False)
@@ -668,11 +688,6 @@ class WorkRepo(Repo):
                 raise VerificationError(f"empty bundle head refname in line: {line!r}")
             heads.append((oid, refname))
         return heads
-
-    def bundle_fetch(self, bundle_path: Path, refspecs: Sequence[str]) -> None:
-        """Fetch selected refspecs from a Git bundle without importing tags."""
-        if refspecs:
-            self._git(["fetch", "--no-tags", "--", str(bundle_path.resolve()), *refspecs])
 
     # -- Remote alias resolution --
 

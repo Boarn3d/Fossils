@@ -805,3 +805,95 @@ def test_switching_work_branch_blocks_delta_and_recovers_after_full_push(
     pull_b = epull(repo_b, Config.from_repo(repo_b))
     assert pull_b.work_status == "checked_out"
     assert (dev_b / "doc.md").read_bytes() == b"v2 on new\n"
+
+
+def test_shallow_repo_rejected_by_epush_and_full_bundle_standalone_verified(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    """Shallow repos cannot epush; standalone full-bundle verification catches incomplete bundles."""
+    recipient, identity = age_keypair
+
+    # Seed a full 2-commit repo and push a valid baseline backup first.
+    src = _init_device(tmp_path / "src")
+    _commit_file(src, "doc.md", b"v1\n", "c1")
+    c2 = _commit_file(src, "doc.md", b"v2\n", "c2")
+    write_config(
+        src,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    src_repo = Repo.open(src)
+    baseline = epush(src_repo, Config.from_repo(src_repo))
+    assert baseline.outer_commit is not None
+
+    # Create a depth=1 shallow clone of `src`.
+    shallow = tmp_path / "shallow"
+    _git(tmp_path, "clone", "--depth=1", f"file://{src}", str(shallow))
+    _git(shallow, "config", "user.name", "Author")
+    _git(shallow, "config", "user.email", "author@example.com")
+    write_config(
+        shallow,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    shallow_repo = Repo.open(shallow)
+    assert shallow_repo.is_shallow() is True
+
+    # epush refuses shallow repos before touching the remote backup.
+    with pytest.raises(ConfigError, match="unshallow"):
+        epush(shallow_repo, Config.from_repo(shallow_repo), full=True)
+    assert _git(bare_git_repo, "rev-parse", "refs/heads/main") == baseline.outer_commit
+
+    # Even if called directly, standalone full-bundle verification catches shallow bundles.
+    rec_oid = ensure_records_root(shallow_repo)
+    stage = tmp_path / "shallow_stage"
+    stage.mkdir()
+    with pytest.raises(VerificationError, match="standalone import verification"):
+        _create_verified_encrypted_bundle(
+            shallow_repo,
+            ["refs/heads/main", RECORDS_REF],
+            {(c2, "refs/heads/main"), (rec_oid, RECORDS_REF)},
+            stage,
+            "base.age",
+            recipients=(recipient,),
+            identities=[],
+            chunk_size_bytes=64 * 1024,
+            age_bin="age",
+            verify_standalone=True,
+        )
+
+    # After unshallowing, pushing to a fresh remote succeeds and recovers cleanly in an empty repo.
+    _git(shallow, "fetch", "--unshallow")
+    assert shallow_repo.is_shallow() is False
+    fresh_remote = tmp_path / "fresh_remote.git"
+    fresh_remote.mkdir()
+    _git(fresh_remote, "init", "--bare")
+    write_config(
+        shallow,
+        work_branch="main",
+        remote=fresh_remote,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    res = epush(shallow_repo, Config.from_repo(shallow_repo))
+    assert res.mode == "full"
+
+    empty_dev = _init_device(tmp_path / "empty_dev")
+    write_config(
+        empty_dev,
+        work_branch="main",
+        remote=fresh_remote,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    empty_repo = Repo.open(empty_dev)
+    pull_res = epull(empty_repo, Config.from_repo(empty_repo))
+    assert pull_res.work_status == "checked_out"
+    assert (empty_dev / "doc.md").read_bytes() == b"v2\n"
+    empty_repo.fsck_full()
