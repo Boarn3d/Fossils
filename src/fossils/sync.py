@@ -212,18 +212,18 @@ def _store_encrypted_entry(outer_repo: Repo, pkg_path: Path) -> TreeEntry:
     """Write a generated ciphertext file or `.part` directory into bare `outer_repo`."""
     name_b = pkg_path.name.encode("ascii")
     if pkg_path.is_file() and not pkg_path.is_symlink():
-        return TreeEntry("100644", "blob", outer_repo.hash_file_write(pkg_path), name_b)
+        return TreeEntry("100644", "blob", outer_repo.hash_files_write([pkg_path])[0], name_b)
     if pkg_path.is_dir() and not pkg_path.is_symlink():
         items: list[tuple[str, Path]] = []
         for child in pkg_path.iterdir():
             if child.is_symlink() or not child.is_file():
                 raise FossilsError(f"unexpected entry in generated ciphertext dir: {child}")
             items.append((child.name, child))
+        parts = ordered_part_items(items, str(pkg_path))
+        oids = outer_repo.hash_files_write(parts)
         part_entries = [
-            TreeEntry(
-                "100644", "blob", outer_repo.hash_file_write(part), part.name.encode("ascii")
-            )
-            for part in ordered_part_items(items, str(pkg_path))
+            TreeEntry("100644", "blob", oid, part.name.encode("ascii"))
+            for part, oid in zip(parts, oids, strict=True)
         ]
         return TreeEntry("040000", "tree", outer_repo.mktree(part_entries), name_b)
     raise FossilsError(f"missing generated ciphertext output: {pkg_path}")
