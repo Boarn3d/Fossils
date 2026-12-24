@@ -33,6 +33,7 @@ from fossils.records import (
     normalize_snapshot_tree,
     parse_version_selector,
     read_proofs_subtree_batch,
+    select_earliest_proof,
     sync_pulled_records,
     validate_digest_h1,
     validate_normalized_snapshot,
@@ -626,7 +627,7 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
         stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert exc_conflict.value.exit_code == 4
 
-    # #6: read_proof_tree reads all 4 blobs via read_blobs_batch without calling cat-file blob.
+    # #6: select_earliest_proof reads and verifies the admitted proof from proofs/h1/<H>/.
     monkeypatch.undo()
     rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert len(rep2.admitted) == 1
@@ -634,20 +635,20 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     assert records_oid is not None
     rmap = load_records_map(repo, records_oid)
     h_hex = next(iter(rmap.proofs))
-    pid = next(iter(rmap.proofs[h_hex]))
-    proof_tree_oid = rmap.proofs[h_hex][pid]
-
-    git_calls: list[list[str]] = []
-    orig_run_git = git_mod._run_git
-
-    def _spy_run_git(args, **kwargs):
-        git_calls.append(list(args))
-        return orig_run_git(args, **kwargs)
-
-    monkeypatch.setattr(git_mod, "_run_git", _spy_run_git)
-    mat = rec_mod.read_proof_tree(repo, proof_tree_oid)
+    h_tree_oid = repo.resolve_ref(f"{records_oid}:proofs/h1/{h_hex}")
+    assert h_tree_oid is not None
+    trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
+    chosen_pid, mat, chosen_height = select_earliest_proof(
+        repo,
+        h_tree_oid,
+        h_hex,
+        trusted_fps=trusted,
+        ots_backend=backend,
+        strict_ots=True,
+    )
+    assert chosen_pid == next(iter(rmap.proofs[h_hex]))
+    assert chosen_height == 807000
     assert mat.digest_h1.startswith(b"h1:")
-    assert not any(call[:2] == ["cat-file", "blob"] for call in git_calls)
 
     # #8: RecursionError in normalize_snapshot_tree converts cleanly to VerificationError.
     monkeypatch.setattr(
@@ -874,6 +875,97 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     bad_remote = repo.commit_tree(bad_root, [local_oid], "untrusted remote proof")
     with pytest.raises(VerificationError, match="untrusted"):
         merge_records_commits(repo, local_oid, bad_remote, trusted_fps=trusted, ots_backend=backend)
+
+
+def test_select_earliest_proof_picks_earliest_and_fails_closed(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """select_earliest_proof chooses min (block_height, proof_id) and fails closed on bad trees."""
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"select-earliest\n"})
+    repo = Repo.open(tmp_git_repo)
+    backend = FakeOtsBackend(block_height=807000, confirmed=True)
+    trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
+
+    mat_late = _make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=807000)
+    mat_a = ProofMaterials(
+        mat_late.digest_h1,
+        mat_late.author_pub,
+        mat_late.work_sig,
+        make_fake_ots_proof(mat_late.signed_bytes, block_height=806000),
+    )
+    mat_b = ProofMaterials(
+        mat_late.digest_h1,
+        mat_late.author_pub,
+        mat_late.work_sig,
+        make_fake_ots_proof(mat_late.signed_bytes, block_height=806000, extra_heights=(806500,)),
+    )
+    h_hex = validate_digest_h1(mat_late.digest_h1)
+    pid_a, pid_b = compute_proof_id(mat_a), compute_proof_id(mat_b)
+    for mat in (mat_late, mat_a, mat_b):
+        admit_proof_for_test(
+            repo, commit_oid=c1, materials=mat, trusted_fps=trusted, ots_backend=backend
+        )
+    h_tree = repo.resolve_ref(f"{RECORDS_REF}:proofs/h1/{h_hex}")
+    assert h_tree is not None
+
+    chosen_pid, chosen_mat, chosen_height = select_earliest_proof(
+        repo, h_tree, h_hex, trusted_fps=trusted, ots_backend=backend, strict_ots=True
+    )
+    expected_pid = min(pid_a, pid_b)
+    assert (chosen_pid, chosen_height) == (expected_pid, 806000)
+    assert chosen_mat == (mat_a if expected_pid == pid_a else mat_b)
+
+    valid_leaf = write_proof_tree(repo, mat_a)
+    leaf_entries = repo.ls_tree(valid_leaf)
+    blob_oid = repo.hash_object_write(b"x" * 100)
+    pid_a_bytes = pid_a.encode("ascii")
+
+    def _wrap(entries: list[TreeEntry]) -> str:
+        return repo.mktree([TreeEntry("040000", "tree", repo.mktree(entries), pid_a_bytes)])
+
+    bad_sig_mat = ProofMaterials(
+        mat_b.digest_h1,
+        mat_b.author_pub,
+        mat_b.work_sig[:-1] + bytes([mat_b.work_sig[-1] ^ 0x01]),
+        mat_b.signed_ots,
+    )
+    bad_trees = [
+        repo.empty_tree_oid(),
+        repo.mktree([TreeEntry("040000", "tree", valid_leaf, b"not-hex64")]),
+        repo.mktree([TreeEntry("100644", "blob", blob_oid, pid_a_bytes)]),
+        _wrap(
+            [
+                TreeEntry(
+                    "100755" if e.path == b"digest.h1" else e.mode, e.obj_type, e.oid, e.path
+                )
+                for e in leaf_entries
+            ]
+        ),
+        _wrap([e for e in leaf_entries if e.path != b"work.sig"]),
+        _wrap([*leaf_entries, TreeEntry("100644", "blob", blob_oid, b"extra.txt")]),
+        _wrap([*leaf_entries, TreeEntry("040000", "tree", valid_leaf, b"nested")]),
+        _wrap([TreeEntry("100644", "blob", blob_oid, e.path) for e in leaf_entries]),
+        repo.mktree(
+            sorted(
+                [
+                    TreeEntry("040000", "tree", valid_leaf, pid_a_bytes),
+                    TreeEntry(
+                        "040000",
+                        "tree",
+                        write_proof_tree(repo, bad_sig_mat),
+                        compute_proof_id(bad_sig_mat).encode("ascii"),
+                    ),
+                ],
+                key=lambda e: e.path,
+            )
+        ),
+    ]
+    for bad_tree in bad_trees:
+        with pytest.raises(VerificationError):
+            select_earliest_proof(
+                repo, bad_tree, h_hex, trusted_fps=trusted, ots_backend=backend, strict_ots=True
+            )
 
 
 def test_sync_pulled_records_returns_synced_when_oids_match(

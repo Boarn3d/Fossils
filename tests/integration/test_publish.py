@@ -785,7 +785,12 @@ def test_publish_all_rejects_tampered_local_existing_and_new_proof(
     ssh_ed25519_key: Path,
 ) -> None:
     """Tampering either an already-published or newly added local proof must fail closed."""
-    from fossils.records import build_proofs_subtree, load_records_map, read_proof_tree, write_proof_tree
+    from fossils.records import (
+        build_proofs_subtree,
+        load_records_map,
+        read_proofs_subtree_batch,
+        write_proof_tree,
+    )
 
     backend = FakeOtsBackend(confirmed=True)
     dev = _init_repo(tmp_path / "dev")
@@ -804,7 +809,10 @@ def test_publish_all_rejects_tampered_local_existing_and_new_proof(
         rec_oid = repo.resolve_ref(RECORDS_REF)
         assert rec_oid is not None
         rmap = load_records_map(repo, rec_oid)
-        mat = read_proof_tree(repo, rmap.proofs[h_hex][pid])
+        proofs_oid = repo.resolve_ref(f"{rec_oid}:proofs")
+        assert proofs_oid is not None
+        _, materials = read_proofs_subtree_batch(repo, proofs_oid, only_keys={(h_hex, pid)})
+        mat = materials[(h_hex, pid)]
         bad_sig = mat.work_sig[:-1] + bytes([mat.work_sig[-1] ^ 0x01])
         bad_mat = type(mat)(mat.digest_h1, mat.author_pub, bad_sig, mat.signed_ots)
         proofs = {h: dict(pm) for h, pm in rmap.proofs.items()}

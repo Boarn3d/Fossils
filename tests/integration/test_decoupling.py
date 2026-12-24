@@ -28,7 +28,7 @@ from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
     load_records_map,
-    read_proof_tree,
+    read_proofs_subtree_batch,
     validate_records_tree,
 )
 from fossils.signing import derive_public_key, normalize_public_key, public_key_fingerprint
@@ -148,7 +148,10 @@ def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
         rmap = load_records_map(repo_b, rec_oid)
         h_hex = next(iter(rmap.proofs))
         pid = next(iter(rmap.proofs[h_hex]))
-        mat = read_proof_tree(repo_b, rmap.proofs[h_hex][pid])
+        proofs_oid = repo_b.resolve_ref(f"{rec_oid}:proofs")
+        assert proofs_oid is not None
+        _, materials = read_proofs_subtree_batch(repo_b, proofs_oid, only_keys={(h_hex, pid)})
+        mat = materials[(h_hex, pid)]
         recovered.append(((dev_b / "payload.bin").read_bytes(), mat))
 
     assert recovered[0][0] == recovered[1][0]
