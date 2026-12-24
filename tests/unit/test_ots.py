@@ -183,7 +183,7 @@ def test_cli_ots_backend_stamp_and_upgrade(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(subprocess, "run", _fake_run)
     backend = CliOtsBackend("ots")
     assert backend.stamp(signed) == pending_bytes
-    assert backend.upgrade(pending_bytes) == (upgraded_bytes, True)
+    assert backend.upgrade(pending_bytes) == upgraded_bytes
 
 
 def test_real_ots_binary_cli_contract() -> None:

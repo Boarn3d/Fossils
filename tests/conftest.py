@@ -233,15 +233,15 @@ class FakeOtsBackend:
         self._pending_to_signed[receipt] = signed_bytes
         return receipt
 
-    def upgrade(self, ots_bytes: bytes) -> tuple[bytes, bool]:
+    def upgrade(self, ots_bytes: bytes) -> bytes:
         if self.calendar_offline:
             raise FossilsError("simulated OTS calendar offline")
         if self.incomplete_receipt or not self.confirmed:
-            return ots_bytes, False
+            return ots_bytes
         signed_bytes = self._pending_to_signed.get(ots_bytes)
         if signed_bytes is None:
-            return ots_bytes, False
-        return make_fake_ots_proof(signed_bytes, block_height=self.block_height), True
+            return ots_bytes
+        return make_fake_ots_proof(signed_bytes, block_height=self.block_height)
 
     def verify_strict(self, signed_bytes: bytes, ots_bytes: bytes) -> OtsResult:
         self.verify_strict_calls += 1

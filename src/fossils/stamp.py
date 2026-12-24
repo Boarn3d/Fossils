@@ -136,7 +136,7 @@ def _advance_pending_item(
         return None, pending_hex, "anchored commit missing"
 
     try:
-        upgraded_ots, _ = backend.upgrade(materials.signed_ots)
+        upgraded_ots = backend.upgrade(materials.signed_ots)
         candidate = ProofMaterials(
             digest_h1=materials.digest_h1,
             author_pub=materials.author_pub,

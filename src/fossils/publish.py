@@ -186,7 +186,7 @@ def _select_and_verify_proofs(
         return selected
 
     assert version is not None
-    _, h_hex = parse_version_selector(repo, version)
+    h_hex = parse_version_selector(repo, version)
     h_tree = resolve_ref(repo, f"{records_oid}:proofs/h1/{h_hex}")
     if h_tree is None:
         raise VerificationError(f"no formal proof found for h1/{h_hex}")
@@ -227,7 +227,7 @@ def _parse_public_tip(
 
     tree_oids, remote_proofs = read_proofs_subtree_batch(pub_repo, root[b"proofs"].oid)
     for (h_hex, pid), materials in remote_proofs.items():
-        _, actual_h = validate_digest_h1(materials.digest_h1)
+        actual_h = validate_digest_h1(materials.digest_h1)
         if actual_h != h_hex:
             raise VerificationError(
                 f"remote public proof digest mismatch at proofs/h1/{h_hex}/{pid}/"
