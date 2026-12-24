@@ -32,6 +32,7 @@ from fossils.records import (
     normalize_snapshot_tree,
     parse_version_selector,
     read_proofs_subtree_batch,
+    sync_pulled_records,
     validate_digest_h1,
     validate_normalized_snapshot,
     validate_records_tree,
@@ -855,3 +856,27 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     bad_remote = repo.commit_tree(bad_root, [local_oid], "untrusted remote proof")
     with pytest.raises(VerificationError, match="untrusted"):
         merge_records_commits(repo, local_oid, bad_remote, trusted_fps=trusted, ots_backend=backend)
+
+
+def test_sync_pulled_records_returns_synced_when_oids_match(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"chapter 1\n"})
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=800010)
+    trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
+
+    admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=800010),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    records_oid = repo.resolve_ref(RECORDS_REF)
+    assert records_oid is not None
+
+    assert sync_pulled_records(repo, cfg, records_oid, ots_backend=backend) == ("synced", (), None)
+    assert repo.resolve_ref(RECORDS_REF) == records_oid
