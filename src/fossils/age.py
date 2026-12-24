@@ -9,7 +9,7 @@ import subprocess
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import BinaryIO, IO, TypeVar
+from typing import BinaryIO, IO
 
 from fossils.git import (
     ConfigError,
@@ -21,12 +21,11 @@ from fossils.git import (
 
 _IO_CHUNK = 65536
 _PART_RE = re.compile(r"\A(\d{6})\.part\Z")
-_T = TypeVar("_T")
 
 
-def ordered_part_items(items: Iterable[tuple[str, _T]], context: str) -> list[_T]:
+def ordered_part_items[T](items: Iterable[tuple[str, T]], context: str) -> list[T]:
     """Validate `000001.part`..`NNNNNN.part` consecutive numbering and return ordered values."""
-    indexed: list[tuple[int, _T]] = []
+    indexed: list[tuple[int, T]] = []
     for name, value in items:
         match = _PART_RE.fullmatch(name)
         if match is None:

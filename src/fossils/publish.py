@@ -134,18 +134,23 @@ def _select_and_verify_proofs(
     publish_all: bool,
     trusted_fps: frozenset[str],
     backend: OtsBackend,
+    remote_proofs: dict[tuple[str, str], ProofMaterials],
 ) -> dict[tuple[str, str], ProofMaterials]:
     """Read ONLY `proofs/` from `records_oid` (never touching `snapshots/`) and strictly verify."""
     if publish_all:
         proofs_tree = repo.resolve_ref(f"{records_oid}:proofs")
         if proofs_tree is None:
             raise VerificationError("no formal proofs found in refs/fossils/records")
-        _, materials_by_key = read_proofs_subtree_batch(repo, proofs_tree)
-        if not materials_by_key:
+        _, local_proofs = read_proofs_subtree_batch(repo, proofs_tree)
+        if not local_proofs:
             raise VerificationError("no formal proofs found in refs/fossils/records")
-        selected: dict[tuple[str, str], ProofMaterials] = {}
-        for h_hex, pid in sorted(materials_by_key):
-            materials = materials_by_key[(h_hex, pid)]
+        for (h_hex, pid), materials in sorted(local_proofs.items()):
+            if (h_hex, pid) in remote_proofs:
+                if remote_proofs[(h_hex, pid)] != materials:
+                    raise VerificationError(
+                        f"immutable proof path conflict at proofs/h1/{h_hex}/{pid}/"
+                    )
+                continue
             verify_proof_materials(
                 materials,
                 trusted_fps=trusted_fps,
@@ -154,8 +159,7 @@ def _select_and_verify_proofs(
                 expected_h=h_hex,
                 expected_pid=pid,
             )
-            selected[(h_hex, pid)] = materials
-        return selected
+        return local_proofs
 
     assert version is not None
     h_hex = parse_version_selector(repo, version)
@@ -265,14 +269,6 @@ def publish_proofs(
         raise VerificationError("no formal records found in refs/fossils/records")
 
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(config.ots_bin)
-    selected = _select_and_verify_proofs(
-        repo,
-        records_oid,
-        version=version,
-        publish_all=publish_all,
-        trusted_fps=trusted_fps,
-        backend=backend,
-    )
 
     remote_head = ls_remote_head(target_url, target_branch)
     remote_fmt = detect_remote_object_format(target_url, remote_head)
@@ -293,6 +289,16 @@ def publish_proofs(
             remote_root_tree, remote_tree_oids, remote_proofs = _parse_public_tip(
                 pub_repo, remote_head
             )
+
+        selected = _select_and_verify_proofs(
+            repo,
+            records_oid,
+            version=version,
+            publish_all=publish_all,
+            trusted_fps=trusted_fps,
+            backend=backend,
+            remote_proofs=remote_proofs,
+        )
 
         merged_proofs = dict(remote_proofs)
         newly_added: list[str] = []

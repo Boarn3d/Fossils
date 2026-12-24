@@ -591,7 +591,6 @@ def validate_records_tree(
     trusted_fps: frozenset[str],
     ots_backend: OtsBackend | None = None,
     ots_bin: str = "ots",
-    strict_ots: bool = True,
 ) -> RecordsMap:
     """Enforce all Fossils admission rules on a records tree and return its `RecordsMap`."""
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(ots_bin)
@@ -617,7 +616,7 @@ def validate_records_tree(
                 materials_by_key[(h_hex, pid)],
                 trusted_fps=trusted_fps,
                 ots_backend=backend,
-                strict_ots=strict_ots,
+                strict_ots=True,
                 expected_h=h_hex,
                 expected_pid=pid,
             )
@@ -648,8 +647,7 @@ def commit_admitted_proof(
     materials: ProofMaterials,
     h_hex: str,
     proof_id: str,
-    block_height: int,
-) -> tuple[str, str, int]:
+) -> None:
     """Atomically append a verified proof + normalized snapshot into `refs/fossils/records`."""
     snap_tree_oid = normalize_snapshot_tree(repo, commit_oid)
     validate_normalized_snapshot(repo, snap_tree_oid, h_hex)
@@ -661,7 +659,7 @@ def commit_admitted_proof(
     old_oid = ensure_records_root(repo)
     merged, changed = _merge_rmaps(load_records_map(repo, old_oid), extra)
     if not changed:
-        return h_hex, proof_id, block_height
+        return
 
     new_commit = repo.commit_tree(
         _build_records_tree(repo, merged),
@@ -669,7 +667,6 @@ def commit_admitted_proof(
         f"fossils: admit proof h1/{h_hex}/{proof_id[:12]}",
     )
     repo.update_refs_atomic([(RECORDS_REF, new_commit, old_oid)])
-    return h_hex, proof_id, block_height
 
 
 def merge_records_commits(
@@ -680,7 +677,6 @@ def merge_records_commits(
     trusted_fps: frozenset[str],
     ots_backend: OtsBackend | None = None,
     ots_bin: str = "ots",
-    strict_ots: bool = True,
     local_map: RecordsMap | None = None,
     remote_map: RecordsMap | None = None,
 ) -> str:
@@ -742,7 +738,7 @@ def merge_records_commits(
                     materials_by_key[(h_hex, pid)],
                     trusted_fps=trusted_fps,
                     ots_backend=backend,
-                    strict_ots=strict_ots,
+                    strict_ots=True,
                     expected_h=h_hex,
                     expected_pid=pid,
                 )
@@ -800,7 +796,6 @@ def sync_pulled_records(
                 trusted_fps=trusted_fps,
                 ots_backend=ots_backend,
                 ots_bin=config.ots_bin,
-                strict_ots=True,
             )
             repo.update_refs_atomic([(RECORDS_REF, remote_records, None)])
             return "initialized", (), None
@@ -812,7 +807,6 @@ def sync_pulled_records(
             trusted_fps=trusted_fps,
             ots_backend=ots_backend,
             ots_bin=config.ots_bin,
-            strict_ots=True,
             local_map=local_rmap,
             remote_map=remote_rmap,
         )

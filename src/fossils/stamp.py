@@ -150,13 +150,12 @@ def _advance_pending_item(
             ots_backend=backend,
             strict_ots=True,
         )
-        admitted_entry = commit_admitted_proof(
+        commit_admitted_proof(
             repo,
             commit_oid=resolved_commit,
             materials=candidate,
             h_hex=h_hex,
             proof_id=proof_id,
-            block_height=block_height,
         )
     except PendingOtsError:
         return None, pending_hex, None
@@ -170,7 +169,7 @@ def _advance_pending_item(
         with contextlib.suppress(FossilsError):
             repo.update_refs_atomic([(pending_ref, None, ref_oid)])
     shutil.rmtree(req_dir, ignore_errors=True)
-    return admitted_entry, pending_hex, None
+    return (h_hex, proof_id, block_height), pending_hex, None
 
 
 def stamp(
