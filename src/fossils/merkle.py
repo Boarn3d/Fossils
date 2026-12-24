@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import re
 import stat
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
@@ -242,19 +243,32 @@ def verify_inclusion_proof(
         )
 
 
-def hash_regular_file(file_path: Path, display_path: bytes) -> bytes:
-    """Read a regular non-symlink file, reject Git LFS pointers, and return its 32-byte SHA-256."""
-    if file_path.is_symlink():
-        raise VerificationError(f"symlink not allowed: {display_path!r}")
-    file_hash = hashlib.sha256()
+@contextlib.contextmanager
+def open_regular_file(path: Path, display: str | bytes | None = None) -> Iterator[IO[bytes]]:
+    """Open a non-symlink regular file read-only without blocking, failing closed."""
+    label = repr(display) if display is not None else str(path)
+    if path.is_symlink():
+        raise VerificationError(f"symlink not allowed: {label}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(file_path, flags)
+        fd = os.open(path, flags)
     except OSError as exc:
-        raise VerificationError(f"cannot open regular file {display_path!r}: {exc}") from exc
-    with os.fdopen(fd, "rb") as handle:
+        raise VerificationError(f"cannot open regular file {label}: {exc}") from exc
+    try:
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise VerificationError(f"unsupported non-regular file: {display_path!r}")
+            raise VerificationError(f"unsupported non-regular file: {label}")
+        yield handle
+
+
+def hash_regular_file(file_path: Path, display_path: bytes) -> bytes:
+    """Read a regular non-symlink file, reject Git LFS pointers, and return its 32-byte SHA-256."""
+    file_hash = hashlib.sha256()
+    with open_regular_file(file_path, display_path) as handle:
         small_buf = bytearray()
         while chunk := handle.read(_CHUNK_SIZE):
             if len(small_buf) <= LFS_POINTER_MAX_BYTES:
