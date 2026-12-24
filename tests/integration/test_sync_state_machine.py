@@ -242,12 +242,71 @@ def test_g_seq_07_change_work_branch_and_remote_update_never_mixes_branches(
     assert epush(rb, Config.from_repo(rb), full=True, force=True).mode == "full"
 
 
+def test_g_seq_08_device_c_join_write_proof_remove_rejoin(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """G-Seq-08: Deterministic lifecycle of adding C, C writing work+proof delta, removing C, and re-adding C."""
+    backend = FakeOtsBackend(confirmed=True)
+    fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    pub_a, id_a = make_age_keypair(tmp_path, "a.key")
+    pub_b, id_b = make_age_keypair(tmp_path, "b.key")
+    pub_c, id_c = make_age_keypair(tmp_path, "c.key")
+
+    dev_a, dev_b, dev_c = init_repo(tmp_path / "a"), init_repo(tmp_path / "b"), init_repo(tmp_path / "c")
+    write_config(dev_a, signing_key=ssh_ed25519_key, trusted_fingerprints=[fp], work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_a], age_recipients=[pub_b])
+    write_config(dev_b, signing_key=ssh_ed25519_key, trusted_fingerprints=[fp], work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_b], age_recipients=[pub_a])
+    ra, rb, rc = Repo.open(dev_a), Repo.open(dev_b), Repo.open(dev_c)
+
+    c1 = commit_file(dev_a, "book.md", b"v1\n", "v1")
+    h1, p1 = admit_commit_for_test(dev_a, c1, ssh_ed25519_key, backend, block_height=895001)
+    epush(ra, Config.from_repo(ra))
+    epull(rb, Config.from_repo(rb), strict=True, ots_backend=backend)
+
+    # 1. Add C via --full; C joins, commits, admits a proof, and pushes delta!
+    write_config(dev_a, signing_key=ssh_ed25519_key, trusted_fingerprints=[fp], work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_a], age_recipients=[pub_b, pub_c])
+    write_config(dev_b, signing_key=ssh_ed25519_key, trusted_fingerprints=[fp], work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_b], age_recipients=[pub_a, pub_c])
+    write_config(dev_c, signing_key=ssh_ed25519_key, trusted_fingerprints=[fp], work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_c], age_recipients=[pub_a, pub_b])
+    epush(ra, Config.from_repo(ra), full=True)
+    epull(rb, Config.from_repo(rb), strict=True, ots_backend=backend)
+    epull(rc, Config.from_repo(rc), strict=True, ots_backend=backend)
+
+    c2 = commit_file(dev_c, "book.md", b"v2-from-c\n", "v2-c")
+    h2, p2 = admit_commit_for_test(dev_c, c2, ssh_ed25519_key, backend, block_height=895002)
+    assert epush(rc, Config.from_repo(rc)).mode == "delta"
+
+    # 2. A pulls C's work + proof, then removes C and runs --full -> C fails fresh recovery (exit 3)!
+    epull(ra, Config.from_repo(ra), strict=True, ots_backend=backend)
+    assert _proof_keys(ra) == {(h1, p1), (h2, p2)}
+    write_config(dev_a, signing_key=ssh_ed25519_key, trusted_fingerprints=[fp], work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_a], age_recipients=[pub_b])
+    commit_file(dev_a, "book.md", b"v3-without-c\n", "v3")
+    epush(ra, Config.from_repo(ra), full=True)
+
+    fresh_c_out = init_repo(tmp_path / "fresh_c_out")
+    write_config(fresh_c_out, trusted_fingerprints=[fp], work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_c])
+    with pytest.raises(VerificationError) as exc_out:
+        epull(Repo.open(fresh_c_out), Config.from_repo(Repo.open(fresh_c_out)), strict=True, ots_backend=backend)
+    assert exc_out.value.exit_code == 3
+
+    # 3. Re-add C via --full -> C recovers exact work bytes & exact proof set (including C's own earlier proof)!
+    write_config(dev_a, signing_key=ssh_ed25519_key, trusted_fingerprints=[fp], work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_a], age_recipients=[pub_b, pub_c])
+    epush(ra, Config.from_repo(ra), full=True)
+
+    fresh_c_in = init_repo(tmp_path / "fresh_c_in")
+    write_config(fresh_c_in, trusted_fingerprints=[fp], work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_c])
+    fr = Repo.open(fresh_c_in)
+    epull(fr, Config.from_repo(fr), strict=True, ots_backend=backend)
+    assert (fresh_c_in / "book.md").read_bytes() == b"v3-without-c\n"
+    assert _proof_keys(fr) == {(h1, p1), (h2, p2)}
+
+
 # ---------------------------------------------------------------------------
 # Part 2: Seeded Multi-Device State Machine Model (G01 .. G06 + 4 Invariants)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("seed", [1337, 2026], ids=["G_state_machine_seed_1337", "G_state_machine_seed_2026"])
+@pytest.mark.parametrize("seed", [2394, 11688], ids=["G_state_machine_seed_2394", "G_state_machine_seed_11688"])
 def test_g_seeded_multi_device_state_machine_invariants(
     seed: int,
     tmp_path: Path,
@@ -307,6 +366,7 @@ def test_g_seeded_multi_device_state_machine_invariants(
     dev_proofs["b"] = _proof_keys(repos["b"])
 
     def _assert_all_recovery_invariants(step_label: str) -> None:
+        expected_files: dict[str, bytes] | None = None
         for dev in names:
             fresh = init_repo(tmp_path / f"chk_{step_label}_{dev}")
             write_config(
@@ -321,7 +381,18 @@ def test_g_seeded_multi_device_state_machine_invariants(
             if dev in remote_chain_set:
                 epull(fr, Config.from_repo(fr), strict=True, ots_backend=backend)
                 assert fr.resolve_ref("refs/heads/main") == remote_work_oid
-                assert remote_proofs.issubset(_proof_keys(fr))
+                assert _proof_keys(fr) == remote_proofs
+                # Verify byte-for-byte worktree consistency across all authorized devices
+                entries = fr.ls_tree_recursive(remote_work_oid)
+                blobs = fr.read_blobs_batch([e.oid for e in entries])
+                actual_files = {e.path.decode("utf-8"): (fresh / e.path.decode("utf-8")).read_bytes() for e in entries}
+                for e in entries:
+                    rel = e.path.decode("utf-8")
+                    assert actual_files[rel] == blobs[e.oid]
+                if expected_files is None:
+                    expected_files = actual_files
+                else:
+                    assert actual_files == expected_files
                 fsck_res = run_fsck(
                     fr,
                     Config.from_repo(fr),
@@ -336,9 +407,12 @@ def test_g_seeded_multi_device_state_machine_invariants(
                 assert exc_unauth.value.exit_code == 3
 
     block_seq = 900001
-    for step in range(1, 26):
+    stats = {"c_in_chain": 0, "c_acted": 0, "cache_disrupted": 0, "full_succeeded": 0}
+    for step in range(1, 31):
         # Active devices are those currently inside remote_chain_set (aligned writing group)
         dev = rng.choice(sorted(remote_chain_set))
+        if dev == "c":
+            stats["c_acted"] += 1
         action = rng.choice(
             ["commit", "proof", "mutate_keys", "wipe_cache", "epull", "epush_delta", "epush_full"]
         )
@@ -373,6 +447,7 @@ def test_g_seeded_multi_device_state_machine_invariants(
         elif action == "wipe_cache":
             cache_dir = _outer_cache(repos[dev])
             if cache_dir.exists():
+                stats["cache_disrupted"] += 1
                 if rng.random() < 0.7:
                     shutil.rmtree(cache_dir)
                 else:
@@ -417,10 +492,13 @@ def test_g_seeded_multi_device_state_machine_invariants(
                 assert git(bare_git_repo, "rev-parse", "refs/heads/main") == outer_before
             else:
                 assert res.mode == "full"
+                stats["full_succeeded"] += 1
                 remote_work_oid = res.work_oid
                 remote_proofs |= _proof_keys(repos[dev])
                 remote_base_set = dev_cfg[dev]
                 remote_chain_set = remote_base_set
+                if "c" in remote_chain_set:
+                    stats["c_in_chain"] += 1
                 dev_baseline_set[dev] = remote_base_set
                 # Align all devices in the new recipient set before they pull the new base.age
                 for other in names:
@@ -448,6 +526,12 @@ def test_g_seeded_multi_device_state_machine_invariants(
 
         if step in (10, 20):
             _assert_all_recovery_invariants(f"s{seed}_{step}")
+
+    # Coverage guardrails: ensure third device C and cache disruptions were actually exercised!
+    assert stats["full_succeeded"] > 0
+    assert stats["c_in_chain"] > 0, f"seed {seed} never brought device C into active chain"
+    assert stats["c_acted"] > 0, f"seed {seed} never executed an action on device C"
+    assert stats["cache_disrupted"] > 0, f"seed {seed} never disrupted outer_cache.git"
 
     # Final full recovery & unauthorized-exclusion invariant check (Invariant 3)
     _assert_all_recovery_invariants(f"s{seed}_final")

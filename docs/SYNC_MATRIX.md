@@ -223,7 +223,7 @@ Properties that can hold simultaneously are represented as independent boolean p
 | `E14` | Clean (`unborn` or `behind`) | Trusted fingerprints configured, remote proof signed by **untrusted key** | `default` / `--strict` | Default: Exit `0` (`records="deferred"`)<br>Strict: Exit `3` (`VerificationError`) | Work STILL recovered; `RECORDS_REF` untouched |
 | `E15` | Clean (`unborn` or `behind`) | Trusted key, `E3`: **OTS node unavailable** | `default` / `--strict` | Default: Exit `0` (`records="deferred"`)<br>Strict: Exit `3` (`VerificationError`) | Work STILL recovered; retries cleanly once node returns |
 | `E16` | Clean (`unborn` or `behind`) | **Corrupt remote `records` tree** (stray blob / invalid proof / snapshot digest mismatch) | `default` / `--strict` | Default: Exit `0` (`records="deferred"`)<br>Strict: Exit `3` (`VerificationError`) | Work STILL recovered; corrupt records quarantined in `remote/records` |
-| `E17` | Clean (`synced` or `behind`) | **G-Set monotonicity violation** (remote `records` drops an existing local proof, even via fast-forward commit) | `default` / `--strict` | Default: Exit `0` (`records="deferred"`)<br>Strict: Exit `3` (`VerificationError`) | Local `RECORDS_REF` preserves all prior proofs |
+| `E17` | Clean (`synced`, `behind`, or fresh `unborn`) | **G-Set monotonicity violation** (remote `records` drops an existing proof from an ancestor commit) | `default` / `--strict` | Default: Exit `0` (`records="deferred"`)<br>Strict: Exit `3` (`VerificationError`) | Rejected uniformly by `epush`, `fsck --local/--remote`, existing-device `epull`, and fresh empty-repo `epull` |
 | `E18` | Dirty worktree (`dirty_skipped`) **AND** `deferred` / `untrusted_pending` records | Both degraded simultaneously | `--strict` | Exit `3` (`VerificationError`) | Strict precedence: records error (`3`) raised before work conflict (`4`) |
 | `E19` | Clean | `E2`: concurrent local `RECORDS_REF` CAS modification during `epull` | `default` / `--strict` | Exit `4` (`ConflictError`) | Never swallowed into `deferred` |
 
@@ -262,6 +262,7 @@ Always executed on every CI run to cover history-dependent paths:
 | `G-Seq-05` | `epush` remote push succeeds → local ref update interrupted → retry `epush` (rejected) → `epull` → `epush` | Crash recovery reconciles tracking refs & baseline without losing data |
 | `G-Seq-06` | `epull` defers records (OTS node down) → local device keeps committing & pushing work-only deltas → OTS node returns → `epull --strict` | Work sync continues unblocked; formal records admit cleanly once verifiable |
 | `G-Seq-07` | Change `work_branch` locally → another device pushes to remote → `epull` (fails branch allowlist) vs `epush --full` after sync | Never silently mixes two branches into one `base.age` chain |
+| `G-Seq-08` | `A+B` bootstrap → add `C` via `--full` → `C` commits work + proof & pushes delta → remove `C` via `--full` → `C` recovery fails (exit `3`) → re-add `C` via `--full` | Verifies full third-device join, proof authorship, exclusion, and re-admission lifecycle |
 
 ### Part 2: Seeded Randomized Multi-Device State Machine (`G01`–`G06`)
 
@@ -282,7 +283,8 @@ Deterministic-seed (`random.Random(seed)`, zero third-party dependencies) simula
    - On any device that has established a durable baseline (`refs/fossils/remote/recipients`) for the current `base.age`, every incremental `delta` push MUST match that baseline's exact `base_oid` and encryption target set. Any local recipient/key change, missing/corrupted baseline, or stale `base_oid` strictly rejects `epush` delta (`ConflictError`, exit `4`)—regardless of intervening cache deletions or rebuilds—requiring `epush --full`.
    - Under the operational precondition that writing devices initialize with aligned recipient sets (see [PROTOCOL.md §3.2](./PROTOCOL.md) and Table I), every active `delta/*.age` stays decryptable by the exact same recipient set as `base.age`.
 2. **Stage-separated failure safety (no unauthorized overwrite, no proof loss, no unverified admission)**:
-   - **Any rejected `epush`**: remote outer commit OID and local authoritative/tracking refs remain completely unchanged.
+   - **Any rejected `epush`**: remote outer commit OID and local authoritative/tracking refs remain completely unchanged (including rolling back any empty `refs/fossils/records` root created for a failed initial push).
+- **Verified worktree post-conditions**: `merge_ff_only` (`--no-squash --commit -c merge.ff=only`) and `checkout_branch` verify actual `HEAD` / branch ref / clean-worktree post-conditions rather than trusting Git exit code `0` under host config overrides (`branch.<name>.mergeOptions`, `status.showUntrackedFiles`).
    - **Pre-flight, fetch, decryption, or bundle-replay failures in `epull`**: remote and all local authoritative/tracking refs remain completely unchanged.
    - **Records verification failures in `epull` (`untrusted_pending` / `deferred` / G-Set violation)**: local `refs/fossils/records` is never polluted or shrunk; independently valid work recovery on a clean worktree is explicitly permitted to succeed (even when `--strict` exits `3`).
    - **Worktree conflicts in `epull` (`dirty_skipped` / `branch_not_checked_out` / `diverged`)**: local uncommitted files and local `work_branch` are never overwritten; `remote/*` tracking refs preserve the fetched state for safe reconciliation.
