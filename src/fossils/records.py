@@ -233,20 +233,6 @@ def decode_hex64(raw_name: bytes, context: str) -> str:
     return name
 
 
-def load_hash_proofs(repo: Repo, h_tree_oid: str, h_hex: str) -> dict[str, str]:
-    """Parse `proofs/h1/<H>/` strictly, rejecting any non-directory or invalid entry."""
-    pid_map: dict[str, str] = {}
-    for pid_entry in repo.ls_tree(h_tree_oid):
-        if pid_entry.mode != "040000" or pid_entry.obj_type != "tree":
-            raise VerificationError(
-                f"expected proof directory under proofs/h1/{h_hex}/: {pid_entry.path!r}"
-            )
-        pid_map[decode_hex64(pid_entry.path, f"proofs/h1/{h_hex}/")] = pid_entry.oid
-    if not pid_map:
-        raise VerificationError(f"proofs/h1/{h_hex}/ must contain at least one proof")
-    return pid_map
-
-
 def _scan_proofs_subtree(
     repo: Repo,
     proofs_tree_oid: str,
@@ -419,30 +405,6 @@ def load_records_map(repo: Repo, treeish: str) -> RecordsMap:
     return RecordsMap(snapshots=snapshots, proofs=proofs)
 
 
-def read_proof_tree(repo: Repo, proof_tree_oid: str) -> ProofMaterials:
-    """Read the 4 canonical `100644` proof blobs from a proof directory tree with size caps."""
-    by_name: dict[bytes, TreeEntry] = {}
-    for entry in repo.ls_tree(proof_tree_oid):
-        if entry.mode != "100644" or entry.obj_type != "blob":
-            raise VerificationError(
-                f"invalid entry in proof directory ({entry.mode} {entry.obj_type}): {entry.path!r}"
-            )
-        by_name[entry.path] = entry
-
-    if set(by_name) != _PROOF_FILENAMES_BYTES:
-        raise VerificationError(
-            f"proof directory must contain exact 4 proof files, got {sorted(by_name)!r}"
-        )
-    max_sizes = {by_name[name].oid: _PROOF_MAX_SIZES_BYTES[name] for name in _PROOF_FILENAMES_BYTES}
-    blobs = repo.read_blobs_batch(list(max_sizes), max_sizes=max_sizes)
-    return ProofMaterials(
-        digest_h1=blobs[by_name[b"digest.h1"].oid],
-        author_pub=blobs[by_name[b"author.pub"].oid],
-        work_sig=blobs[by_name[b"work.sig"].oid],
-        signed_ots=blobs[by_name[b"signed.ots"].oid],
-    )
-
-
 def write_proof_tree(repo: Repo, materials: ProofMaterials) -> str:
     """Store the 4 canonical proof blobs and return their `100644` leaf tree OID."""
     _validate_proof_sizes(materials)
@@ -483,51 +445,81 @@ def collect_records_fingerprints(repo: Repo, treeish: str) -> tuple[str, ...]:
     return tuple(fps)
 
 
-def verify_proof_tree_entry(
-    repo: Repo,
-    proof_tree_oid: str,
-    expected_h: str,
-    expected_pid: str,
-    *,
-    trusted_fps: frozenset[str],
-    ots_backend: OtsBackend,
-    strict_ots: bool,
-) -> tuple[ProofMaterials, int]:
-    """Read, verify, and check path-key integrity for a single proof tree entry."""
-    materials = read_proof_tree(repo, proof_tree_oid)
-    _, _, block_height = verify_proof_materials(
-        materials,
-        trusted_fps=trusted_fps,
-        ots_backend=ots_backend,
-        strict_ots=strict_ots,
-        expected_h=expected_h,
-        expected_pid=expected_pid,
-    )
-    return materials, block_height
-
-
 def select_earliest_proof(
     repo: Repo,
-    pid_map: dict[str, str],
+    h_tree_oid: str,
     h_hex: str,
     *,
     trusted_fps: frozenset[str],
     ots_backend: OtsBackend,
     strict_ots: bool,
 ) -> tuple[str, ProofMaterials, int]:
-    """Verify all proofs for `h_hex` and return `(proof_id, materials, earliest_block_height)`."""
+    """Scan and verify all proofs under `proofs/h1/<H>/` in 2 Git calls and return the earliest."""
+    blob_oids: dict[str, dict[bytes, str]] = {}
+    for entry in repo.ls_tree_recursive_with_trees(h_tree_oid):
+        parts = entry.path.split(b"/")
+        depth = len(parts)
+        if depth == 1:
+            if entry.mode != "040000" or entry.obj_type != "tree":
+                raise VerificationError(
+                    f"expected proof directory under proofs/h1/{h_hex}/: {entry.path!r}"
+                )
+            pid = decode_hex64(parts[0], f"proofs/h1/{h_hex}/")
+            blob_oids[pid] = {}
+        elif depth == 2:
+            if (
+                entry.mode != "100644"
+                or entry.obj_type != "blob"
+                or parts[1] not in _PROOF_FILENAMES_BYTES
+            ):
+                raise VerificationError(
+                    f"invalid entry in proof directory ({entry.mode} {entry.obj_type}): "
+                    f"{entry.path!r}"
+                )
+            pid = decode_hex64(parts[0], f"proofs/h1/{h_hex}/")
+            blob_oids.setdefault(pid, {})[parts[1]] = entry.oid
+        else:
+            raise VerificationError(
+                f"unexpected nested entry under proofs/h1/{h_hex}/: {entry.path!r}"
+            )
+
+    if not blob_oids:
+        raise VerificationError(f"proofs/h1/{h_hex}/ must contain at least one proof")
+    for pid, fmap in blob_oids.items():
+        if set(fmap) != _PROOF_FILENAMES_BYTES:
+            raise VerificationError(
+                f"proof directory proofs/h1/{h_hex}/{pid}/ must contain exact 4 proof files"
+            )
+
+    max_sizes: dict[str, int] = {}
+    all_oids: list[str] = []
+    for pid in sorted(blob_oids):
+        for fname, oid in blob_oids[pid].items():
+            all_oids.append(oid)
+            cap = _PROOF_MAX_SIZES_BYTES[fname]
+            prev = max_sizes.get(oid)
+            max_sizes[oid] = cap if prev is None else min(prev, cap)
+
+    raw_blobs = repo.read_blobs_batch(all_oids, max_sizes=max_sizes)
     candidates: list[tuple[int, str, ProofMaterials]] = []
-    for pid in sorted(pid_map):
-        materials, block_height = verify_proof_tree_entry(
-            repo,
-            pid_map[pid],
-            h_hex,
-            pid,
+    for pid in sorted(blob_oids):
+        fmap = blob_oids[pid]
+        materials = ProofMaterials(
+            digest_h1=raw_blobs[fmap[b"digest.h1"]],
+            author_pub=raw_blobs[fmap[b"author.pub"]],
+            work_sig=raw_blobs[fmap[b"work.sig"]],
+            signed_ots=raw_blobs[fmap[b"signed.ots"]],
+        )
+        _, _, block_height = verify_proof_materials(
+            materials,
             trusted_fps=trusted_fps,
             ots_backend=ots_backend,
             strict_ots=strict_ots,
+            expected_h=h_hex,
+            expected_pid=pid,
         )
         candidates.append((block_height, pid, materials))
+
     candidates.sort(key=lambda item: (item[0], item[1]))
     height, chosen_pid, chosen_materials = candidates[0]
     return chosen_pid, chosen_materials, height

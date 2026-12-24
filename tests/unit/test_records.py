@@ -624,16 +624,38 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
         stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert exc_conflict.value.exit_code == 4
 
-    # #6: read_proof_tree reads all 4 blobs via read_blobs_batch without calling cat-file blob.
+    # #6: select_earliest_proof scans and reads multiple proofs in 2 Git calls, selects the
+    # earliest block height with deterministic proof-id tie-breaking, and fails closed.
     monkeypatch.undo()
     rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert len(rep2.admitted) == 1
+    trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
+    mat_later = _make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=807000)
+    mat_early_a = ProofMaterials(
+        digest_h1=mat_later.digest_h1,
+        author_pub=mat_later.author_pub,
+        work_sig=mat_later.work_sig,
+        signed_ots=make_fake_ots_proof(mat_later.signed_bytes, block_height=806000),
+    )
+    mat_early_b = ProofMaterials(
+        digest_h1=mat_later.digest_h1,
+        author_pub=mat_later.author_pub,
+        work_sig=mat_later.work_sig,
+        signed_ots=make_fake_ots_proof(
+            mat_later.signed_bytes, block_height=806000, extra_heights=(806500,)
+        ),
+    )
+    h_hex = validate_digest_h1(mat_later.digest_h1)
+    pid_early_a = compute_proof_id(mat_early_a)
+    pid_early_b = compute_proof_id(mat_early_b)
+    for mat_extra in (mat_early_a, mat_early_b):
+        admit_proof_for_test(
+            repo, commit_oid=c1, materials=mat_extra, trusted_fps=trusted, ots_backend=backend
+        )
     records_oid = repo.resolve_ref(RECORDS_REF)
     assert records_oid is not None
-    rmap = load_records_map(repo, records_oid)
-    h_hex = next(iter(rmap.proofs))
-    pid = next(iter(rmap.proofs[h_hex]))
-    proof_tree_oid = rmap.proofs[h_hex][pid]
+    h_tree_oid = repo.resolve_ref(f"{records_oid}:proofs/h1/{h_hex}")
+    assert h_tree_oid is not None
 
     git_calls: list[list[str]] = []
     orig_run_git = git_mod._run_git
@@ -643,9 +665,124 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
         return orig_run_git(args, **kwargs)
 
     monkeypatch.setattr(git_mod, "_run_git", _spy_run_git)
-    mat = rec_mod.read_proof_tree(repo, proof_tree_oid)
-    assert mat.digest_h1.startswith(b"h1:")
+    chosen_pid, chosen_mat, chosen_height = rec_mod.select_earliest_proof(
+        repo,
+        h_tree_oid,
+        h_hex,
+        trusted_fps=trusted,
+        ots_backend=backend,
+        strict_ots=True,
+    )
+    expected_pid = min(pid_early_a, pid_early_b)
+    assert chosen_pid == expected_pid
+    assert chosen_height == 806000
+    assert chosen_mat == (mat_early_a if expected_pid == pid_early_a else mat_early_b)
+    assert len(git_calls) == 1
     assert not any(call[:2] == ["cat-file", "blob"] for call in git_calls)
+    monkeypatch.undo()
+
+    # Fail-closed rejection on empty tree, bad dir name, bad mode, missing/extra file, nested dir,
+    # shared-OID size cap, and a tampered proof alongside a valid proof.
+    valid_leaf = write_proof_tree(repo, mat_early_a)
+    leaf_entries = repo.ls_tree(valid_leaf)
+    blob_oid = repo.hash_object_write(b"x" * 100)
+    bad_sig_mat = ProofMaterials(
+        digest_h1=mat_early_b.digest_h1,
+        author_pub=mat_early_b.author_pub,
+        work_sig=mat_early_b.work_sig[:-1] + bytes([mat_early_b.work_sig[-1] ^ 0x01]),
+        signed_ots=mat_early_b.signed_ots,
+    )
+    bad_sig_pid = compute_proof_id(bad_sig_mat)
+    bad_sig_leaf = write_proof_tree(repo, bad_sig_mat)
+    malformed_h_trees = [
+        repo.empty_tree_oid(),
+        repo.mktree([TreeEntry("040000", "tree", valid_leaf, b"not-hex64")]),
+        repo.mktree([TreeEntry("100644", "blob", blob_oid, pid_early_a.encode("ascii"))]),
+        repo.mktree(
+            [
+                TreeEntry(
+                    "040000",
+                    "tree",
+                    repo.mktree(
+                        [
+                            TreeEntry(
+                                "100755" if e.path == b"digest.h1" else e.mode,
+                                e.obj_type,
+                                e.oid,
+                                e.path,
+                            )
+                            for e in leaf_entries
+                        ]
+                    ),
+                    pid_early_a.encode("ascii"),
+                )
+            ]
+        ),
+        repo.mktree(
+            [
+                TreeEntry(
+                    "040000",
+                    "tree",
+                    repo.mktree([e for e in leaf_entries if e.path != b"work.sig"]),
+                    pid_early_a.encode("ascii"),
+                )
+            ]
+        ),
+        repo.mktree(
+            [
+                TreeEntry(
+                    "040000",
+                    "tree",
+                    repo.mktree([*leaf_entries, TreeEntry("100644", "blob", blob_oid, b"extra.txt")]),
+                    pid_early_a.encode("ascii"),
+                )
+            ]
+        ),
+        repo.mktree(
+            [
+                TreeEntry(
+                    "040000",
+                    "tree",
+                    repo.mktree([*leaf_entries, TreeEntry("040000", "tree", valid_leaf, b"nested")]),
+                    pid_early_a.encode("ascii"),
+                )
+            ]
+        ),
+        repo.mktree(
+            [
+                TreeEntry(
+                    "040000",
+                    "tree",
+                    repo.mktree(
+                        [
+                            TreeEntry("100644", "blob", blob_oid, name)
+                            for name in (b"author.pub", b"digest.h1", b"signed.ots", b"work.sig")
+                        ]
+                    ),
+                    pid_early_a.encode("ascii"),
+                )
+            ]
+        ),
+        repo.mktree(
+            sorted(
+                [
+                    TreeEntry("040000", "tree", valid_leaf, pid_early_a.encode("ascii")),
+                    TreeEntry("040000", "tree", bad_sig_leaf, bad_sig_pid.encode("ascii")),
+                ],
+                key=lambda entry: entry.path,
+            )
+        ),
+    ]
+    for bad_h_tree in malformed_h_trees:
+        with pytest.raises(VerificationError):
+            rec_mod.select_earliest_proof(
+                repo,
+                bad_h_tree,
+                h_hex,
+                trusted_fps=trusted,
+                ots_backend=backend,
+                strict_ots=True,
+            )
 
     # #8: RecursionError in normalize_snapshot_tree converts cleanly to VerificationError.
     monkeypatch.setattr(
