@@ -143,12 +143,12 @@ def hash_directory(root: Path) -> bytes:
         with os.fdopen(fd, "rb") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 raise VerificationError(f"unsupported non-regular file: {rel_bytes!r}")
-            prefix = bytearray()
+            small_buf = bytearray()
             while chunk := handle.read(_CHUNK_SIZE):
-                if len(prefix) <= LFS_POINTER_MAX_BYTES:
-                    prefix.extend(chunk[: LFS_POINTER_MAX_BYTES + 1 - len(prefix)])
+                if len(small_buf) <= LFS_POINTER_MAX_BYTES:
+                    small_buf.extend(chunk[: LFS_POINTER_MAX_BYTES + 1 - len(small_buf)])
                 file_hash.update(chunk)
-            if len(prefix) <= LFS_POINTER_MAX_BYTES and is_git_lfs_pointer(bytes(prefix)):
+            if len(small_buf) <= LFS_POINTER_MAX_BYTES and is_git_lfs_pointer(bytes(small_buf)):
                 raise VerificationError(
                     f"Git LFS pointer not allowed in work snapshot: {rel_bytes!r}; "
                     "Fossils only supports objects stored inside Git (not external Git LFS)"
