@@ -6,6 +6,7 @@ import ast
 import os
 import shutil
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,7 @@ from fossils.git import (
     hash_object_write,
     load_config,
     mktree,
+    repo_lock,
     resolve_ref,
     update_refs_atomic,
 )
@@ -642,3 +644,214 @@ def test_switching_remote_branch_and_sha256_remote_and_git_dir_hook_isolation(
     repo_b = find_repo(dev_b)
     epull(repo_b, load_config(repo_b), remote=str(sha256_bare))
     assert (dev_b / "book.md").read_bytes() == b"main-v1\n"
+
+
+def test_concurrent_stamp_update_and_epull_serialized_by_repo_lock(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+) -> None:
+    """Concurrent `stamp --update` and `epull` serialize on `repo.lock` without ConflictError."""
+    recipient, identity = age_keypair
+    author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+
+    dev_a = _init_device(tmp_path / "dev_a")
+    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
+    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    _commit_file(dev_a, "book.md", b"v1\n", "v1")
+    epush(find_repo(dev_a), load_config(find_repo(dev_a)))
+
+    dev_b = _init_device(tmp_path / "dev_b")
+    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
+    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    _git(dev_b, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    _git(dev_b, "config", "--local", "fossils.trustedFingerprint", author_fp)
+    repo_b = find_repo(dev_b)
+    cfg_b = load_config(repo_b)
+    epull(repo_b, cfg_b)
+
+    # Device B creates a pending stamp on v1.
+    backend_b = FakeOtsBackend(block_height=830001, confirmed=False)
+    rep_pending = stamp(repo_b, cfg_b, ots_backend=backend_b)
+    assert rep_pending.created_request_id is not None
+
+    # Device A commits v2, admits a proof for v2, and pushes.
+    backend_a = FakeOtsBackend(block_height=830010, confirmed=True)
+    c2 = _commit_file(dev_a, "book.md", b"v2\n", "v2")
+    _admit_commit(dev_a, c2, ssh_ed25519_key, backend_a, block_height=830010)
+    epush(find_repo(dev_a), load_config(find_repo(dev_a)))
+
+    # Flip B's pending stamp to confirmed and pause epull inside OTS verification so
+    # `stamp --update` deterministically contends with `epull` during its critical window.
+    backend_b.confirmed = True
+    in_epull_verify = threading.Event()
+
+    class _SlowVerifyBackend(FakeOtsBackend):
+        def verify_strict(self, signed_bytes: bytes, ots_bytes: bytes):
+            in_epull_verify.set()
+            time.sleep(0.2)
+            return super().verify_strict(signed_bytes, ots_bytes)
+
+    slow_pull_backend = _SlowVerifyBackend(block_height=830010, confirmed=True)
+    errors: list[BaseException] = []
+    stamp_reports: list[object] = []
+
+    def _run_epull() -> None:
+        try:
+            epull(repo_b, cfg_b, ots_backend=slow_pull_backend)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _run_stamp_update() -> None:
+        try:
+            stamp_reports.append(stamp(repo_b, cfg_b, update_only=True, ots_backend=backend_b))
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_pull = threading.Thread(target=_run_epull)
+    t_stamp = threading.Thread(target=_run_stamp_update)
+    t_pull.start()
+    assert in_epull_verify.wait(timeout=10.0)
+    t_stamp.start()
+    t_pull.join(timeout=30.0)
+    t_stamp.join(timeout=30.0)
+
+    assert not t_pull.is_alive()
+    assert not t_stamp.is_alive()
+    assert errors == []
+    assert len(stamp_reports) == 1
+    assert len(stamp_reports[0].admitted) == 1  # type: ignore[attr-defined]
+    assert stamp_reports[0].pending_remaining == ()  # type: ignore[attr-defined]
+
+    # Both local v1 proof and pulled v2 proof are admitted; main matches remote/work (c2).
+    records_oid = resolve_ref(repo_b, RECORDS_REF)
+    assert records_oid is not None
+    rmap = load_records_map(repo_b, records_oid)
+    assert len(rmap.proofs) == 2
+    assert resolve_ref(repo_b, "refs/heads/main") == c2
+    assert resolve_ref(repo_b, REMOTE_WORK_REF) == c2
+    assert (dev_b / "book.md").read_bytes() == b"v2\n"
+
+    # Only unified repo.lock exists; legacy stamp.lock / sync.lock are never created.
+    fossils_dir = repo_b.common_dir / "fossils"
+    assert (fossils_dir / "repo.lock").is_file()
+    assert not (fossils_dir / "stamp.lock").exists()
+    assert not (fossils_dir / "sync.lock").exists()
+
+
+def test_concurrent_stamp_update_and_epush_serialized_by_repo_lock(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent `stamp --update` and `epush` serialize on `repo.lock` without head mismatch."""
+    from fossils import sync as sync_mod
+
+    recipient, _identity = age_keypair
+    author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+
+    dev_a = _init_device(tmp_path / "dev_a")
+    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
+    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    _git(dev_a, "config", "--local", "fossils.trustedFingerprint", author_fp)
+    repo_a = find_repo(dev_a)
+    cfg_a = load_config(repo_a)
+
+    _commit_file(dev_a, "book.md", b"v1\n", "v1")
+    epush(repo_a, cfg_a)
+
+    _commit_file(dev_a, "book.md", b"v2\n", "v2")
+    backend_a = FakeOtsBackend(block_height=831001, confirmed=False)
+    rep_pending = stamp(repo_a, cfg_a, ots_backend=backend_a)
+    assert rep_pending.created_request_id is not None
+    backend_a.confirmed = True
+
+    # Pause epush after expected_heads are pinned and right as bundle creation starts so
+    # `stamp --update` deterministically contends with `epush` during bundle creation.
+    in_epush_bundle = threading.Event()
+    orig_create_bundle = sync_mod._create_verified_encrypted_bundle
+
+    def _slow_create_bundle(*args, **kwargs):
+        in_epush_bundle.set()
+        time.sleep(0.2)
+        return orig_create_bundle(*args, **kwargs)
+
+    monkeypatch.setattr(sync_mod, "_create_verified_encrypted_bundle", _slow_create_bundle)
+
+    errors: list[BaseException] = []
+    push_results: list[object] = []
+    stamp_reports: list[object] = []
+
+    def _run_epush() -> None:
+        try:
+            push_results.append(epush(repo_a, cfg_a))
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _run_stamp_update() -> None:
+        try:
+            stamp_reports.append(stamp(repo_a, cfg_a, update_only=True, ots_backend=backend_a))
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_push = threading.Thread(target=_run_epush)
+    t_stamp = threading.Thread(target=_run_stamp_update)
+    t_push.start()
+    assert in_epush_bundle.wait(timeout=10.0)
+    t_stamp.start()
+    t_push.join(timeout=30.0)
+    t_stamp.join(timeout=30.0)
+
+    assert not t_push.is_alive()
+    assert not t_stamp.is_alive()
+    assert errors == []
+    assert len(push_results) == 1
+    assert len(stamp_reports) == 1
+    assert len(stamp_reports[0].admitted) == 1  # type: ignore[attr-defined]
+    assert stamp_reports[0].pending_remaining == ()  # type: ignore[attr-defined]
+
+    records_oid = resolve_ref(repo_a, RECORDS_REF)
+    assert records_oid is not None
+    rmap = load_records_map(repo_a, records_oid)
+    assert len(rmap.proofs) == 1
+
+    fossils_dir = repo_a.common_dir / "fossils"
+    assert (fossils_dir / "repo.lock").is_file()
+    assert not (fossils_dir / "stamp.lock").exists()
+    assert not (fossils_dir / "sync.lock").exists()
+
+
+def test_repo_lock_shared_across_linked_worktrees(tmp_path: Path) -> None:
+    """Linked Git worktrees serialize on the same `repo.common_dir/fossils/repo.lock`."""
+    main_wt = _init_device(tmp_path / "main_wt")
+    _commit_file(main_wt, "doc.md", b"base\n", "base")
+    linked_wt = tmp_path / "linked_wt"
+    _git(main_wt, "worktree", "add", "-b", "wt-branch", str(linked_wt))
+
+    repo_main = find_repo(main_wt)
+    repo_linked = find_repo(linked_wt)
+    assert repo_main.common_dir == repo_linked.common_dir
+
+    acquired = threading.Event()
+    started = threading.Event()
+
+    def _acquire_from_linked() -> None:
+        started.set()
+        with repo_lock(repo_linked):
+            acquired.set()
+
+    with repo_lock(repo_main):
+        t = threading.Thread(target=_acquire_from_linked)
+        t.start()
+        assert started.wait(timeout=5.0)
+        assert not acquired.wait(timeout=0.15)
+
+    assert acquired.wait(timeout=5.0)
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+    assert (repo_main.common_dir / "fossils" / "repo.lock").is_file()
