@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from typing import TypeVar
 
 from fossils.config import Config
 from fossils.dirhash import digest_hex, hash_tree
@@ -302,6 +304,36 @@ def load_proofs_subtree(repo: Repo, proofs_tree_oid: str) -> dict[str, dict[str,
     return proofs
 
 
+_K = TypeVar("_K")
+
+
+def _read_proof_materials_batch(
+    repo: Repo,
+    blob_oids: dict[_K, dict[bytes, str]],
+    keys: Sequence[_K],
+) -> dict[_K, ProofMaterials]:
+    """Batch-read 4-file proof blobs for `keys` with per-file size caps."""
+    max_sizes: dict[str, int] = {}
+    all_oids: list[str] = []
+    for key in keys:
+        for fname, oid in blob_oids[key].items():
+            all_oids.append(oid)
+            cap = _PROOF_MAX_SIZES_BYTES[fname]
+            prev = max_sizes.get(oid)
+            max_sizes[oid] = cap if prev is None else min(prev, cap)
+
+    raw_blobs = repo.read_blobs_batch(all_oids, max_sizes=max_sizes)
+    return {
+        key: ProofMaterials(
+            digest_h1=raw_blobs[blob_oids[key][b"digest.h1"]],
+            author_pub=raw_blobs[blob_oids[key][b"author.pub"]],
+            work_sig=raw_blobs[blob_oids[key][b"work.sig"]],
+            signed_ots=raw_blobs[blob_oids[key][b"signed.ots"]],
+        )
+        for key in keys
+    }
+
+
 def read_proofs_subtree_batch(
     repo: Repo,
     proofs_tree_oid: str,
@@ -330,27 +362,8 @@ def read_proofs_subtree_batch(
             for pid in pid_map
         ]
 
-    max_sizes: dict[str, int] = {}
-    all_oids: list[str] = []
-    for key in selected_keys:
-        for fname, oid in blob_oids[key].items():
-            all_oids.append(oid)
-            cap = _PROOF_MAX_SIZES_BYTES[fname]
-            prev = max_sizes.get(oid)
-            max_sizes[oid] = cap if prev is None else min(prev, cap)
-
-    raw_blobs = repo.read_blobs_batch(all_oids, max_sizes=max_sizes)
-    tree_oids: dict[tuple[str, str], str] = {}
-    materials: dict[tuple[str, str], ProofMaterials] = {}
-    for h_hex, pid in selected_keys:
-        fmap = blob_oids[(h_hex, pid)]
-        tree_oids[(h_hex, pid)] = proofs[h_hex][pid]
-        materials[(h_hex, pid)] = ProofMaterials(
-            digest_h1=raw_blobs[fmap[b"digest.h1"]],
-            author_pub=raw_blobs[fmap[b"author.pub"]],
-            work_sig=raw_blobs[fmap[b"work.sig"]],
-            signed_ots=raw_blobs[fmap[b"signed.ots"]],
-        )
+    materials = _read_proof_materials_batch(repo, blob_oids, selected_keys)
+    tree_oids = {(h_hex, pid): proofs[h_hex][pid] for h_hex, pid in selected_keys}
     return tree_oids, materials
 
 
@@ -491,25 +504,11 @@ def select_earliest_proof(
                 f"proof directory proofs/h1/{h_hex}/{pid}/ must contain exact 4 proof files"
             )
 
-    max_sizes: dict[str, int] = {}
-    all_oids: list[str] = []
-    for pid in sorted(blob_oids):
-        for fname, oid in blob_oids[pid].items():
-            all_oids.append(oid)
-            cap = _PROOF_MAX_SIZES_BYTES[fname]
-            prev = max_sizes.get(oid)
-            max_sizes[oid] = cap if prev is None else min(prev, cap)
-
-    raw_blobs = repo.read_blobs_batch(all_oids, max_sizes=max_sizes)
+    sorted_pids = sorted(blob_oids)
+    materials_by_pid = _read_proof_materials_batch(repo, blob_oids, sorted_pids)
     candidates: list[tuple[int, str, ProofMaterials]] = []
-    for pid in sorted(blob_oids):
-        fmap = blob_oids[pid]
-        materials = ProofMaterials(
-            digest_h1=raw_blobs[fmap[b"digest.h1"]],
-            author_pub=raw_blobs[fmap[b"author.pub"]],
-            work_sig=raw_blobs[fmap[b"work.sig"]],
-            signed_ots=raw_blobs[fmap[b"signed.ots"]],
-        )
+    for pid in sorted_pids:
+        materials = materials_by_pid[pid]
         _, _, block_height = verify_proof_materials(
             materials,
             trusted_fps=trusted_fps,
