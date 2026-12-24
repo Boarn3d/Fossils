@@ -215,7 +215,7 @@ RECORDS_REF="refs/fossils/records"
       esac
     done < <(git bundle list-heads "$b")
     [ "${#specs[@]}" -gt 0 ] || { echo "empty bundle: $b" >&2; exit 1; }
-    git fetch --no-tags -- "$b" "${specs[@]}"
+    git -c gc.auto=0 -c maintenance.auto=false fetch --no-tags -- "$b" "${specs[@]}"
   done
 
   # 6. Verify object integrity and materialize final refs + working tree
