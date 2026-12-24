@@ -263,12 +263,13 @@ class FakeOtsBackend:
         return _parse_test_ots(ots_bytes, expected_signed_sha256=expected_signed_sha256)
 
 
-def git(repo_dir: Path, *args: str) -> str:
+def git(repo_dir: Path, *args: str, input_bytes: bytes | None = None) -> str:
     """Run git in `repo_dir` and return stripped UTF-8 stdout."""
     proc = subprocess.run(
         ["git", *args],
         cwd=repo_dir,
-        stdin=subprocess.DEVNULL,
+        input=input_bytes,
+        stdin=None if input_bytes is not None else subprocess.DEVNULL,
         capture_output=True,
         check=True,
     )
@@ -288,7 +289,7 @@ def init_repo(path: Path, *, object_format: str = "sha1") -> Path:
     return path
 
 
-def commit_files(repo_dir: Path, files: dict[str, bytes], msg: str) -> str:
+def commit_files(repo_dir: Path, files: dict[str, bytes], msg: str = "commit") -> str:
     """Write multiple files, stage all, commit, and return the new commit OID."""
     for rel, data in files.items():
         target = repo_dir / rel
@@ -332,17 +333,7 @@ def admit_commit_for_test(
 @pytest.fixture
 def tmp_git_repo(tmp_path: Path) -> Path:
     """Create a clean temporary Git repository on branch `main`."""
-    repo_dir = tmp_path / "repo"
-    repo_dir.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repo_dir, check=True)
-    subprocess.run(["git", "config", "user.name", "Test Author"], cwd=repo_dir, check=True)
-    subprocess.run(
-        ["git", "config", "user.email", "author@example.com"],
-        cwd=repo_dir,
-        check=True,
-    )
-    return repo_dir
+    return init_repo(tmp_path / "repo")
 
 
 @pytest.fixture

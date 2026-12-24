@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import commit_file, git
 
 from fossils import __version__
 from fossils.cli import main
@@ -14,27 +15,9 @@ from fossils.git import ConfigError, find_repo, resolve_ref, update_refs_atomic
 from fossils.status import collect_status, format_status
 
 
-def _git(repo_dir: Path, *args: str, input_bytes: bytes | None = None) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=repo_dir,
-        input=input_bytes,
-        capture_output=True,
-        check=True,
-    )
-    return proc.stdout.decode("ascii").strip()
-
-
-def _commit(repo_dir: Path, filename: str, content: str, msg: str) -> str:
-    (repo_dir / filename).write_text(content, encoding="utf-8")
-    _git(repo_dir, "add", filename)
-    _git(repo_dir, "commit", "-m", msg)
-    return _git(repo_dir, "rev-parse", "HEAD")
-
-
 def _make_records_commit(repo_dir: Path, proof_keys: list[tuple[str, str]]) -> str:
     """Create an orphan commit with `proofs/h1/<H>/<proof-id>/digest.h1` entries."""
-    blob_oid = _git(repo_dir, "hash-object", "-w", "--stdin", input_bytes=b"h1:stub\n")
+    blob_oid = git(repo_dir, "hash-object", "-w", "--stdin", input_bytes=b"h1:stub\n")
 
     by_hash: dict[str, list[str]] = {}
     for h_hex, proof_id in proof_keys:
@@ -44,23 +27,23 @@ def _make_records_commit(repo_dir: Path, proof_keys: list[tuple[str, str]]) -> s
     for h_hex, proof_ids in sorted(by_hash.items()):
         pid_entries: list[str] = []
         for pid in sorted(proof_ids):
-            leaf_tree = _git(
+            leaf_tree = git(
                 repo_dir,
                 "mktree",
                 input_bytes=f"100644 blob {blob_oid}\tdigest.h1\n".encode(),
             )
             pid_entries.append(f"040000 tree {leaf_tree}\t{pid}\n")
-        h_tree = _git(repo_dir, "mktree", input_bytes="".join(pid_entries).encode())
+        h_tree = git(repo_dir, "mktree", input_bytes="".join(pid_entries).encode())
         h_entries.append(f"040000 tree {h_tree}\t{h_hex}\n")
 
-    h1_tree = _git(repo_dir, "mktree", input_bytes="".join(h_entries).encode())
-    proofs_tree = _git(repo_dir, "mktree", input_bytes=f"040000 tree {h1_tree}\th1\n".encode())
-    root_tree = _git(
+    h1_tree = git(repo_dir, "mktree", input_bytes="".join(h_entries).encode())
+    proofs_tree = git(repo_dir, "mktree", input_bytes=f"040000 tree {h1_tree}\th1\n".encode())
+    root_tree = git(
         repo_dir,
         "mktree",
         input_bytes=f"040000 tree {proofs_tree}\tproofs\n".encode(),
     )
-    return _git(repo_dir, "commit-tree", root_tree, "-m", "synthetic records")
+    return git(repo_dir, "commit-tree", root_tree, "-m", "synthetic records")
 
 
 def test_status_outside_git_repo(
@@ -103,8 +86,8 @@ def test_status_missing_tools_degrade_gracefully(
     tmp_git_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _git(tmp_git_repo, "config", "--local", "fossils.otsBin", "nonexistent-ots-binary-xyz")
-    _git(tmp_git_repo, "config", "--local", "fossils.ageBin", "nonexistent-age-binary-xyz")
+    git(tmp_git_repo, "config", "--local", "fossils.otsBin", "nonexistent-ots-binary-xyz")
+    git(tmp_git_repo, "config", "--local", "fossils.ageBin", "nonexistent-age-binary-xyz")
 
     report = collect_status(tmp_git_repo)
     by_name = {t.name: t for t in report.tools}
@@ -146,11 +129,11 @@ def test_status_synthetic_records_pending_and_trusted_dedup(
     ).stdout
     key_fp = fp_out.split()[1]
 
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(key_path))
+    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(key_path))
     # Duplicate signingKey's own fingerprint and duplicate an extra fingerprint.
-    _git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", key_fp)
-    _git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:extra")
-    _git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:extra")
+    git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", key_fp)
+    git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:extra")
+    git(tmp_git_repo, "config", "--local", "--add", "fossils.trustedFingerprint", "SHA256:extra")
 
     # Synthetic records commit with 3 proofs across 2 content hashes.
     records_oid = _make_records_commit(
@@ -185,7 +168,7 @@ def test_status_synthetic_records_pending_and_trusted_dedup(
 
 
 def test_status_missing_signing_key_file(tmp_git_repo: Path) -> None:
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", "/no/such/key")
+    git(tmp_git_repo, "config", "--local", "fossils.signingKey", "/no/such/key")
     report = collect_status(tmp_git_repo)
     assert report.signing_key_exists is False
     assert report.signing_key_fingerprint is None
@@ -219,7 +202,7 @@ def test_status_encrypted_key_prefers_pub_and_never_hangs(
         text=True,
     ).stdout.split()[1]
 
-    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(key_path))
+    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(key_path))
 
     # With companion .pub present, fingerprint is resolved cleanly without prompting.
     report_with_pub = collect_status(tmp_git_repo)
@@ -235,11 +218,11 @@ def test_status_encrypted_key_prefers_pub_and_never_hangs(
 
 
 def test_status_sync_states_synced_ahead_behind_diverged(tmp_git_repo: Path) -> None:
-    c1 = _commit(tmp_git_repo, "w.txt", "1", "c1")
-    c2 = _commit(tmp_git_repo, "w.txt", "2", "c2")
-    _git(tmp_git_repo, "checkout", "-b", "side", c1)
-    c_side = _commit(tmp_git_repo, "s.txt", "side", "side")
-    _git(tmp_git_repo, "checkout", "main")
+    c1 = commit_file(tmp_git_repo, "w.txt", b"1", "c1")
+    c2 = commit_file(tmp_git_repo, "w.txt", b"2", "c2")
+    git(tmp_git_repo, "checkout", "-b", "side", c1)
+    c_side = commit_file(tmp_git_repo, "s.txt", b"side", "side")
+    git(tmp_git_repo, "checkout", "main")
 
     repo = find_repo(tmp_git_repo)
 
