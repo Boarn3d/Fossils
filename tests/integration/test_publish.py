@@ -26,7 +26,7 @@ from fossils.git import (
     load_config,
     ls_tree_recursive,
 )
-from fossils.publish import publish_proofs
+from fossils.publish import PublishResult, publish_proofs
 from fossils.records import RECORDS_REF
 from fossils.sync import epush
 
@@ -441,16 +441,39 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
             ots_backend=FakeOtsBackend(no_bitcoin_node=True),
         )
 
-    # 5. CLI smoke tests (mutual exclusion -> exit 2, valid publish -> exit 0).
+    # 5. CLI smoke tests (mutual exclusion -> exit 2, valid publish -> exit 0, alias & redaction).
+    assert "remote_display" not in PublishResult.__dataclass_fields__
     monkeypatch.setattr("fossils.publish.CliOtsBackend", lambda *_a, **_k: backend)
     monkeypatch.chdir(dev)
     assert main(["publish", "--all", "HEAD", "--remote", str(pub_bare)]) == 2
     capsys.readouterr()
     assert main(["publish", "--remote", str(pub_bare)]) == 2
     capsys.readouterr()
+
+    _git(dev, "remote", "add", "pub_alias", str(pub_bare))
+    _git(dev, "config", "--local", "fossils.publishRemote", "pub_alias")
     h1_b64 = format_h1(hash_tree(repo, c1)).decode("ascii").strip()
-    assert main(["publish", h1_b64, "--remote", str(pub_bare)]) == 0
-    assert "published to" in capsys.readouterr().out
+    assert main(["publish", h1_b64]) == 0
+    assert "published to pub_alias (proofs @" in capsys.readouterr().out
+    assert main(["publish", h1_b64]) == 0
+    assert "up to date: pub_alias (proofs @" in capsys.readouterr().out
+
+    # Credentialed remote URL passed to --remote must be redacted in CLI stdout.
+    monkeypatch.setattr(
+        "fossils.cli.publish_proofs",
+        lambda *_a, **_k: PublishResult(
+            remote_url="https://***@example.com/org/proofs.git",
+            branch="proofs",
+            commit_oid="a" * 40,
+            published_paths=(f"proofs/h1/{h1}/pid/",),
+            nothing_to_publish=False,
+        ),
+    )
+    assert main(["publish", h1_b64, "--remote", "https://alice:secret@example.com/org/proofs.git"]) == 0
+    redacted_out = capsys.readouterr().out
+    assert "published to https://***@example.com/org/proofs.git (proofs @" in redacted_out
+    assert "alice" not in redacted_out
+    assert "secret" not in redacted_out
 
     # 6. CLI catches filesystem OSError cleanly with exit code 1 (no raw traceback).
     monkeypatch.setattr(
