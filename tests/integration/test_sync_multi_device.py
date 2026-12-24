@@ -16,6 +16,7 @@ from conftest import (
     git as _git,
     init_repo as _init_device,
     make_fake_ots_proof,
+    push_rogue_encrypted_bundle,
     write_config,
 )
 
@@ -465,7 +466,14 @@ def test_epull_corrupt_remote_records_still_recovers_readable_work(
     bad_tree = repo_a.mktree([TreeEntry("100644", "blob", junk_blob, b"junk.txt")])
     bad_rec_commit = repo_a.commit_tree(bad_tree, [], "corrupt records")
     repo_a.update_refs_atomic([(RECORDS_REF, bad_rec_commit, None)])
-    epush(repo_a, Config.from_repo(repo_a), full=True)
+    with pytest.raises(VerificationError):
+        epush(repo_a, Config.from_repo(repo_a), full=True)
+    push_rogue_encrypted_bundle(
+        dev_a,
+        bare_git_repo,
+        bundle_args=["refs/heads/main", RECORDS_REF],
+        recipients=[recipient],
+    )
 
     # Device B pulls: records are deferred with reason, work is STILL recovered cleanly!
     dev_b = _init_device(tmp_path / "dev_b")

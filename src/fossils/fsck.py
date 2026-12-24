@@ -9,7 +9,12 @@ from fossils.dirhash import reject_git_lfs_pointers
 from fossils.git import VerificationError, WorkRepo
 from fossils.ots import OtsBackend
 from fossils.publish import PublicAuditResult, audit_public_branch
-from fossils.records import RECORDS_REF, load_records_map, validate_records_tree
+from fossils.records import (
+    RECORDS_REF,
+    load_records_map,
+    validate_records_history,
+    validate_records_tree,
+)
 from fossils.signing import trusted_fingerprint_set
 from fossils.stamp import audit_pending_items
 from fossils.sync import RemoteReplaySummary, open_replayed_remote
@@ -90,6 +95,7 @@ def _check_local(
     snapshot_count = 0
     proof_count = 0
     if records_oid is not None:
+        validate_records_history(repo, records_oid)
         rmap = load_records_map(repo, records_oid)
         if rmap.proofs:
             trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
@@ -126,6 +132,7 @@ def _check_remote(
     ots_backend: OtsBackend | None,
 ) -> RemoteFsckResult:
     with open_replayed_remote(repo, config) as (restored_repo, replay):
+        validate_records_history(restored_repo, replay.records_oid)
         rmap = load_records_map(restored_repo, replay.records_oid)
         snapshot_count = 0
         proof_count = 0

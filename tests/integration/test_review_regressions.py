@@ -12,6 +12,7 @@ from conftest import (
     commit_file as _commit,
     git as _git,
     init_repo as _init_dev,
+    push_rogue_encrypted_bundle,
     write_config,
 )
 
@@ -259,9 +260,21 @@ def test_05_gset_fast_forward_blocks_proof_deletion(
     epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
     assert h1 in load_records_map(repo_b, repo_b.resolve_ref(RECORDS_REF) or "").proofs
 
-    # Rogue device A force-advances its local records to empty_child and pushes delta.
+    # Rogue device A force-advances its local records to empty_child:
+    # epush itself must refuse pushing the G-Set violation, and even if injected on a rogue remote,
+    # device B (and fresh device C) must refuse dropping the proof!
     repo_a.update_refs_atomic([(RECORDS_REF, empty_child, rec1)])
-    epush(repo_a, Config.from_repo(repo_a))
+    with pytest.raises(VerificationError, match="G-Set violation"):
+        epush(repo_a, Config.from_repo(repo_a))
+    with pytest.raises(VerificationError, match="G-Set violation"):
+        epush(repo_a, Config.from_repo(repo_a), full=True)
+    push_rogue_encrypted_bundle(
+        dev_a,
+        bare_git_repo,
+        bundle_args=[RECORDS_REF, f"^{rec1}"],
+        identities=[identity],
+        delta_name="000001.age",
+    )
 
     pull_res = epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
     assert pull_res.records_status == "deferred"

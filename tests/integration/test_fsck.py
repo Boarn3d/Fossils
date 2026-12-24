@@ -13,6 +13,7 @@ from conftest import (
     commit_file as _commit,
     git as _git,
     init_repo as _init_repo,
+    push_rogue_encrypted_bundle,
     write_config,
 )
 
@@ -307,4 +308,55 @@ def test_replay_rejects_unexpected_ref_in_epull_and_fsck(
         epull(repo, cfg)
     with pytest.raises(VerificationError, match=expected):
         run_fsck(repo, cfg, check_remote=True)
+
+
+def test_fsck_local_and_remote_reject_gset_history_proof_stripping(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+) -> None:
+    """fsck --local and --remote (strict and --offline) reject proof-dropping records commits."""
+    _, identity = age_keypair
+    backend = FakeOtsBackend(block_height=875000, confirmed=True)
+
+    dev_a = _init_repo(tmp_path / "dev_a")
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    c1 = _commit(dev_a, "doc.md", b"v1\n", "c1")
+    _admit(dev_a, c1, ssh_ed25519_key, backend, block_height=875001)
+    repo_a = Repo.open(dev_a)
+    cfg_a = Config.from_repo(repo_a)
+    epush(repo_a, cfg_a)
+
+    # Craft a fast-forward descendant of RECORDS_REF that drops all proofs (empty tip tree).
+    rec1 = repo_a.resolve_ref(RECORDS_REF)
+    assert rec1 is not None
+    stripped = repo_a.commit_tree(repo_a.empty_tree_oid(), [rec1], "drop proofs")
+    repo_a.update_refs_atomic([(RECORDS_REF, stripped, rec1)])
+
+    # 1. fsck --local (both strict and --offline) rejects the stripped records history!
+    with pytest.raises(VerificationError, match="G-Set violation"):
+        run_fsck(repo_a, cfg_a, check_local=True, offline=False, ots_backend=backend)
+    with pytest.raises(VerificationError, match="G-Set violation"):
+        run_fsck(repo_a, cfg_a, check_local=True, offline=True, ots_backend=backend)
+
+    # 2. Inject stripped records onto a rogue remote; fsck --remote rejects it (strict & --offline)!
+    push_rogue_encrypted_bundle(
+        dev_a,
+        bare_git_repo,
+        bundle_args=[RECORDS_REF, f"^{rec1}"],
+        identities=[identity],
+        delta_name="000001.age",
+    )
+    with pytest.raises(VerificationError, match="G-Set violation"):
+        run_fsck(repo_a, cfg_a, check_remote=True, offline=False, ots_backend=backend)
+    with pytest.raises(VerificationError, match="G-Set violation"):
+        run_fsck(repo_a, cfg_a, check_remote=True, offline=True, ots_backend=backend)
 

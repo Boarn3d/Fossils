@@ -309,6 +309,19 @@ class Repo:
             raise FossilsError(f"unexpected rev-list output: {proc.stdout!r}")
         return int(parts[0]), int(parts[1])
 
+    def rev_list_parents(self, rev_args: Sequence[str]) -> list[tuple[str, tuple[str, ...]]]:
+        """Return `(commit_oid, parent_oids)` pairs for commits reachable from `rev_args`."""
+        if not rev_args:
+            return []
+        proc = self._git(["rev-list", "--parents", *rev_args])
+        edges: list[tuple[str, tuple[str, ...]]] = []
+        for line in proc.stdout.splitlines():
+            if not line:
+                continue
+            parts = line.decode("ascii").split(" ")
+            edges.append((parts[0], tuple(parts[1:])))
+        return edges
+
     def update_refs_atomic(
         self,
         updates: Sequence[tuple[str, str | None, str | None]],

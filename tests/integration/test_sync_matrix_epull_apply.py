@@ -11,6 +11,7 @@ from conftest import (
     commit_file,
     git,
     init_repo,
+    push_rogue_encrypted_bundle,
     write_config,
 )
 
@@ -263,12 +264,22 @@ def test_e12_e13_e14_e15_e16_e17_e18_e19_records_degradation_strict_precedence_a
     monkeypatch.undo()
     epull(repo_b_ots, Config.from_repo(repo_b_ots), strict=True, ots_backend=backend_ok)
 
-    # E17: G-Set monotonicity violation (fast-forward descendant records commit drops h1) -> deferred(0) / strict(3)
+    # E17: G-Set monotonicity violation (fast-forward descendant records commit drops h1) ->
+    # epush refuses it, and when injected on a rogue remote, epull returns deferred(0)/strict(3)
+    # for BOTH existing device B and fresh empty device C!
     cur_rec_a = repo_a.resolve_ref(RECORDS_REF)
     assert cur_rec_a is not None
     stripped_commit = repo_a.commit_tree(repo_a.empty_tree_oid(), [cur_rec_a], "drop all proofs")
     repo_a.update_refs_atomic([(RECORDS_REF, stripped_commit, cur_rec_a)])
-    epush(repo_a, Config.from_repo(repo_a))
+    with pytest.raises(VerificationError, match="G-Set violation"):
+        epush(repo_a, Config.from_repo(repo_a))
+    push_rogue_encrypted_bundle(
+        dev_a,
+        bare_git_repo,
+        bundle_args=[RECORDS_REF, f"^{cur_rec_a}"],
+        identities=[identity],
+        delta_name="000002.age",
+    )
 
     r_gset = epull(repo_b_ots, Config.from_repo(repo_b_ots), strict=False, ots_backend=backend_ok)
     assert r_gset.records_status == "deferred"
@@ -276,6 +287,20 @@ def test_e12_e13_e14_e15_e16_e17_e18_e19_records_degradation_strict_precedence_a
     with pytest.raises(VerificationError, match="deferred") as exc_e17:
         epull(repo_b_ots, Config.from_repo(repo_b_ots), strict=True, ots_backend=backend_ok)
     assert exc_e17.value.exit_code == 3
+
+    fresh_c = init_repo(tmp_path / "fresh_c_gset")
+    write_config(
+        fresh_c,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        trusted_fingerprints=[fp],
+    )
+    with pytest.raises(VerificationError, match="G-Set violation") as exc_c_gset:
+        epull(Repo.open(fresh_c), Config.from_repo(Repo.open(fresh_c)), strict=True, ots_backend=backend_ok)
+    assert exc_c_gset.value.exit_code == 3
+    assert Repo.open(fresh_c).resolve_ref(RECORDS_REF) is None
 
     # E16: Corrupt remote records tree (stray top-level blob) -> work still recovered, records deferred(0)/strict(3)
     bad_vault = tmp_path / "bad_vault.git"
@@ -289,7 +314,14 @@ def test_e12_e13_e14_e15_e16_e17_e18_e19_records_degradation_strict_precedence_a
     bad_tree = repo_bad.mktree([TreeEntry("100644", "blob", junk, b"stray.txt")])
     bad_rec = repo_bad.commit_tree(bad_tree, [], "corrupt")
     repo_bad.update_refs_atomic([(RECORDS_REF, bad_rec, None)])
-    epush(repo_bad, Config.from_repo(repo_bad), full=True)
+    with pytest.raises(VerificationError):
+        epush(repo_bad, Config.from_repo(repo_bad), full=True)
+    push_rogue_encrypted_bundle(
+        dev_bad,
+        bad_vault,
+        bundle_args=["refs/heads/main", RECORDS_REF],
+        identities=[identity],
+    )
 
     b_corrupt = init_repo(tmp_path / "b_corrupt")
     write_config(b_corrupt, work_branch="main", remote=bad_vault, remote_branch="main", age_identities=[identity])

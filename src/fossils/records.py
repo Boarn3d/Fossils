@@ -645,6 +645,40 @@ def validate_normalized_snapshot(
         )
 
 
+def validate_records_history(
+    repo: Repo,
+    records_commit: str,
+    *,
+    since_commit: str | None = None,
+) -> None:
+    """Verify every reachable commit edge in `records_commit` preserves prior proofs and snapshots."""
+    tip = repo.resolve_commit(records_commit)
+    if tip is None:
+        raise VerificationError(f"cannot resolve records commit: {records_commit}")
+    rev_args = [tip, f"^{since_commit}"] if since_commit is not None else [tip]
+    edges = repo.rev_list_parents(rev_args)
+    if not edges:
+        return
+
+    cache: dict[str, RecordsMap] = {}
+
+    def _get_map(oid: str) -> RecordsMap:
+        if oid not in cache:
+            cache[oid] = load_records_map(repo, oid)
+        return cache[oid]
+
+    for child_oid, parent_oids in edges:
+        child_map = _get_map(child_oid)
+        for parent_oid in parent_oids:
+            parent_map = _get_map(parent_oid)
+            merged, _ = _merge_rmaps(parent_map, child_map)
+            if merged != child_map:
+                raise VerificationError(
+                    f"records commit {child_oid[:12]} dropped proofs/snapshots from parent "
+                    f"{parent_oid[:12]} (G-Set violation)"
+                )
+
+
 def validate_records_tree(
     repo: Repo,
     tree_oid: str,
@@ -827,6 +861,12 @@ def sync_pulled_records(
     try:
         remote_rmap = load_records_map(repo, remote_records)
         local_rmap = load_records_map(repo, local_records) if local_records is not None else None
+        since = (
+            local_records
+            if (local_records is not None and repo.is_ancestor(local_records, remote_records))
+            else None
+        )
+        validate_records_history(repo, remote_records, since_commit=since)
     except FossilsError as exc:
         return "deferred", (), str(exc)
 

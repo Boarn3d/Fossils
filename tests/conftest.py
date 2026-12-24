@@ -369,6 +369,59 @@ def admit_commit_for_test(
     return h_hex, pid
 
 
+def push_rogue_encrypted_bundle(
+    source_repo_dir: Path,
+    bare_remote_dir: Path,
+    *,
+    remote_branch: str = "main",
+    bundle_args: Sequence[str],
+    recipients: Sequence[str] = (),
+    identities: Sequence[Path] = (),
+    delta_name: str | None = None,
+) -> str:
+    """Write a raw encrypted bundle directly onto `bare_remote_dir` (simulating a rogue remote)."""
+    import tempfile
+
+    from fossils.age import encrypt_stream_to_tree
+    from fossils.git import TreeEntry
+
+    src = Repo.open(source_repo_dir)
+    bare = Repo.open_bare(bare_remote_dir)
+    parent = bare.resolve_commit(f"refs/heads/{remote_branch}")
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        bundle_path = tmp / "rogue.bundle"
+        src.bundle_create(bundle_path, list(bundle_args))
+        pkg_name = delta_name or "base.age"
+        with bundle_path.open("rb") as stream:
+            encrypt_stream_to_tree(
+                stream,
+                tmp,
+                pkg_name,
+                recipients=list(recipients),
+                identities=[str(p) for p in identities],
+                chunk_size_bytes=32 * 1024 * 1024,
+            )
+        blob_oid = bare.hash_files_write([tmp / pkg_name])[0]
+
+    if delta_name is None:
+        tree_oid = bare.mktree([TreeEntry("100644", "blob", blob_oid, b"base.age")])
+    else:
+        assert parent is not None
+        root_map = {e.path: e for e in bare.ls_tree(parent)}
+        prev_deltas = list(bare.ls_tree(root_map[b"delta"].oid)) if b"delta" in root_map else []
+        prev_deltas.append(TreeEntry("100644", "blob", blob_oid, delta_name.encode("ascii")))
+        delta_tree = bare.mktree(prev_deltas)
+        tree_oid = bare.mktree(
+            [root_map[b"base.age"], TreeEntry("040000", "tree", delta_tree, b"delta")]
+        )
+
+    commit_oid = bare.commit_tree(tree_oid, [parent] if parent else [], "rogue encrypted bundle")
+    bare.update_refs_atomic([(f"refs/heads/{remote_branch}", commit_oid, parent)])
+    return commit_oid
+
+
 @pytest.fixture
 def tmp_git_repo(tmp_path: Path) -> Path:
     """Create a clean temporary Git repository on branch `main`."""

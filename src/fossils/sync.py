@@ -29,7 +29,12 @@ from fossils.git import (
     ls_remote_head,
     redact_url,
 )
-from fossils.records import RECORDS_REF, ensure_records_root, sync_pulled_records
+from fossils.records import (
+    RECORDS_REF,
+    ensure_records_root,
+    sync_pulled_records,
+    validate_records_history,
+)
 
 REMOTE_WORK_REF = "refs/fossils/remote/work"
 REMOTE_RECORDS_REF = "refs/fossils/remote/records"
@@ -584,6 +589,7 @@ def _epush_locked(
             pkg_name = "base.age"
             pkg_display = "base.age"
             reject_git_lfs_pointers(repo, [work_ref])
+            validate_records_history(repo, local_records)
             bundle_args = [work_ref, RECORDS_REF]
             expected_heads = {(local_work, work_ref), (local_records, RECORDS_REF)}
         else:
@@ -598,6 +604,7 @@ def _epush_locked(
                 expected_heads.add((local_work, work_ref))
             if push_records:
                 assert local_records is not None
+                validate_records_history(repo, local_records, since_commit=remote_records)
                 bundle_args.extend([RECORDS_REF, f"^{remote_records}"])
                 expected_heads.add((local_records, RECORDS_REF))
 
