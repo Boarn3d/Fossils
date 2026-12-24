@@ -19,9 +19,9 @@ from fossils.git import ConfigError, FossilsError, Repo, VerificationError
 
 def _store_output_blobs(repo: Repo, enc_path: Path) -> list[str]:
     if enc_path.is_file():
-        return [repo.hash_file_write(enc_path)]
+        return repo.hash_files_write([enc_path])
     parts = ordered_part_items(((p.name, p) for p in enc_path.iterdir()), str(enc_path))
-    return [repo.hash_file_write(part) for part in parts]
+    return repo.hash_files_write(parts)
 
 
 def test_single_file_encrypt_decrypt_roundtrip(
@@ -125,7 +125,7 @@ def test_ordered_parts_validation_and_tampered_blob_decryption(
         ordered_part_items([("\uff10\uff10\uff10\uff10\uff10\uff11.part", "a")], "base.age")
 
     # 6. Tampered ciphertext blob fails decryption and cleans up dest file.
-    blob_oids = [repo.hash_file_write(p) for p in part_paths]
+    blob_oids = repo.hash_files_write(part_paths)
     tampered = bytearray(part_paths[1].read_bytes())
     tampered[len(tampered) // 2] ^= 0xFF
     blob_oids[1] = repo.hash_object_write(bytes(tampered))
