@@ -160,4 +160,5 @@ pytest -m "not live_ots"
 ## Specification & Contributing
 
 - [docs/PROTOCOL.md](./docs/PROTOCOL.md) — Exact cryptographic formats, encrypted sync bundle layout, and manual recovery without Fossils.
+- [docs/SYNC_MATRIX.md](./docs/SYNC_MATRIX.md) — Complete MECE state-space matrices for `epush` / `epull` mapped 1-to-1 to integration test suites.
 - [AGENTS.md](./AGENTS.md) — Engineering guidelines and minimalist code style rules.

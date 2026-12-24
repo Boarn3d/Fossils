@@ -91,6 +91,8 @@ The public branch never contains `snapshots/`, work content, or private commit h
 
 ## 3. Encrypted Multi-Device Sync (`epush` / `epull`)
 
+> For the exhaustive state-space and edge-case decision matrices covering `epush` and `epull`, see [SYNC_MATRIX.md](./SYNC_MATRIX.md).
+
 ### 3.1 Outer Encrypted Branch Layout
 
 The encrypted remote branch stores only `age`-encrypted Git bundles—no plaintext filenames, commit messages, or private metadata:
