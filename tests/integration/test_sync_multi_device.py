@@ -35,6 +35,7 @@ from fossils.records import (
     ProofMaterials,
     ensure_records_root,
     load_records_map,
+    select_earliest_proof,
 )
 from fossils.signing import derive_public_key, public_key_fingerprint, sign_digest
 from fossils.stamp import stamp
@@ -909,8 +910,6 @@ def test_protocol_manual_recovery_script_end_to_end(
     import re
     import subprocess
 
-    from fossils.records import verify_proof_tree_entry
-
     protocol_md = (Path(__file__).resolve().parents[2] / "docs" / "PROTOCOL.md").read_text(
         encoding="utf-8"
     )
@@ -983,15 +982,17 @@ def test_protocol_manual_recovery_script_end_to_end(
     rec_repo = Repo.open(r_full)
     rmap = load_records_map(rec_repo, rec_repo.resolve_ref(RECORDS_REF) or "")
     assert set(rmap.proofs) >= {h1, h3}
-    _, height = verify_proof_tree_entry(
+    h3_tree = rec_repo.resolve_ref(f"{RECORDS_REF}:proofs/h1/{h3}")
+    assert h3_tree is not None
+    chosen_pid, _, height = select_earliest_proof(
         rec_repo,
-        rmap.proofs[h3][pid3],
+        h3_tree,
         h3,
-        pid3,
         trusted_fps=frozenset({author_fp}),
         ots_backend=backend,
         strict_ots=True,
     )
+    assert chosen_pid == pid3
     assert height == 840003
     assert pid1 in rmap.proofs[h1]
 
