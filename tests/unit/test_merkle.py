@@ -333,6 +333,9 @@ def test_large_file_streaming_and_duplicate_blobs(tmp_path: Path, tmp_git_repo: 
         b".git",
         b".git/config",
         b"sub/.GIT/hooks/post-checkout",
+        b"..\\..\\canary.txt",
+        b"dir\\file.txt",
+        b"C:\\canary.txt",
     ],
 )
 def test_validate_path_rejects_unsafe_paths(bad_path: bytes) -> None:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
-import stat
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -26,7 +25,7 @@ from fossils.merkle import (
     format_merkle_v1,
     hash_regular_file,
     merkle_from_directory,
-    merkle_from_tree,
+    open_regular_file,
     parse_inclusion_json,
     scan_directory_files,
     select_snapshot_indices,
@@ -45,8 +44,6 @@ from fossils.records import (
 )
 from fossils.signing import public_key_fingerprint, trusted_fingerprint_set
 from fossils.templates import VERIFY_MD
-
-_CANONICAL_MODES = frozenset({"100644"})
 
 
 @dataclass(frozen=True)
@@ -149,7 +146,7 @@ def export_proof(
     if snap_oid is None or m_proof_oid is None:
         raise VerificationError(f"no formal proof found for {DIGEST_SCHEME}/{m_hex}")
 
-    validate_normalized_snapshot(repo, snap_oid, m_hex)
+    tree = validate_normalized_snapshot(repo, snap_oid, m_hex)
     snap_entries = repo.ls_tree_recursive(snap_oid)
     selected_pid, selected_materials, selected_height = select_earliest_proof(
         repo,
@@ -163,7 +160,6 @@ def export_proof(
     inclusion_bytes: bytes | None = None
     total_files = len(snap_entries)
     if only:
-        tree = merkle_from_tree(repo, snap_oid, allowed_modes=_CANONICAL_MODES)
         indices = select_snapshot_indices([leaf.path for leaf in tree.leaves], only)
         inclusion_bytes = encode_inclusion_json(build_inclusion_proof(tree, indices))
         selected_paths = {tree.leaves[idx].path for idx in indices}
@@ -202,21 +198,13 @@ def _copy_and_verify_file(
     rel_bytes: bytes,
     expected_sha256: bytes,
 ) -> None:
-    if src_path.is_symlink():
-        raise VerificationError(f"symlink not allowed: {rel_bytes!r}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(src_path, flags)
-    except OSError as exc:
-        raise VerificationError(f"cannot open source file {rel_bytes!r}: {exc}") from exc
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
-    with os.fdopen(fd, "rb") as src_handle, dst_path.open("wb") as dst_handle:
-        if not stat.S_ISREG(os.fstat(src_handle.fileno()).st_mode):
-            raise VerificationError(f"unsupported non-regular file: {rel_bytes!r}")
-        while chunk := src_handle.read(65536):
-            digest.update(chunk)
-            dst_handle.write(chunk)
+    with open_regular_file(src_path, rel_bytes) as src_handle:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        with dst_path.open("wb") as dst_handle:
+            while chunk := src_handle.read(65536):
+                digest.update(chunk)
+                dst_handle.write(chunk)
     if digest.digest() != expected_sha256:
         raise VerificationError(
             f"source file changed during export: {rel_bytes.decode('utf-8', errors='replace')!r}"

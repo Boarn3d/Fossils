@@ -6,7 +6,6 @@ import base64
 import hashlib
 import os
 import re
-import stat
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -18,8 +17,10 @@ from fossils.merkle import (
     DIGEST_FILENAME,
     DIGEST_PREFIX,
     DIGEST_SCHEME,
+    MerkleTree,
     digest_hex,
     merkle_from_tree,
+    open_regular_file,
 )
 from fossils.git import (
     ConfigError,
@@ -81,18 +82,8 @@ class ProofMaterials:
 
 def read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
     """Read a non-symlink regular file up to `max_bytes`, failing closed on pipes/oversize."""
-    if path.is_symlink():
-        raise VerificationError(f"symlink not allowed in proof directory: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise VerificationError(f"missing or unreadable proof file: {path}") from exc
-    with os.fdopen(fd, "rb") as handle:
-        st = os.fstat(handle.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise VerificationError(f"proof file must be a regular file: {path}")
-        if st.st_size > max_bytes:
+    with open_regular_file(path) as handle:
+        if os.fstat(handle.fileno()).st_size > max_bytes:
             raise VerificationError(
                 f"proof file {path.name!r} exceeds maximum allowed {max_bytes} bytes"
             )
@@ -658,8 +649,8 @@ def validate_normalized_snapshot(
     repo: Repo,
     snap_tree_oid: str,
     expected_hex: str,
-) -> None:
-    """Validate that a snapshot tree contains only canonical `100644` blobs and non-empty `040000` subtrees matching `expected_hex`."""
+) -> MerkleTree:
+    """Validate that a snapshot tree contains only canonical `100644` blobs and non-empty `040000` subtrees matching `expected_hex`, returning its `MerkleTree`."""
     empty_oid = repo.empty_tree_oid()
     for entry in repo.ls_tree_recursive_with_trees(snap_tree_oid):
         if entry.obj_type == "tree":
@@ -671,16 +662,17 @@ def validate_normalized_snapshot(
                 raise VerificationError(
                     f"empty subtree not allowed in normalized snapshot: {entry.path!r}"
                 )
-    raw_digest = merkle_from_tree(
+    tree = merkle_from_tree(
         repo,
         snap_tree_oid,
         allowed_modes=_CANONICAL_MODES,
-    ).root
-    actual_hex = digest_hex(raw_digest)
+    )
+    actual_hex = digest_hex(tree.root)
     if actual_hex != expected_hex:
         raise VerificationError(
             f"snapshot digest mismatch: directory key {expected_hex}, actual {actual_hex}"
         )
+    return tree
 
 
 def _is_allowed_records_container_path(path: bytes) -> bool:

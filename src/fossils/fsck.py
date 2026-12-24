@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from fossils.config import Config
 from fossils.merkle import reject_git_lfs_pointers
-from fossils.git import VerificationError, WorkRepo
+from fossils.git import Repo, VerificationError, WorkRepo
 from fossils.ots import OtsBackend
 from fossils.publish import PublicAuditResult, audit_public_branch
 from fossils.records import (
@@ -68,6 +68,31 @@ def _compare_local_tip(repo: WorkRepo, local_ref: str, remote_oid: str) -> str:
     return "diverged"
 
 
+def _audit_records(
+    records_repo: Repo,
+    trust_repo: WorkRepo,
+    config: Config,
+    records_oid: str,
+    *,
+    strict_ots: bool,
+    ots_backend: OtsBackend | None,
+) -> tuple[int, int]:
+    validate_records_history(records_repo, records_oid)
+    rmap = load_records_map(records_repo, records_oid)
+    if not rmap.proofs:
+        return 0, 0
+    trusted_fps = trusted_fingerprint_set(trust_repo, config, require_non_empty=True)
+    rmap = validate_records_tree(
+        records_repo,
+        records_oid,
+        trusted_fps=trusted_fps,
+        ots_backend=ots_backend,
+        ots_bin=config.ots_bin,
+        strict_ots=strict_ots,
+    )
+    return len(rmap.snapshots), sum(len(pm) for pm in rmap.proofs.values())
+
+
 def _check_local(
     repo: WorkRepo,
     config: Config,
@@ -95,20 +120,14 @@ def _check_local(
     snapshot_count = 0
     proof_count = 0
     if records_oid is not None:
-        validate_records_history(repo, records_oid)
-        rmap = load_records_map(repo, records_oid)
-        if rmap.proofs:
-            trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
-            rmap = validate_records_tree(
-                repo,
-                records_oid,
-                trusted_fps=trusted_fps,
-                ots_backend=ots_backend,
-                ots_bin=config.ots_bin,
-                strict_ots=strict_ots,
-            )
-            snapshot_count = len(rmap.snapshots)
-            proof_count = sum(len(pm) for pm in rmap.proofs.values())
+        snapshot_count, proof_count = _audit_records(
+            repo,
+            repo,
+            config,
+            records_oid,
+            strict_ots=strict_ots,
+            ots_backend=ots_backend,
+        )
 
     pending_healthy, pending_errors = audit_pending_items(repo)
     if pending_errors:
@@ -132,22 +151,14 @@ def _check_remote(
     ots_backend: OtsBackend | None,
 ) -> RemoteFsckResult:
     with open_replayed_remote(repo, config) as (restored_repo, replay):
-        validate_records_history(restored_repo, replay.records_oid)
-        rmap = load_records_map(restored_repo, replay.records_oid)
-        snapshot_count = 0
-        proof_count = 0
-        if rmap.proofs:
-            trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
-            rmap = validate_records_tree(
-                restored_repo,
-                replay.records_oid,
-                trusted_fps=trusted_fps,
-                ots_backend=ots_backend,
-                ots_bin=config.ots_bin,
-                strict_ots=strict_ots,
-            )
-            snapshot_count = len(rmap.snapshots)
-            proof_count = sum(len(pm) for pm in rmap.proofs.values())
+        snapshot_count, proof_count = _audit_records(
+            restored_repo,
+            repo,
+            config,
+            replay.records_oid,
+            strict_ots=strict_ots,
+            ots_backend=ots_backend,
+        )
 
         assert config.work_branch is not None
         work_rel = _compare_local_tip(repo, f"refs/heads/{config.work_branch}", replay.work_oid)

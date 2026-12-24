@@ -20,7 +20,12 @@ from conftest import (
 from fossils.cli import main
 from fossils.config import Config
 from fossils.merkle import digest_hex, format_merkle_v1, merkle_from_tree
-from fossils.export import export_proof, export_proof_from_dir, verify_proof_dir
+from fossils.export import (
+    _copy_and_verify_file,
+    export_proof,
+    export_proof_from_dir,
+    verify_proof_dir,
+)
 from fossils.git import ConfigError, Repo, VerificationError
 from fossils.records import RECORDS_REF, ProofMaterials
 from fossils.signing import (
@@ -588,3 +593,18 @@ def test_selective_disclosure_repo_and_standalone_dir_and_verify_md(
         == 2
     )
     assert "unknown config key" in capsys.readouterr().err
+
+
+def test_copy_and_verify_file_rejects_fifo_without_creating_dest(tmp_path: Path) -> None:
+    fifo_path = tmp_path / "pipe"
+    try:
+        os.mkfifo(fifo_path)
+    except (AttributeError, OSError):
+        pytest.skip("FIFO creation unsupported on this filesystem")
+
+    dst_path = tmp_path / "nested" / "out.txt"
+    with pytest.raises(VerificationError, match="non-regular"):
+        _copy_and_verify_file(fifo_path, dst_path, b"pipe", b"\x00" * 32)
+
+    assert not dst_path.exists()
+    assert not dst_path.parent.exists()

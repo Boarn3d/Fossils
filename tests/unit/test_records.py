@@ -18,7 +18,7 @@ from conftest import (
 )
 
 from fossils.config import Config
-from fossils.merkle import digest_hex, format_merkle_v1, merkle_from_tree
+from fossils.merkle import MerkleTree, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError
 from fossils.records import (
     PROOF_MAX_SIZES,
@@ -158,15 +158,21 @@ def test_validate_normalized_snapshot_rejects_empty_subtrees(tmp_git_repo: Path)
     empty_oid = repo.empty_tree_oid()
     blob_oid = repo.hash_object_write(b"hello\n")
 
-    # Valid empty root snapshot tree (0 files) is accepted.
+    # Valid empty root snapshot tree (0 files) is accepted and returns an empty MerkleTree.
     empty_hex = digest_hex(merkle_from_tree(repo, empty_oid).root)
-    validate_normalized_snapshot(repo, empty_oid, empty_hex)
+    empty_tree = validate_normalized_snapshot(repo, empty_oid, empty_hex)
+    assert isinstance(empty_tree, MerkleTree)
+    assert digest_hex(empty_tree.root) == empty_hex
+    assert empty_tree.leaves == ()
 
-    # Valid canonical snapshot tree with non-empty subtree is accepted.
+    # Valid canonical snapshot tree with non-empty subtree is accepted and returns its MerkleTree.
     sub_tree = repo.mktree([TreeEntry("100644", "blob", blob_oid, b"doc.md")])
     canon_root = repo.mktree([TreeEntry("040000", "tree", sub_tree, b"docs")])
     canon_hex = digest_hex(merkle_from_tree(repo, canon_root).root)
-    validate_normalized_snapshot(repo, canon_root, canon_hex)
+    canon_tree = validate_normalized_snapshot(repo, canon_root, canon_hex)
+    assert isinstance(canon_tree, MerkleTree)
+    assert digest_hex(canon_tree.root) == canon_hex
+    assert [leaf.path for leaf in canon_tree.leaves] == [b"docs/doc.md"]
 
     # Direct empty subtree is rejected even though Merkle root matches.
     direct_empty = repo.mktree(
