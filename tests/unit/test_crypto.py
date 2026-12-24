@@ -120,7 +120,11 @@ def test_ordered_parts_validation_and_tampered_blob_decryption(
     with pytest.raises(VerificationError, match="consecutively"):
         ordered_part_items([], "base.age")
 
-    # 5. Tampered ciphertext blob fails decryption and cleans up dest file.
+    # 5. Non-ASCII Unicode decimal digits rejected.
+    with pytest.raises(VerificationError, match="unexpected file"):
+        ordered_part_items([("\uff10\uff10\uff10\uff10\uff10\uff11.part", "a")], "base.age")
+
+    # 6. Tampered ciphertext blob fails decryption and cleans up dest file.
     blob_oids = [repo.hash_file_write(p) for p in part_paths]
     tampered = bytearray(part_paths[1].read_bytes())
     tampered[len(tampered) // 2] ^= 0xFF
