@@ -14,6 +14,7 @@ from fossils.git import Config, ConfigError, FossilsError, Repo, TreeEntry, Veri
 from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
+    commit_admitted_proof,
     compute_proof_id,
     ensure_records_root,
     load_records_map,
@@ -218,6 +219,30 @@ def test_admission_four_rules_and_trust_enforcement(
     )
     with pytest.raises(VerificationError, match="snapshot digest mismatch"):
         validate_records_tree(repo, broken_snap_root, trusted_fps=trusted_set, ots_backend=backend)
+
+
+def test_commit_admitted_proof_returns_none_and_is_idempotent(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    c1 = commit_files(tmp_git_repo, {"a.md": b"A\n"})
+    repo = Repo.open(tmp_git_repo)
+    mat = _make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=800001)
+    h_hex = validate_digest_h1(mat.digest_h1)
+    pid = compute_proof_id(mat)
+
+    assert (
+        commit_admitted_proof(repo, commit_oid=c1, materials=mat, h_hex=h_hex, proof_id=pid)
+        is None
+    )
+    records_oid = repo.resolve_ref(RECORDS_REF)
+    assert records_oid is not None
+
+    assert (
+        commit_admitted_proof(repo, commit_oid=c1, materials=mat, h_hex=h_hex, proof_id=pid)
+        is None
+    )
+    assert repo.resolve_ref(RECORDS_REF) == records_oid
 
 
 def test_gset_merge_reuses_snapshot_and_creates_two_parent_commit_when_trees_equal(

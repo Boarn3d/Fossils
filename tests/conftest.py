@@ -195,14 +195,14 @@ def admit_proof_for_test(
         ots_backend=ots_backend,
         strict_ots=True,
     )
-    return commit_admitted_proof(
+    commit_admitted_proof(
         repo,
         commit_oid=commit_oid,
         materials=materials,
         h_hex=h_hex,
         proof_id=proof_id,
-        block_height=block_height,
     )
+    return h_hex, proof_id, block_height
 
 
 class FakeOtsBackend:
