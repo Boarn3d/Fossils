@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
+import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,13 +16,29 @@ from conftest import (
     BITCOIN_ATTESTATION_TAG,
     OTS_HEADER_MAGIC,
     OTS_OP_SHA256,
+    commit_file,
     encode_varuint,
+    git,
     make_fake_ots_proof,
     make_pending_ots_proof,
 )
 
-from fossils.git import FossilsError, VerificationError
+from fossils.cli import main
+from fossils.dirhash import digest_hex, format_h1, hash_tree
+from fossils.git import FossilsError, VerificationError, commit_tree, find_repo, resolve_ref
 from fossils.ots import CliOtsBackend, OtsResult, PendingOtsError
+from fossils.records import (
+    RECORDS_REF,
+    ProofMaterials,
+    RecordsMap,
+    _build_records_tree,
+    commit_admitted_proof,
+    compute_proof_id,
+    merge_records_commits,
+    normalize_snapshot_tree,
+    write_proof_tree,
+)
+from fossils.signing import derive_public_key, public_key_fingerprint, sign_digest
 
 
 def _info_stdout(signed_bytes: bytes, *heights: int, include_pending: bool = False) -> bytes:
@@ -109,22 +128,31 @@ def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.Monk
         env = kwargs.get("env")
         cwd = kwargs.get("cwd")
         calls.append((cmd, env if isinstance(env, dict) else None, cwd if isinstance(cwd, Path) else None))
-        return subprocess.CompletedProcess(
-            args=cmd,
-            returncode=0,
-            stdout=b"",
-            stderr=(
-                b"Success! Bitcoin block 820005 attests existence as of 2024-01-01\n"
-                b"Success! Bitcoin block 820000 attests existence as of 2024-01-01\n"
-            ),
-        )
+        if "verify" in cmd:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout=b"",
+                stderr=(
+                    b"Success! Bitcoin block 820005 attests existence as of 2024-01-01\n"
+                    b"Success! Bitcoin block 820000 attests existence as of 2024-01-01\n"
+                ),
+            )
+        if cmd[1] == "info":
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout=_info_stdout(signed, 820005, 820000),
+                stderr=b"",
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
     backend = CliOtsBackend("/usr/local/bin/ots")
     result = backend.verify_strict(signed, valid_ots)
     assert result == OtsResult(block_height=820000)
-    # Single subprocess per proof: calls `ots verify` directly without redundant `ots info`.
-    assert len(calls) == 1
+    # Runs `ots verify` followed by `ots info` on the exact same temp file.
+    assert len(calls) == 2
     cmd, env, cwd = calls[0]
     assert cmd[0] == "/usr/local/bin/ots"
     assert "--no-cache" not in cmd
@@ -133,6 +161,10 @@ def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.Monk
     assert env is not None and cwd is not None
     assert env["XDG_CACHE_HOME"] == str(cwd / "cache")
     assert env.get("HOME") == os.environ.get("HOME")
+
+    info_cmd, _info_env, info_cwd = calls[1]
+    assert info_cmd == ["/usr/local/bin/ots", "info", cmd[-1]]
+    assert info_cwd == cwd
 
     # Pending-only output from `ots verify` maps cleanly to PendingOtsError.
     monkeypatch.setattr(
@@ -164,6 +196,244 @@ def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.Monk
     )
     with pytest.raises(VerificationError):
         backend.verify_strict(signed, valid_ots)
+
+
+def test_cli_ots_backend_verify_strict_rejects_unverified_bitcoin_forks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signed = b"signed-material-fork-check"
+    forked_ots = make_fake_ots_proof(
+        signed, block_height=850000, extra_heights=(1,), include_pending=True
+    )
+    backend = CliOtsBackend("ots")
+
+    # Forked receipt: block 850000 verifies, but sibling block 1 fails -> MUST reject!
+    def _fake_run_forked(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if "verify" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                b"",
+                (
+                    b"Success! Bitcoin block 850000 attests existence as of 2024-07-01\n"
+                    b"Failed! BitcoinBlockHeaderAttestation(1)\n"
+                ),
+            )
+        if cmd[1] == "info":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                _info_stdout(signed, 850000, 1, include_pending=True),
+                b"",
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run_forked)
+    with pytest.raises(VerificationError, match="unverified Bitcoin block attestation.*1"):
+        backend.verify_strict(signed, forked_ots)
+
+    # Multiple verified Bitcoin branches (including duplicate heights) + PendingAttestation -> allowed.
+    multi_valid_ots = make_fake_ots_proof(
+        signed, block_height=850000, extra_heights=(850000, 850005), include_pending=True
+    )
+
+    def _fake_run_multi_valid(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        if "verify" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                b"",
+                (
+                    b"Success! Bitcoin block 850005 attests existence as of 2024-07-01\n"
+                    b"Success! Bitcoin block 850000 attests existence as of 2024-07-01\n"
+                    b"Pending confirmation in Bitcoin blockchain\n"
+                ),
+            )
+        if cmd[1] == "info":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                _info_stdout(signed, 850000, 850000, 850005, include_pending=True),
+                b"",
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run_multi_valid)
+    assert backend.verify_strict(signed, multi_valid_ots) == OtsResult(block_height=850000)
+
+    # If `ots info` reports no Bitcoin attestations despite `ots verify` claiming success -> reject.
+    def _fake_run_empty_info(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        if "verify" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                b"",
+                b"Success! Bitcoin block 850000 attests existence as of 2024-07-01\n",
+            )
+        if cmd[1] == "info":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                _info_stdout(signed, include_pending=True),
+                b"",
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run_empty_info)
+    with pytest.raises(VerificationError, match="did not report any Bitcoin block attestation"):
+        backend.verify_strict(signed, forked_ots)
+
+
+def test_end_to_end_rejects_forked_ots_and_export_keeps_genuine_block(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """End-to-end CLI/records regression: forked OTS rejected by stamp --update & merge_records_commits."""
+    commit_oid = commit_file(tmp_git_repo, "work.txt", b"authentic work\n", "v1")
+    repo = find_repo(tmp_git_repo)
+
+    raw_digest = hash_tree(repo, commit_oid)
+    digest_h1 = format_h1(raw_digest)
+    h_hex = digest_hex(raw_digest)
+    author_pub = derive_public_key(ssh_ed25519_key)
+    trusted_fps = frozenset({public_key_fingerprint(author_pub)})
+
+    # 1. Admit a genuine block 800000 proof for HEAD.
+    genuine_sig = sign_digest(digest_h1, ssh_ed25519_key)
+    genuine_ots = make_fake_ots_proof(digest_h1 + genuine_sig, block_height=800000)
+    genuine_materials = ProofMaterials(digest_h1, author_pub, genuine_sig, genuine_ots)
+    genuine_pid = compute_proof_id(genuine_materials)
+    commit_admitted_proof(
+        repo,
+        commit_oid=commit_oid,
+        materials=genuine_materials,
+        h_hex=h_hex,
+        proof_id=genuine_pid,
+        block_height=800000,
+    )
+    local_records_oid = resolve_ref(repo, RECORDS_REF)
+    assert local_records_oid is not None
+
+    # 2. Prepare a forked receipt with a valid block 850000 branch + forged block 1 branch.
+    forked_sig = sign_digest(digest_h1, ssh_ed25519_key)
+    forked_signed = digest_h1 + forked_sig
+    forked_ots = make_fake_ots_proof(
+        forked_signed, block_height=850000, extra_heights=(1,), include_pending=True
+    )
+    forked_materials = ProofMaterials(digest_h1, author_pub, forked_sig, forked_ots)
+    forked_pid = compute_proof_id(forked_materials)
+    assert forked_pid != genuine_pid
+
+    # Build a fake `ots` executable that serves `upgrade`, `info`, and `verify` for real CliOtsBackend.
+    forked_ots_file = tmp_path / "forked_upgraded.ots"
+    forked_ots_file.write_bytes(forked_ots)
+
+    genuine_info_text = _info_stdout(digest_h1 + genuine_sig, 800000).decode("utf-8")
+    forked_info_text = _info_stdout(forked_signed, 850000, 1, include_pending=True).decode("utf-8")
+    fake_ots_bin = tmp_path / "fake-ots"
+    fake_ots_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        f"GENUINE_OTS = {genuine_ots!r}\n"
+        f"FORKED_OTS = {forked_ots!r}\n"
+        f"GENUINE_INFO = {genuine_info_text!r}\n"
+        f"FORKED_INFO = {forked_info_text!r}\n"
+        "args = [a for a in sys.argv[1:] if a != '--no-default-whitelist']\n"
+        "sub = args[0]\n"
+        "if sub == 'upgrade':\n"
+        f"    pathlib.Path(args[1]).write_bytes(pathlib.Path({str(forked_ots_file)!r}).read_bytes())\n"
+        "    sys.exit(0)\n"
+        "if sub == 'info':\n"
+        "    data = pathlib.Path(args[1]).read_bytes()\n"
+        "    if data == GENUINE_OTS:\n"
+        "        sys.stdout.write(GENUINE_INFO)\n"
+        "        sys.exit(0)\n"
+        "    if data == FORKED_OTS:\n"
+        "        sys.stdout.write(FORKED_INFO)\n"
+        "        sys.exit(0)\n"
+        "    sys.stderr.write('unknown ots file\\n')\n"
+        "    sys.exit(1)\n"
+        "if sub == 'verify':\n"
+        "    ots_path = args[-1]\n"
+        "    data = pathlib.Path(ots_path).read_bytes()\n"
+        "    if data == GENUINE_OTS:\n"
+        "        sys.stderr.write('Success! Bitcoin block 800000 attests existence as of 2023-07-24\\n')\n"
+        "        sys.exit(0)\n"
+        "    if data == FORKED_OTS:\n"
+        "        sys.stderr.write('Success! Bitcoin block 850000 attests existence as of 2024-07-01\\n')\n"
+        "        sys.stderr.write('Failed! BitcoinBlockHeaderAttestation(1)\\n')\n"
+        "        sys.exit(0)\n"
+        "    sys.stderr.write('unknown ots file\\n')\n"
+        "    sys.exit(1)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_ots_bin.chmod(fake_ots_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    git(tmp_git_repo, "config", "--local", "fossils.otsBin", str(fake_ots_bin))
+
+    # 3. Stage a pending request that upgrades to the forked receipt, and run `fossils stamp --update`.
+    req_id = f"{h_hex[:16]}-forked01"
+    pending_dir = repo.common_dir / "fossils" / "pending" / req_id
+    pending_dir.mkdir(parents=True, exist_ok=True)
+    (pending_dir / "meta.json").write_text(
+        json.dumps({"request_id": req_id, "commit_oid": commit_oid, "digest_hex": h_hex}),
+        encoding="utf-8",
+    )
+    (pending_dir / "digest.h1").write_bytes(digest_h1)
+    (pending_dir / "author.pub").write_bytes(author_pub)
+    (pending_dir / "work.sig").write_bytes(forked_sig)
+    (pending_dir / "signed.ots").write_bytes(make_pending_ots_proof(forked_signed))
+
+    monkeypatch.chdir(tmp_git_repo)
+    assert main(["stamp", "--update"]) == 0
+    stamp_out = capsys.readouterr().out
+    assert "unverified Bitcoin block attestation" in stamp_out
+    assert "admitted:" not in stamp_out
+    # Records ref must not have advanced with the poisoned proof.
+    assert resolve_ref(repo, RECORDS_REF) == local_records_oid
+
+    # 4. `merge_records_commits(..., strict_ots=True)` must also reject a remote records commit with the fork.
+    snap_oid = normalize_snapshot_tree(repo, commit_oid)
+    poisoned_rmap = RecordsMap(
+        snapshots={h_hex: snap_oid},
+        proofs={
+            h_hex: {
+                genuine_pid: write_proof_tree(repo, genuine_materials),
+                forked_pid: write_proof_tree(repo, forked_materials),
+            }
+        },
+    )
+    remote_records_oid = commit_tree(
+        repo,
+        _build_records_tree(repo, poisoned_rmap),
+        [local_records_oid],
+        "remote: poisoned forked proof",
+    )
+    with pytest.raises(VerificationError, match="unverified Bitcoin block attestation.*1"):
+        merge_records_commits(
+            repo,
+            local_records_oid,
+            remote_records_oid,
+            trusted_fps=trusted_fps,
+            ots_backend=CliOtsBackend(str(fake_ots_bin)),
+            strict_ots=True,
+        )
+
+    # 5. `fossils export HEAD` selects the genuine block 800000 proof and reports `block 800000`.
+    export_dir = tmp_path / "exported"
+    assert main(["export", "HEAD", str(export_dir)]) == 0
+    export_out = capsys.readouterr().out
+    assert f"proof {genuine_pid}" in export_out
+    assert "block 800000" in export_out
 
 
 def test_cli_ots_backend_stamp_and_upgrade(monkeypatch: pytest.MonkeyPatch) -> None:

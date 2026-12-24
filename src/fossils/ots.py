@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -79,6 +80,33 @@ class CliOtsBackend:
         except subprocess.TimeoutExpired as exc:
             raise FossilsError(f"ots {' '.join(args)} timed out") from exc
 
+    def _inspect_info_path(
+        self,
+        ots_path: Path,
+        *,
+        cwd: Path,
+        expected_signed_sha256: bytes | None = None,
+    ) -> list[int]:
+        """Run offline `ots info` on `ots_path` and return all declared Bitcoin block heights."""
+        proc = self._run_ots(["info", str(ots_path)], cwd=cwd)
+        stdout = proc.stdout.decode("utf-8", errors="replace")
+        stderr = proc.stderr.decode("utf-8", errors="replace")
+        if proc.returncode != 0:
+            detail = (stderr or stdout).strip()
+            raise VerificationError(f"ots info failed (exit {proc.returncode}): {detail}")
+
+        hash_match = _INFO_SHA256_RE.search(stdout)
+        if hash_match is None:
+            raise VerificationError("OTS proof does not use SHA-256 file hash")
+
+        if (
+            expected_signed_sha256 is not None
+            and hash_match.group(1) != expected_signed_sha256.hex()
+        ):
+            raise VerificationError("OTS root digest does not match SHA-256 of signed bytes")
+
+        return [int(h) for h in _INFO_BTC_RE.findall(stdout)]
+
     def inspect_structure(
         self,
         ots_bytes: bytes,
@@ -97,25 +125,12 @@ class CliOtsBackend:
             tmp_path = Path(tmpdir)
             ots_path = tmp_path / "proof.ots"
             ots_path.write_bytes(ots_bytes)
-            proc = self._run_ots(["info", str(ots_path)], cwd=tmp_path)
+            heights = self._inspect_info_path(
+                ots_path,
+                cwd=tmp_path,
+                expected_signed_sha256=expected_signed_sha256,
+            )
 
-        stdout = proc.stdout.decode("utf-8", errors="replace")
-        stderr = proc.stderr.decode("utf-8", errors="replace")
-        if proc.returncode != 0:
-            detail = (stderr or stdout).strip()
-            raise VerificationError(f"ots info failed (exit {proc.returncode}): {detail}")
-
-        hash_match = _INFO_SHA256_RE.search(stdout)
-        if hash_match is None:
-            raise VerificationError("OTS proof does not use SHA-256 file hash")
-
-        if (
-            expected_signed_sha256 is not None
-            and hash_match.group(1) != expected_signed_sha256.hex()
-        ):
-            raise VerificationError("OTS root digest does not match SHA-256 of signed bytes")
-
-        heights = [int(h) for h in _INFO_BTC_RE.findall(stdout)]
         if not heights:
             raise PendingOtsError("OTS proof contains no complete Bitcoin block attestation")
 
@@ -178,27 +193,47 @@ class CliOtsBackend:
                 env=env,
             )
 
-        combined = (
-            proc.stdout.decode("utf-8", errors="replace")
-            + "\n"
-            + proc.stderr.decode("utf-8", errors="replace")
-        )
-        if proc.returncode != 0:
-            if "Pending confirmation" in combined:
-                raise PendingOtsError("OTS proof is still pending Bitcoin confirmation")
-            raise VerificationError(
-                f"ots verify failed (exit {proc.returncode}): {combined.strip()}"
+            combined = (
+                proc.stdout.decode("utf-8", errors="replace")
+                + "\n"
+                + proc.stderr.decode("utf-8", errors="replace")
+            )
+            if proc.returncode != 0:
+                if "Pending confirmation" in combined:
+                    raise PendingOtsError("OTS proof is still pending Bitcoin confirmation")
+                raise VerificationError(
+                    f"ots verify failed (exit {proc.returncode}): {combined.strip()}"
+                )
+
+            matches = _VERIFY_BTC_RE.findall(combined)
+            if not matches:
+                if "Pending confirmation" in combined:
+                    raise PendingOtsError("OTS proof is still pending Bitcoin confirmation")
+                raise VerificationError(
+                    "ots verify did not report a confirmed Bitcoin block attestation: "
+                    f"{combined.strip()}"
+                )
+
+            verified_heights = {int(height) for height in matches}
+            info_heights = self._inspect_info_path(
+                ots_path,
+                cwd=tmp_path,
+                expected_signed_sha256=hashlib.sha256(signed_bytes).digest(),
             )
 
-        matches = _VERIFY_BTC_RE.findall(combined)
-        if not matches:
-            if "Pending confirmation" in combined:
-                raise PendingOtsError("OTS proof is still pending Bitcoin confirmation")
+        if not info_heights:
             raise VerificationError(
-                "ots verify did not report a confirmed Bitcoin block attestation: "
-                f"{combined.strip()}"
+                "ots info did not report any Bitcoin block attestation"
             )
-        min_height = min(int(height) for height in matches)
+        unverified_heights = sorted(set(info_heights) - verified_heights)
+        if unverified_heights:
+            heights_str = ", ".join(str(height) for height in unverified_heights)
+            raise VerificationError(
+                "OTS proof contains unverified Bitcoin block attestation(s): "
+                f"{heights_str}"
+            )
+
+        min_height = min(verified_heights)
         if min_height <= 0:
             raise VerificationError(f"invalid Bitcoin block height in OTS verify: {min_height}")
         return OtsResult(block_height=min_height)
