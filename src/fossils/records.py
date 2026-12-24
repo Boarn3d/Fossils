@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
 from fossils.dirhash import digest_hex, hash_tree
@@ -159,9 +160,20 @@ def verify_proof_materials(
     trusted_fps: frozenset[str] | None,
     ots_backend: OtsBackend,
     strict_ots: bool,
+    expected_h: str | None = None,
+    expected_pid: str | None = None,
 ) -> tuple[str, str, int]:
     """Verify digest, public key format/trust, OpenSSH signature, and OTS attestation."""
     h_hex = validate_digest_h1(materials.digest_h1)
+    if expected_h is not None and h_hex != expected_h:
+        raise VerificationError(
+            f"proof digest {h_hex} does not match directory key {expected_h}"
+        )
+    proof_id = compute_proof_id(materials)
+    if expected_pid is not None and proof_id != expected_pid:
+        raise VerificationError(
+            f"proof-id {proof_id} does not match directory name {expected_pid}"
+        )
     if materials.author_pub != normalize_public_key(materials.author_pub):
         raise VerificationError("author.pub must be strictly normalized without comments")
 
@@ -181,7 +193,7 @@ def verify_proof_materials(
             expected_signed_sha256=expected_sha256,
         )
 
-    return h_hex, compute_proof_id(materials), ots_result.block_height
+    return h_hex, proof_id, ots_result.block_height
 
 
 def _expect_single_dir(entries: list[TreeEntry], expected_name: bytes, context: str) -> str:
@@ -292,13 +304,35 @@ def load_proofs_subtree(repo: Repo, proofs_tree_oid: str) -> dict[str, dict[str,
 def read_proofs_subtree_batch(
     repo: Repo,
     proofs_tree_oid: str,
+    *,
+    only_keys: AbstractSet[tuple[str, str]] | None = None,
 ) -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], ProofMaterials]]:
-    """Read all proof trees + 4-file materials under `proofs/` in 2 Git subprocesses total."""
+    """Read proof trees + 4-file materials under `proofs/` in 2 Git subprocesses total."""
     proofs, blob_oids = _scan_proofs_subtree(repo, proofs_tree_oid)
+    if only_keys is not None:
+        missing = sorted(key for key in only_keys if key not in blob_oids)
+        if missing:
+            h_hex, pid = missing[0]
+            raise VerificationError(
+                f"requested proof missing from proofs/ subtree: proofs/h1/{h_hex}/{pid}/"
+            )
+        selected_keys = [
+            (h_hex, pid)
+            for h_hex, pid_map in proofs.items()
+            for pid in pid_map
+            if (h_hex, pid) in only_keys
+        ]
+    else:
+        selected_keys = [
+            (h_hex, pid)
+            for h_hex, pid_map in proofs.items()
+            for pid in pid_map
+        ]
+
     max_sizes: dict[str, int] = {}
     all_oids: list[str] = []
-    for files_map in blob_oids.values():
-        for fname, oid in files_map.items():
+    for key in selected_keys:
+        for fname, oid in blob_oids[key].items():
             all_oids.append(oid)
             cap = _PROOF_MAX_SIZES_BYTES[fname]
             prev = max_sizes.get(oid)
@@ -307,16 +341,15 @@ def read_proofs_subtree_batch(
     raw_blobs = repo.read_blobs_batch(all_oids, max_sizes=max_sizes)
     tree_oids: dict[tuple[str, str], str] = {}
     materials: dict[tuple[str, str], ProofMaterials] = {}
-    for h_hex, pid_map in proofs.items():
-        for pid, ptree_oid in pid_map.items():
-            fmap = blob_oids[(h_hex, pid)]
-            tree_oids[(h_hex, pid)] = ptree_oid
-            materials[(h_hex, pid)] = ProofMaterials(
-                digest_h1=raw_blobs[fmap[b"digest.h1"]],
-                author_pub=raw_blobs[fmap[b"author.pub"]],
-                work_sig=raw_blobs[fmap[b"work.sig"]],
-                signed_ots=raw_blobs[fmap[b"signed.ots"]],
-            )
+    for h_hex, pid in selected_keys:
+        fmap = blob_oids[(h_hex, pid)]
+        tree_oids[(h_hex, pid)] = proofs[h_hex][pid]
+        materials[(h_hex, pid)] = ProofMaterials(
+            digest_h1=raw_blobs[fmap[b"digest.h1"]],
+            author_pub=raw_blobs[fmap[b"author.pub"]],
+            work_sig=raw_blobs[fmap[b"work.sig"]],
+            signed_ots=raw_blobs[fmap[b"signed.ots"]],
+        )
     return tree_oids, materials
 
 
@@ -446,20 +479,14 @@ def verify_proof_tree_entry(
 ) -> tuple[ProofMaterials, int]:
     """Read, verify, and check path-key integrity for a single proof tree entry."""
     materials = read_proof_tree(repo, proof_tree_oid)
-    verified_h, computed_pid, block_height = verify_proof_materials(
+    _, _, block_height = verify_proof_materials(
         materials,
         trusted_fps=trusted_fps,
         ots_backend=ots_backend,
         strict_ots=strict_ots,
+        expected_h=expected_h,
+        expected_pid=expected_pid,
     )
-    if verified_h != expected_h:
-        raise VerificationError(
-            f"proof digest {verified_h} does not match directory key {expected_h}"
-        )
-    if computed_pid != expected_pid:
-        raise VerificationError(
-            f"proof-id {computed_pid} does not match directory name {expected_pid}"
-        )
     return materials, block_height
 
 
@@ -573,16 +600,26 @@ def validate_records_tree(
     for h_hex, snap_oid in sorted(rmap.snapshots.items()):
         validate_normalized_snapshot(repo, snap_oid, h_hex)
 
-    for h_hex, pid_map in sorted(rmap.proofs.items()):
-        for pid, proof_tree_oid in sorted(pid_map.items()):
-            verify_proof_tree_entry(
-                repo,
-                proof_tree_oid,
-                h_hex,
-                pid,
+    if rmap.proofs:
+        proofs_tree = repo.resolve_ref(f"{tree_oid}:proofs")
+        if proofs_tree is None:
+            raise VerificationError("missing proofs/ subtree in records tree")
+        _, materials_by_key = read_proofs_subtree_batch(repo, proofs_tree)
+        expected_keys = {
+            (h_hex, pid)
+            for h_hex, pid_map in rmap.proofs.items()
+            for pid in pid_map
+        }
+        if set(materials_by_key) != expected_keys:
+            raise VerificationError("proofs/ subtree key set mismatch during records validation")
+        for h_hex, pid in sorted(expected_keys):
+            verify_proof_materials(
+                materials_by_key[(h_hex, pid)],
                 trusted_fps=trusted_fps,
                 ots_backend=backend,
                 strict_ots=strict_ots,
+                expected_h=h_hex,
+                expected_pid=pid,
             )
     return rmap
 
@@ -681,9 +718,9 @@ def merge_records_commits(
         if h_hex not in l_map.snapshots
     ]
     new_proofs = [
-        (h_hex, pid, proof_tree_oid)
+        (h_hex, pid)
         for h_hex, pid_map in sorted(r_map.proofs.items())
-        for pid, proof_tree_oid in sorted(pid_map.items())
+        for pid in sorted(pid_map)
         if pid not in l_map.proofs.get(h_hex, {})
     ]
 
@@ -691,16 +728,24 @@ def merge_records_commits(
         backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(ots_bin)
         for h_hex, snap_oid in new_snapshots:
             validate_normalized_snapshot(repo, snap_oid, h_hex)
-        for h_hex, pid, proof_tree_oid in new_proofs:
-            verify_proof_tree_entry(
+        if new_proofs:
+            proofs_tree = repo.resolve_ref(f"{remote_commit}:proofs")
+            if proofs_tree is None:
+                raise VerificationError("missing proofs/ subtree in remote records commit")
+            _, materials_by_key = read_proofs_subtree_batch(
                 repo,
-                proof_tree_oid,
-                h_hex,
-                pid,
-                trusted_fps=trusted_fps,
-                ots_backend=backend,
-                strict_ots=strict_ots,
+                proofs_tree,
+                only_keys=frozenset(new_proofs),
             )
+            for h_hex, pid in new_proofs:
+                verify_proof_materials(
+                    materials_by_key[(h_hex, pid)],
+                    trusted_fps=trusted_fps,
+                    ots_backend=backend,
+                    strict_ots=strict_ots,
+                    expected_h=h_hex,
+                    expected_pid=pid,
+                )
 
     if remote_is_ff:
         return remote_commit

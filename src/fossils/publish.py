@@ -25,12 +25,11 @@ from fossils.records import (
     build_proofs_subtree,
     compute_proof_id,
     load_hash_proofs,
-    load_proofs_subtree,
     parse_version_selector,
     read_proofs_subtree_batch,
     select_earliest_proof,
     validate_digest_h1,
-    verify_proof_tree_entry,
+    verify_proof_materials,
     write_proof_tree,
 )
 from fossils.signing import trusted_fingerprint_set
@@ -141,22 +140,21 @@ def _select_and_verify_proofs(
         proofs_tree = repo.resolve_ref(f"{records_oid}:proofs")
         if proofs_tree is None:
             raise VerificationError("no formal proofs found in refs/fossils/records")
-        all_proofs = load_proofs_subtree(repo, proofs_tree)
-        if not all_proofs:
+        _, materials_by_key = read_proofs_subtree_batch(repo, proofs_tree)
+        if not materials_by_key:
             raise VerificationError("no formal proofs found in refs/fossils/records")
         selected: dict[tuple[str, str], ProofMaterials] = {}
-        for h_hex, pid_map in sorted(all_proofs.items()):
-            for pid, ptree_oid in sorted(pid_map.items()):
-                materials, _ = verify_proof_tree_entry(
-                    repo,
-                    ptree_oid,
-                    h_hex,
-                    pid,
-                    trusted_fps=trusted_fps,
-                    ots_backend=backend,
-                    strict_ots=True,
-                )
-                selected[(h_hex, pid)] = materials
+        for h_hex, pid in sorted(materials_by_key):
+            materials = materials_by_key[(h_hex, pid)]
+            verify_proof_materials(
+                materials,
+                trusted_fps=trusted_fps,
+                ots_backend=backend,
+                strict_ots=True,
+                expected_h=h_hex,
+                expected_pid=pid,
+            )
+            selected[(h_hex, pid)] = materials
         return selected
 
     assert version is not None

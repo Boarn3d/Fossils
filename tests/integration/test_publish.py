@@ -624,3 +624,88 @@ def test_single_version_publish_rejects_stray_file_under_proofs_hash_dir(
             branch="proofs",
             ots_backend=backend,
         )
+
+
+def test_publish_all_multi_proof_ignores_snapshots_and_rejects_tampered_local_proof(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`publish --all` verifies all proofs via `proofs/` only and rejects tampered local proofs."""
+    backend = FakeOtsBackend(confirmed=True)
+    dev = _init_repo(tmp_path / "dev")
+    _git(dev, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+
+    c1 = _commit_file(dev, "doc.md", b"v1\n", "c1")
+    c2 = _commit_file(dev, "doc.md", b"v2\n", "c2")
+    h1, pid1 = _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=896001)
+    h2, pid2 = _admit_commit(dev, c2, ssh_ed25519_key, backend, block_height=896002)
+
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+
+    orig_resolve = Repo.resolve_ref
+    touched_specs: list[str] = []
+
+    def _spy_resolve(self: Repo, ref: str) -> str | None:
+        touched_specs.append(ref)
+        return orig_resolve(self, ref)
+
+    monkeypatch.setattr(Repo, "resolve_ref", _spy_resolve)
+    res = publish_proofs(
+        repo,
+        cfg,
+        publish_all=True,
+        remote=str(bare_git_repo),
+        branch="proofs",
+        ots_backend=backend,
+    )
+    monkeypatch.setattr(Repo, "resolve_ref", orig_resolve)
+
+    assert set(res.published_paths) == {f"proofs/h1/{h1}/{pid1}/", f"proofs/h1/{h2}/{pid2}/"}
+    assert not any("snapshots" in spec for spec in touched_specs)
+
+    # Tamper one local proof file under refs/fossils/records -> publish --all must fail closed.
+    rec_oid = repo.resolve_ref(RECORDS_REF)
+    assert rec_oid is not None
+    p2_tree = repo.resolve_ref(f"{rec_oid}:proofs/h1/{h2}/{pid2}")
+    assert p2_tree is not None
+    bad_sig = repo.hash_object_write(b"tampered-signature")
+    bad_p2_tree = repo.mktree(
+        [
+            TreeEntry("100644", "blob", bad_sig, b"work.sig") if e.path == b"work.sig" else e
+            for e in repo.ls_tree(p2_tree)
+        ]
+    )
+    h1_tree = repo.resolve_ref(f"{rec_oid}:proofs/h1/{h1}")
+    assert h1_tree is not None
+    bad_h2_tree = repo.mktree([TreeEntry("040000", "tree", bad_p2_tree, pid2.encode("ascii"))])
+    bad_h1_tree = repo.mktree(
+        [
+            TreeEntry("040000", "tree", h1_tree if h == h1 else bad_h2_tree, h.encode("ascii"))
+            for h in sorted((h1, h2))
+        ]
+    )
+    bad_proofs_tree = repo.mktree([TreeEntry("040000", "tree", bad_h1_tree, b"h1")])
+    snaps_tree = repo.resolve_ref(f"{rec_oid}:snapshots")
+    assert snaps_tree is not None
+    bad_root = repo.mktree(
+        [
+            TreeEntry("040000", "tree", bad_proofs_tree, b"proofs"),
+            TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
+        ]
+    )
+    bad_commit = repo.commit_tree(bad_root, [rec_oid], "tamper local proof")
+    repo.update_refs_atomic([(RECORDS_REF, bad_commit, rec_oid)])
+
+    with pytest.raises(VerificationError, match="proof-id"):
+        publish_proofs(
+            repo,
+            cfg,
+            publish_all=True,
+            remote=str(bare_git_repo),
+            branch="proofs",
+            ots_backend=backend,
+        )
+
