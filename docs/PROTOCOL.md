@@ -233,6 +233,15 @@ RECORDS_REF="refs/fossils/records"
 
 Every exported folder (`fossils export`) and every published branch (`fossils publish`) includes a self-contained `VERIFY.md` with exact commands to verify `digest.h1`, `work.sig`, `signed.ots`, and `work/` using only `python3`, `ssh-keygen`, and `ots`.
 
+### 4.3 Automated Consistency Checks & Recovery Drills (`fossils fsck`)
+
+`fossils fsck` runs read-only checks without modifying local refs, working tree files, `.git/fossils/outer_cache.git`, or remote branches:
+
+- **`--local`**: Rejects shallow clones and Git LFS pointers in `work_branch`, runs `git fsck --full`, verifies every snapshot and proof in `refs/fossils/records`, and inspects `.git/fossils/pending/` for corruption.
+- **`--remote`**: Fetches `<remoteBranch>` into a fresh isolated temporary outer repo (bypassing local cache), decrypts and replays `base.age` and every `delta/*.age` into a fresh empty inner repo matching the bundle's object format, runs `git fsck --full` and LFS checks, and verifies the recovered `refs/fossils/records`.
+- **`--publish`**: Fetches the public proofs branch into an isolated temporary repo, runs `git fsck --full`, enforces the exact `{README.md, VERIFY.md, proofs/}` zero-leakage layout, and verifies every published proof.
+- **Strict by default**: Without `--offline`, all proof checks require strict on-chain Bitcoin OTS verification and fail loudly if the verification node is unavailable. Passing `--offline` explicitly switches OTS checks to offline header/root-hash/structure inspection and reports that Bitcoin verification was skipped.
+
 ---
 
 ## 5. Security Boundaries

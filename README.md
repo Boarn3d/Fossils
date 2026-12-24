@@ -124,6 +124,7 @@ For multi-device signing keys, append extra fingerprints to `[keys].trusted_fing
 | `fossils publish <version> [--remote <r>] [--branch <b>]`<br>`fossils publish --all [--remote <r>] [--branch <b>]` | Strictly verify and publish formal proofs to an independent public Git branch |
 | `fossils export <version> <dir>` | Offline-verify and export `work/`, `proof/`, and standalone `VERIFY.md` |
 | `fossils verify <proof_dir> [<work_dir> \| --work <work_dir>]` | Independently verify a proof directory (and optionally match a `work/` directory's Go `dirhash`) |
+| `fossils fsck [--local] [--remote] [--publish] [--offline]` | Read-only consistency check and disaster-recovery drill (checks all configured scopes by default; strict Bitcoin OTS verification unless `--offline` is passed) |
 
 `<version>` accepts a Git commit revision or `h1:<base64>`.
 

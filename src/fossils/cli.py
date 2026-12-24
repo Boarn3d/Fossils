@@ -14,6 +14,7 @@ from pathlib import Path
 from fossils import __version__
 from fossils.config import Config, annotate_blank_config
 from fossils.export import export_proof, verify_proof_dir
+from fossils.fsck import format_fsck, run_fsck
 from fossils.git import ConfigError, FossilsError, Repo, redact_url
 from fossils.ots import CliOtsBackend
 from fossils.publish import publish_proofs
@@ -116,6 +117,31 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_p.add_argument("proof_dir", help="Directory containing the 4 proof files")
     verify_p.add_argument("work_dir", nargs="?", default=None, help="Optional work directory")
     verify_p.add_argument("--work", dest="work_opt", default=None, help="Optional work directory")
+
+    fsck_p = subparsers.add_parser(
+        "fsck",
+        help="Read-only consistency check of local proofs, encrypted remote drill, and public proofs.",
+    )
+    fsck_p.add_argument(
+        "--local",
+        action="store_true",
+        help="Check local repository integrity, formal records, and pending receipts.",
+    )
+    fsck_p.add_argument(
+        "--remote",
+        action="store_true",
+        help="Run a zero-trust isolated decryption and full-replay drill of the encrypted remote.",
+    )
+    fsck_p.add_argument(
+        "--publish",
+        action="store_true",
+        help="Audit the public proofs branch layout, zero-leakage boundary, and proofs.",
+    )
+    fsck_p.add_argument(
+        "--offline",
+        action="store_true",
+        help="Skip Bitcoin node OTS verification (run offline OTS structure check instead).",
+    )
 
     return parser
 
@@ -400,6 +426,20 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_fsck(args: argparse.Namespace) -> int:
+    repo = Repo.open()
+    report = run_fsck(
+        repo,
+        Config.from_repo(repo),
+        check_local=args.local,
+        check_remote=args.remote,
+        check_publish=args.publish,
+        offline=args.offline,
+    )
+    print(format_fsck(report))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the Fossils CLI and return the process exit code."""
     parser = _build_parser()
@@ -431,6 +471,8 @@ def main(argv: list[str] | None = None) -> int:
                 return _cmd_export(args)
             case "verify":
                 return _cmd_verify(args)
+            case "fsck":
+                return _cmd_fsck(args)
     except FossilsError as err:
         print(f"error: {err}", file=sys.stderr)
         return err.exit_code

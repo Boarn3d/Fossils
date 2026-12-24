@@ -10,12 +10,13 @@ import contextlib
 import hashlib
 import re
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from fossils.age import decrypt_git_blobs_to_file, encrypt_stream_to_tree, ordered_part_items
 from fossils.config import Config
-from fossils.dirhash import LFS_POINTER_MAX_BYTES, is_git_lfs_pointer
+from fossils.dirhash import reject_git_lfs_pointers
 from fossils.git import (
     ConfigError,
     ConflictError,
@@ -71,6 +72,19 @@ class PullResult:
     work_status: str
     untrusted_fingerprints: tuple[str, ...] = ()
     deferred_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class RemoteReplaySummary:
+    """Summary of a zero-trust isolated replay of the encrypted sync remote."""
+
+    remote_url: str
+    remote_branch: str
+    outer_commit: str
+    delta_count: int
+    inner_object_format: str
+    work_oid: str
+    records_oid: str
 
 
 @dataclass(frozen=True)
@@ -256,22 +270,6 @@ def _store_encrypted_entry(outer_repo: Repo, pkg_path: Path) -> TreeEntry:
         ]
         return TreeEntry("040000", "tree", outer_repo.mktree(part_entries), name_b)
     raise FossilsError(f"missing generated ciphertext output: {pkg_path}")
-
-
-def _reject_git_lfs_pointers(repo: WorkRepo, rev_args: list[str]) -> None:
-    """Fail closed if any reachable blob in `rev_args` is a Git LFS v1 pointer."""
-    small_blobs = repo.list_small_blobs(rev_args, max_bytes=LFS_POINTER_MAX_BYTES)
-    if not small_blobs:
-        return
-    oids = [oid for oid, _ in small_blobs]
-    blobs = repo.read_blobs_batch(oids, max_sizes={oid: LFS_POINTER_MAX_BYTES for oid in oids})
-    for oid, path_b in small_blobs:
-        if is_git_lfs_pointer(blobs[oid]):
-            label = path_b.decode("utf-8", errors="replace") or oid
-            raise VerificationError(
-                f"Git LFS pointer detected in work history ({label!r}); "
-                "Fossils does not support external Git LFS objects"
-            )
 
 
 def _create_verified_encrypted_bundle(
@@ -553,7 +551,7 @@ def _epush_locked(
             assert local_records is not None
             pkg_name = "base.age"
             pkg_display = "base.age"
-            _reject_git_lfs_pointers(repo, [work_ref])
+            reject_git_lfs_pointers(repo, [work_ref])
             bundle_args = [work_ref, RECORDS_REF]
             expected_heads = {(local_work, work_ref), (local_records, RECORDS_REF)}
         else:
@@ -563,7 +561,7 @@ def _epush_locked(
             bundle_args = []
             expected_heads = set()
             if push_work:
-                _reject_git_lfs_pointers(repo, [work_ref, f"^{remote_work}"])
+                reject_git_lfs_pointers(repo, [work_ref, f"^{remote_work}"])
                 bundle_args.extend([work_ref, f"^{remote_work}"])
                 expected_heads.add((local_work, work_ref))
             if push_records:
@@ -885,3 +883,140 @@ def _epull_locked(
         untrusted_fingerprints=untrusted_fps,
         deferred_reason=deferred_reason,
     )
+
+
+def _detect_bundle_object_format(bundle_path: Path) -> str:
+    """Inspect a Git bundle's ASCII header to detect `sha256` vs `sha1` object format."""
+    with bundle_path.open("rb") as handle:
+        for _ in range(32):
+            line = handle.readline(256)
+            if not line:
+                break
+            stripped = line.rstrip(b"\r\n")
+            if not stripped:
+                break
+            if stripped == b"@object-format=sha256":
+                return "sha256"
+    return "sha1"
+
+
+@contextlib.contextmanager
+def open_replayed_remote(
+    repo: WorkRepo,
+    config: Config,
+    *,
+    remote: str | None = None,
+) -> Iterator[tuple[Repo, RemoteReplaySummary]]:
+    """Replay the encrypted remote from scratch inside isolated temp repos (zero local cache)."""
+    if not config.work_branch:
+        raise ConfigError("[sync].work_branch is not configured (edit .git/fossils/config.toml)")
+    target_remote = remote if remote is not None else config.remote
+    if not target_remote:
+        raise ConfigError("[sync].remote is not configured (edit .git/fossils/config.toml)")
+    if not config.remote_branch:
+        raise ConfigError("[sync].remote_branch is not configured (edit .git/fossils/config.toml)")
+    identity_paths = _resolve_identity_paths(repo, config.age_identities)
+
+    remote_url = repo.resolve_sync_remote_url(target_remote)
+    outer_head = ls_remote_head(remote_url, config.remote_branch)
+    if outer_head is None:
+        raise VerificationError(
+            f"encrypted remote branch {config.remote_branch!r} not found at "
+            f"{redact_url(target_remote)}"
+        )
+
+    outer_fmt = _oid_object_format(outer_head)
+    work_ref = f"refs/heads/{config.work_branch}"
+    allowed_refs = {work_ref, RECORDS_REF}
+
+    with (
+        Repo.temporary(object_format=outer_fmt) as outer_repo,
+        tempfile.TemporaryDirectory(prefix="fossils-fsck-remote-") as tmpdir,
+    ):
+        outer_ref = f"refs/fossils/outer/{config.remote_branch}"
+        outer_repo.fetch_ref(remote_url, f"+refs/heads/{config.remote_branch}:{outer_ref}", depth=1)
+        if outer_repo.resolve_ref(outer_ref) != outer_head:
+            raise ConflictError("remote encrypted branch moved during fsck fetch; retry")
+        if not _OuterCache._has_readable_head(outer_repo, outer_head):
+            raise VerificationError(
+                "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
+            )
+        layout = _parse_outer_layout(outer_repo, outer_head)
+
+        tmp_root = Path(tmpdir)
+        base_bundle = tmp_root / "pkg-0.bundle"
+        decrypt_git_blobs_to_file(
+            outer_repo,
+            _entry_blob_oids(outer_repo, layout.base, "base.age"),
+            base_bundle,
+            identities=identity_paths,
+            age_bin=config.age_bin,
+        )
+        inner_fmt = _detect_bundle_object_format(base_bundle)
+
+        with Repo.temporary(object_format=inner_fmt) as restored_repo:
+            replay_entries: list[tuple[str, TreeEntry | None, Path]] = [
+                ("base.age", None, base_bundle),
+                *(
+                    (f"delta/{e.path.decode('ascii')}", e, tmp_root / f"pkg-{idx}.bundle")
+                    for idx, e in enumerate(layout.deltas, start=1)
+                ),
+            ]
+            drill_work_ref = "refs/fossils/drill/work"
+            drill_records_ref = "refs/fossils/drill/records"
+            work_oid: str | None = None
+            records_oid: str | None = None
+
+            for label, entry, bundle_path in replay_entries:
+                if entry is not None:
+                    decrypt_git_blobs_to_file(
+                        outer_repo,
+                        _entry_blob_oids(outer_repo, entry, label),
+                        bundle_path,
+                        identities=identity_paths,
+                        age_bin=config.age_bin,
+                    )
+                restored_repo.bundle_verify(bundle_path)
+                heads = restored_repo.bundle_list_heads(bundle_path)
+                if not heads:
+                    raise VerificationError(f"empty bundle head list in {label}")
+                seen_refs: set[str] = set()
+                refspecs: list[str] = []
+                for oid, refname in heads:
+                    if refname not in allowed_refs or refname in seen_refs:
+                        raise VerificationError(
+                            f"unexpected or duplicate ref in bundle {label}: {refname!r}"
+                        )
+                    seen_refs.add(refname)
+                    if refname == work_ref:
+                        refspecs.append(f"+{work_ref}:{drill_work_ref}")
+                        work_oid = oid
+                    else:
+                        refspecs.append(f"+{RECORDS_REF}:{drill_records_ref}")
+                        records_oid = oid
+                restored_repo.bundle_fetch(bundle_path, refspecs)
+                bundle_path.unlink(missing_ok=True)
+
+            if work_oid is None or records_oid is None:
+                raise VerificationError("replayed bundles did not yield both work and records")
+            if (
+                restored_repo.resolve_commit(drill_work_ref) != work_oid
+                or restored_repo.resolve_commit(drill_records_ref) != records_oid
+            ):
+                raise VerificationError("replayed OIDs are not direct commit objects")
+
+            restored_repo.fsck_full()
+            reject_git_lfs_pointers(restored_repo, [work_oid])
+
+            yield (
+                restored_repo,
+                RemoteReplaySummary(
+                    remote_url=redact_url(remote_url),
+                    remote_branch=config.remote_branch,
+                    outer_commit=outer_head,
+                    delta_count=len(layout.deltas),
+                    inner_object_format=inner_fmt,
+                    work_oid=work_oid,
+                    records_oid=records_oid,
+                ),
+            )

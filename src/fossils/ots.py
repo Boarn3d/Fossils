@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -30,6 +31,15 @@ def _validate_ots_header(ots_bytes: bytes) -> None:
         _OTS_V1_SHA256_PREFIX
     ):
         raise VerificationError("OTS proof must use v1 SHA-256 header")
+
+
+def validate_ots_receipt_prefix(signed_bytes: bytes, ots_bytes: bytes) -> None:
+    """Validate OTS v1 SHA-256 header and root digest against `signed_bytes` (pure offline)."""
+    _validate_ots_header(ots_bytes)
+    prefix_len = len(_OTS_V1_SHA256_PREFIX)
+    embedded_root = ots_bytes[prefix_len : prefix_len + 32]
+    if embedded_root != hashlib.sha256(signed_bytes).digest():
+        raise VerificationError("OTS root digest does not match SHA-256 of signed bytes")
 
 
 def _read_bounded_ots(path: Path) -> bytes:

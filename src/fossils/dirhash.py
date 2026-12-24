@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import stat
+from collections.abc import Sequence
 from pathlib import Path
 from typing import IO
 
@@ -42,6 +43,22 @@ def is_git_lfs_pointer(data: bytes) -> bool:
         elif not _LFS_EXT_RE.fullmatch(line):
             return False
     return has_oid and has_size
+
+
+def reject_git_lfs_pointers(repo: Repo, rev_args: Sequence[str]) -> None:
+    """Fail closed if any reachable blob in `rev_args` is a Git LFS v1 pointer."""
+    small_blobs = repo.list_small_blobs(rev_args, max_bytes=LFS_POINTER_MAX_BYTES)
+    if not small_blobs:
+        return
+    oids = [oid for oid, _ in small_blobs]
+    blobs = repo.read_blobs_batch(oids, max_sizes={oid: LFS_POINTER_MAX_BYTES for oid in oids})
+    for oid, path_b in small_blobs:
+        if is_git_lfs_pointer(blobs[oid]):
+            label = path_b.decode("utf-8", errors="replace") or oid
+            raise VerificationError(
+                f"Git LFS pointer detected in work history ({label!r}); "
+                "Fossils does not support external Git LFS objects"
+            )
 
 
 def validate_path(raw_path: bytes, seen_casefold: set[str]) -> bytes:

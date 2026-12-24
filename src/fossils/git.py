@@ -645,6 +645,36 @@ class Repo:
             detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
             raise VerificationError(f"git fsck --full failed: {detail}")
 
+    def bundle_verify(self, bundle_path: Path) -> None:
+        """Verify a Git bundle's format and prerequisites against this repo."""
+        proc = self._git(["bundle", "verify", str(bundle_path.resolve())], check=False)
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise VerificationError(f"git bundle verify failed: {stderr}")
+
+    def bundle_list_heads(self, bundle_path: Path) -> list[tuple[str, str]]:
+        """Return `(oid, refname)` pairs advertised by a Git bundle."""
+        proc = self._git(["bundle", "list-heads", str(bundle_path.resolve())])
+        heads: list[tuple[str, str]] = []
+        for line in proc.stdout.splitlines():
+            if not line:
+                continue
+            try:
+                raw_oid, raw_ref = line.split(b" ", 1)
+            except ValueError as exc:
+                raise VerificationError(f"malformed bundle head line: {line!r}") from exc
+            try:
+                oid = raw_oid.decode("ascii")
+                refname = raw_ref.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise VerificationError(f"non-UTF-8 bundle head line: {line!r}") from exc
+            if not _OID_RE.fullmatch(oid):
+                raise VerificationError(f"invalid bundle head OID: {oid!r}")
+            if not refname:
+                raise VerificationError(f"empty bundle head refname in line: {line!r}")
+            heads.append((oid, refname))
+        return heads
+
     def bundle_fetch(self, bundle_path: Path, refspecs: Sequence[str]) -> None:
         """Fetch selected refspecs from a Git bundle without importing tags."""
         if refspecs:
@@ -708,36 +738,6 @@ class WorkRepo(Repo):
     def bundle_create(self, bundle_path: Path, args: Sequence[str]) -> None:
         """Create a Git bundle at `bundle_path` from revision/ref arguments."""
         self._git(["bundle", "create", str(bundle_path), *args])
-
-    def bundle_verify(self, bundle_path: Path) -> None:
-        """Verify a Git bundle's format and prerequisites against this repo."""
-        proc = self._git(["bundle", "verify", str(bundle_path.resolve())], check=False)
-        if proc.returncode != 0:
-            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise VerificationError(f"git bundle verify failed: {stderr}")
-
-    def bundle_list_heads(self, bundle_path: Path) -> list[tuple[str, str]]:
-        """Return `(oid, refname)` pairs advertised by a Git bundle."""
-        proc = self._git(["bundle", "list-heads", str(bundle_path.resolve())])
-        heads: list[tuple[str, str]] = []
-        for line in proc.stdout.splitlines():
-            if not line:
-                continue
-            try:
-                raw_oid, raw_ref = line.split(b" ", 1)
-            except ValueError as exc:
-                raise VerificationError(f"malformed bundle head line: {line!r}") from exc
-            try:
-                oid = raw_oid.decode("ascii")
-                refname = raw_ref.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise VerificationError(f"non-UTF-8 bundle head line: {line!r}") from exc
-            if not _OID_RE.fullmatch(oid):
-                raise VerificationError(f"invalid bundle head OID: {oid!r}")
-            if not refname:
-                raise VerificationError(f"empty bundle head refname in line: {line!r}")
-            heads.append((oid, refname))
-        return heads
 
     # -- Remote alias resolution --
 
