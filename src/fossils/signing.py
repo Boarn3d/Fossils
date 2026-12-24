@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
 import os
 import re
@@ -73,7 +72,7 @@ def _parse_ed25519_key(raw: bytes) -> tuple[bytes, bytes]:
 
     try:
         blob = base64.b64decode(key_b64, validate=True)
-    except (binascii.Error, ValueError) as exc:
+    except ValueError as exc:
         raise VerificationError("invalid OpenSSH public key: base64 decode failed") from exc
 
     if base64.b64encode(blob) != key_b64:

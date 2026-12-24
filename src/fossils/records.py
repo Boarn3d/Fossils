@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
 import re
 from dataclasses import dataclass
@@ -76,7 +75,7 @@ def validate_digest_h1(data: bytes) -> str:
     b64_part = data[3:-1]
     try:
         raw = base64.b64decode(b64_part, validate=True)
-    except (binascii.Error, ValueError) as exc:
+    except ValueError as exc:
         raise VerificationError("invalid digest.h1 base64 encoding") from exc
     if len(raw) != 32 or base64.b64encode(raw) != b64_part:
         raise VerificationError("invalid digest.h1 decoded length or non-canonical base64")

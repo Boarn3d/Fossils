@@ -124,7 +124,7 @@ def _advance_pending_item(
     request_id = req_dir.name
     try:
         meta, materials = _read_pending_dir(req_dir)
-    except (VerificationError, FossilsError, OSError) as exc:
+    except (FossilsError, OSError) as exc:
         return None, "", str(exc)
 
     pending_hex = meta.get("digest_hex", "")
@@ -166,7 +166,7 @@ def _advance_pending_item(
         return None, pending_hex, None
     except ConflictError:
         raise
-    except (VerificationError, FossilsError) as exc:
+    except FossilsError as exc:
         return None, pending_hex, str(exc)
 
     ref_oid = resolve_ref(repo, pending_ref)
