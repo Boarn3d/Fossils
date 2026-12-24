@@ -1112,3 +1112,96 @@ def test_recipient_and_key_rotation_require_full_push_for_independent_recovery(
         assert epull(Repo.open(fresh), Config.from_repo(Repo.open(fresh))).work_status == "checked_out"
         assert (fresh / "doc.md").read_bytes() == b"v4\n"
     assert rec_a != _rec_a2
+
+
+def test_epull_strict_raises_explicit_errors_and_recovers_after_fixing_conditions(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`epull --strict` raises VerificationError(3) for unverified records and ConflictError(4) for work."""
+    _, identity = age_keypair
+    author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    backend_ok = FakeOtsBackend(confirmed=True)
+    backend_offline = FakeOtsBackend(no_bitcoin_node=True)
+
+    dev_a = _init_device(tmp_path / "dev_a")
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    c1 = _commit_file(dev_a, "doc.md", b"v1\n", "c1")
+    _admit_commit(dev_a, c1, ssh_ed25519_key, backend_ok, block_height=860001)
+    repo_a = Repo.open(dev_a)
+    epush(repo_a, Config.from_repo(repo_a))
+
+    # 1. Missing trusted_fingerprints -> VerificationError (exit 3), while remote refs & work survive.
+    dev_b = _init_device(tmp_path / "dev_b")
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    repo_b = Repo.open(dev_b)
+    with pytest.raises(VerificationError, match="untrusted signing key") as exc_untrusted:
+        epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
+    assert exc_untrusted.value.exit_code == 3
+    assert repo_b.resolve_ref(REMOTE_RECORDS_REF) is not None
+    assert (dev_b / "doc.md").read_bytes() == b"v1\n"
+
+    # 2. Trusted key added, but OTS node unavailable -> VerificationError (exit 3) for deferred records.
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        trusted_fingerprints=[author_fp],
+    )
+    with pytest.raises(VerificationError, match="verification deferred") as exc_def:
+        epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_offline)
+    assert exc_def.value.exit_code == 3
+
+    # Once Bitcoin node is available, strict retry succeeds cleanly!
+    ok_res = epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
+    assert ok_res.records_status == "initialized"
+    assert ok_res.work_status == "synced"
+
+    # 3. Push v2 from A; dirty worktree on B -> ConflictError (exit 4) via Python API AND CLI!
+    _commit_file(dev_a, "doc.md", b"v2\n", "c2")
+    epush(repo_a, Config.from_repo(repo_a))
+    (dev_b / "dirty.txt").write_bytes(b"unsaved\n")
+
+    with pytest.raises(ConflictError, match="dirty_skipped") as exc_dirty:
+        epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
+    assert exc_dirty.value.exit_code == 4
+
+    monkeypatch.chdir(dev_b)
+    assert main(["epull", "--strict"]) == 4
+
+    # 4. Clean worktree, switch to another branch -> ConflictError (exit 4, branch_not_checked_out).
+    (dev_b / "dirty.txt").unlink()
+    _git(dev_b, "checkout", "-b", "other")
+    with pytest.raises(ConflictError, match="branch_not_checked_out") as exc_branch:
+        epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
+    assert exc_branch.value.exit_code == 4
+
+    # 5. Switch back to main and diverge -> ConflictError (exit 4, diverged).
+    _git(dev_b, "checkout", "main")
+    _commit_file(dev_b, "local.md", b"diverged\n", "div")
+    with pytest.raises(ConflictError, match="diverged") as exc_div:
+        epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
+    assert exc_div.value.exit_code == 4
+
+    # 6. Reset main to v1 and retry via CLI `fossils epull --strict` -> exit 0 and fast-forwards to v2!
+    _git(dev_b, "reset", "--hard", c1)
+    assert main(["epull", "--strict"]) == 0
+    assert (dev_b / "doc.md").read_bytes() == b"v2\n"

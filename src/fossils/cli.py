@@ -82,6 +82,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional remote name or URL (defaults to [sync].remote).",
     )
+    epull_p.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail with non-zero exit if records are unverified/deferred or work branch is not updated.",
+    )
 
     pub_p = subparsers.add_parser(
         "publish",
@@ -283,7 +288,7 @@ def _cmd_epush(args: argparse.Namespace) -> int:
 
 def _cmd_epull(args: argparse.Namespace) -> int:
     repo = Repo.open()
-    result = epull(repo, Config.from_repo(repo), remote=args.remote)
+    result = epull(repo, Config.from_repo(repo), remote=args.remote, strict=args.strict)
 
     dl_note = "skipped (remote unchanged)" if result.skipped_download else "updated"
     lines = [

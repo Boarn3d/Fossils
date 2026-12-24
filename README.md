@@ -120,7 +120,7 @@ For multi-device signing keys, append extra fingerprints to `[keys].trusted_fing
 | `fossils config [init \| edit \| path]` | Inspect/validate, initialize, edit, or print the path of `.git/fossils/config.toml` |
 | `fossils stamp [<commit>]` / `fossils stamp --update` | Upgrade and admit pending OTS receipts, and optionally create a new timestamp request (default `HEAD`) |
 | `fossils epush [--full [--force] \| --delta]` | Encrypt work + formal records Git bundles with `age` and push to the encrypted remote (fast-forward by default; `--full --force` replaces rewritten work history with lease check) |
-| `fossils epull [<remote>]` | Fetch, decrypt, verify, and merge work + formal records from the encrypted remote |
+| `fossils epull [--strict] [<remote>]` | Fetch, decrypt, verify, and merge work + formal records from the encrypted remote (with `--strict`, exit non-zero if records remain unverified/deferred or the work branch cannot be updated) |
 | `fossils publish <version> [--remote <r>] [--branch <b>]`<br>`fossils publish --all [--remote <r>] [--branch <b>]` | Strictly verify and publish formal proofs to an independent public Git branch |
 | `fossils export <version> <dir>` | Offline-verify and export `work/`, `proof/`, and standalone `VERIFY.md` |
 | `fossils verify <proof_dir> [<work_dir> \| --work <work_dir>]` | Independently verify a proof directory (and optionally match a `work/` directory's Go `dirhash`) |

@@ -132,6 +132,7 @@ The encrypted remote branch stores only `age`-encrypted Git bundles—no plainte
    - Record remote tracking refs (`refs/fossils/remote/work`, `refs/fossils/remote/records`).
    - Verify remote `refs/fossils/records` (G-Set monotonicity, normalized snapshots, Ed25519 signatures against trusted fingerprints, and strict Bitcoin OTS verification) before updating local `refs/fossils/records`. If keys are not yet trusted or OTS verification cannot run offline, work is still recovered while formal records remain deferred in `refs/fossils/remote/records`.
    - Fast-forward the local work branch only when checked out cleanly, passing `--no-overwrite-ignore` so ignored local files are never overwritten.
+   - By default, `epull` exits `0` after safely updating `refs/fossils/remote/*` even when formal records are `deferred`/`untrusted_pending` or the work branch is `dirty_skipped`/`diverged`/`branch_not_checked_out`; pass `--strict` in automation or recovery drills to fail explicitly with `VerificationError` (exit `3`) or `ConflictError` (exit `4`) unless both records verification and work-branch update succeed.
 
 ---
 

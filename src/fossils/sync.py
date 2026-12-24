@@ -676,6 +676,7 @@ def epull(
     config: Config,
     *,
     remote: str | None = None,
+    strict: bool = False,
     ots_backend: object | None = None,
 ) -> PullResult:
     """Download, decrypt, verify, and merge encrypted work + formal records from remote."""
@@ -696,6 +697,7 @@ def epull(
             target_remote=target_remote,
             remote_branch=config.remote_branch,
             identity_paths=identity_paths,
+            strict=strict,
             ots_backend=ots_backend,
         )
 
@@ -708,6 +710,7 @@ def _epull_locked(
     target_remote: str,
     remote_branch: str,
     identity_paths: list[str],
+    strict: bool,
     ots_backend: object | None,
 ) -> PullResult:
     remote_url = repo.resolve_sync_remote_url(target_remote)
@@ -856,6 +859,25 @@ def _epull_locked(
         repo, config, cur_remote_records, ots_backend=ots_backend  # type: ignore[arg-type]
     )
     work_status = _update_pulled_work(repo, work_branch, cur_remote_work)
+
+    if strict:
+        if records_status == "untrusted_pending":
+            fps = ", ".join(untrusted_fingerprints)
+            raise VerificationError(
+                f"strict epull failed: remote records contain untrusted signing key(s) ({fps}); "
+                f"work status={work_status}"
+            )
+        if records_status == "deferred":
+            reason = deferred_reason or "unknown reason"
+            raise VerificationError(
+                f"strict epull failed: remote records verification deferred ({reason}); "
+                f"work status={work_status}"
+            )
+        if work_status in ("diverged", "dirty_skipped", "branch_not_checked_out"):
+            raise ConflictError(
+                f"strict epull failed: working branch was not updated ({work_status}); "
+                f"records status={records_status}"
+            )
 
     return PullResult(
         outer_commit=outer_head,
