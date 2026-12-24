@@ -78,12 +78,7 @@ def export_proof(
 ) -> ExportResult:
     """Offline-verify a formal record and atomically export `work/`, `proof/`, and `VERIFY.md`."""
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(config.ots_bin)
-    trusted_fps = trusted_fingerprint_set(repo, config)
-    if not trusted_fps:
-        raise ConfigError(
-            "no trusted fingerprints configured (set fossils.signingKey or "
-            "fossils.trustedFingerprint)"
-        )
+    trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
 
     records_oid = resolve_ref(repo, RECORDS_REF)
     if records_oid is None:

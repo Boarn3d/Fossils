@@ -142,13 +142,23 @@ def derive_public_key(signing_key: Path) -> bytes:
     raise ConfigError(f"failed to derive public key from {signing_key}: {stderr}")
 
 
-def trusted_fingerprint_set(repo: Repo, config: Config) -> frozenset[str]:
+def trusted_fingerprint_set(
+    repo: Repo,
+    config: Config,
+    *,
+    require_non_empty: bool = False,
+) -> frozenset[str]:
     """Return the set of locally trusted author public key fingerprints."""
     trusted = set(config.trusted_fingerprints)
     if config.signing_key is not None:
         key_path = resolve_signing_key_path(repo, config.signing_key)
         author_pub = derive_public_key(key_path)
         trusted.add(public_key_fingerprint(author_pub))
+    if require_non_empty and not trusted:
+        raise ConfigError(
+            "no trusted fingerprints configured (set fossils.signingKey or "
+            "fossils.trustedFingerprint)"
+        )
     return frozenset(trusted)
 
 
