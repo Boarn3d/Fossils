@@ -25,12 +25,11 @@ from fossils.records import (
     build_proofs_subtree,
     compute_proof_id,
     load_hash_proofs,
-    load_proofs_subtree,
     parse_version_selector,
     read_proofs_subtree_batch,
     select_earliest_proof,
     validate_digest_h1,
-    verify_proof_tree_entry,
+    verify_proof_materials,
     write_proof_tree,
 )
 from fossils.signing import trusted_fingerprint_set
@@ -135,29 +134,38 @@ def _select_and_verify_proofs(
     publish_all: bool,
     trusted_fps: frozenset[str],
     backend: OtsBackend,
+    remote_proofs: dict[tuple[str, str], ProofMaterials],
 ) -> dict[tuple[str, str], ProofMaterials]:
     """Read ONLY `proofs/` from `records_oid` (never touching `snapshots/`) and strictly verify."""
     if publish_all:
         proofs_tree = repo.resolve_ref(f"{records_oid}:proofs")
         if proofs_tree is None:
             raise VerificationError("no formal proofs found in refs/fossils/records")
-        all_proofs = load_proofs_subtree(repo, proofs_tree)
-        if not all_proofs:
+        _, local_proofs = read_proofs_subtree_batch(repo, proofs_tree)
+        if not local_proofs:
             raise VerificationError("no formal proofs found in refs/fossils/records")
-        selected: dict[tuple[str, str], ProofMaterials] = {}
-        for h_hex, pid_map in sorted(all_proofs.items()):
-            for pid, ptree_oid in sorted(pid_map.items()):
-                materials, _ = verify_proof_tree_entry(
-                    repo,
-                    ptree_oid,
-                    h_hex,
-                    pid,
-                    trusted_fps=trusted_fps,
-                    ots_backend=backend,
-                    strict_ots=True,
+        for (h_hex, pid), materials in sorted(local_proofs.items()):
+            if (h_hex, pid) in remote_proofs:
+                if remote_proofs[(h_hex, pid)] != materials:
+                    raise VerificationError(
+                        f"immutable proof path conflict at proofs/h1/{h_hex}/{pid}/"
+                    )
+                continue
+            verified_h, computed_pid, _ = verify_proof_materials(
+                materials,
+                trusted_fps=trusted_fps,
+                ots_backend=backend,
+                strict_ots=True,
+            )
+            if verified_h != h_hex:
+                raise VerificationError(
+                    f"proof digest {verified_h} does not match directory key {h_hex}"
                 )
-                selected[(h_hex, pid)] = materials
-        return selected
+            if computed_pid != pid:
+                raise VerificationError(
+                    f"proof-id {computed_pid} does not match directory name {pid}"
+                )
+        return local_proofs
 
     assert version is not None
     h_hex = parse_version_selector(repo, version)
@@ -267,14 +275,6 @@ def publish_proofs(
         raise VerificationError("no formal records found in refs/fossils/records")
 
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(config.ots_bin)
-    selected = _select_and_verify_proofs(
-        repo,
-        records_oid,
-        version=version,
-        publish_all=publish_all,
-        trusted_fps=trusted_fps,
-        backend=backend,
-    )
 
     remote_head = ls_remote_head(target_url, target_branch)
     remote_fmt = detect_remote_object_format(target_url, remote_head)
@@ -295,6 +295,16 @@ def publish_proofs(
             remote_root_tree, remote_tree_oids, remote_proofs = _parse_public_tip(
                 pub_repo, remote_head
             )
+
+        selected = _select_and_verify_proofs(
+            repo,
+            records_oid,
+            version=version,
+            publish_all=publish_all,
+            trusted_fps=trusted_fps,
+            backend=backend,
+            remote_proofs=remote_proofs,
+        )
 
         merged_proofs = dict(remote_proofs)
         newly_added: list[str] = []
