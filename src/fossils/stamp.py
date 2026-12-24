@@ -21,16 +21,23 @@ from fossils.git import (
     VerificationError,
     WorkRepo,
 )
-from fossils.ots import CliOtsBackend, OtsBackend, PendingOtsError
+from fossils.ots import (
+    CliOtsBackend,
+    OtsBackend,
+    PendingOtsError,
+    validate_ots_receipt_prefix,
+)
 from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
     commit_admitted_proof,
     read_proof_dir,
+    validate_digest_h1,
     verify_proof_materials,
 )
 from fossils.signing import (
     derive_public_key,
+    normalize_public_key,
     resolve_signing_key_path,
     sign_digest,
     trusted_fingerprint_set,
@@ -69,6 +76,36 @@ def _iter_pending_dirs(repo: Repo) -> list[Path]:
 def list_pending_ids(repo: Repo) -> tuple[str, ...]:
     """Return sorted local pending request IDs (excluding temporary dot-prefixed directories)."""
     return tuple(child.name for child in _iter_pending_dirs(repo))
+
+
+def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:
+    """Read-only integrity check of local `.git/fossils/pending/` items."""
+    healthy = 0
+    errors: list[tuple[str, str]] = []
+    for req_dir in _iter_pending_dirs(repo):
+        req_id = req_dir.name
+        try:
+            meta, materials = _read_pending_dir(req_dir)
+            h_hex = validate_digest_h1(materials.digest_h1)
+            meta_hex = meta.get("digest_hex")
+            if meta_hex is not None and meta_hex != h_hex:
+                raise VerificationError(
+                    f"meta.json digest_hex {meta_hex} does not match digest.h1 {h_hex}"
+                )
+            if materials.author_pub != normalize_public_key(materials.author_pub):
+                raise VerificationError("author.pub must be strictly normalized without comments")
+            verify_signature(materials.digest_h1, materials.author_pub, materials.work_sig)
+            validate_ots_receipt_prefix(materials.signed_bytes, materials.signed_ots)
+            pending_ref = f"{PENDING_REF_PREFIX}{req_id}"
+            if (
+                repo.resolve_commit(pending_ref) is None
+                and repo.resolve_commit(meta.get("commit_oid", "")) is None
+            ):
+                raise VerificationError("anchored commit missing")
+            healthy += 1
+        except (FossilsError, OSError) as exc:
+            errors.append((req_id, str(exc)))
+    return healthy, tuple(errors)
 
 
 def _read_pending_dir(req_dir: Path) -> tuple[dict[str, str], ProofMaterials]:

@@ -61,12 +61,14 @@ def _run_age_pipeline(
 
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     feed_errors: list[BaseException] = []
+    broken_pipe = False
 
     def _run_feeder(dst: IO[bytes]) -> None:
+        nonlocal broken_pipe
         try:
             feed(dst)
         except BrokenPipeError:
-            pass
+            broken_pipe = True
         except BaseException as exc:
             feed_errors.append(exc)
         finally:
@@ -82,9 +84,13 @@ def _run_age_pipeline(
         stderr_bytes = proc.stderr.read()
         rc = proc.wait()
         feeder.join(timeout=5)
-        if rc != 0 or feed_errors:
+        if rc != 0 or feed_errors or broken_pipe:
             stderr = stderr_bytes.decode("utf-8", errors="replace").strip()
-            detail = stderr or (str(feed_errors[0]) if feed_errors else f"exit {rc}")
+            detail = (
+                stderr
+                or (str(feed_errors[0]) if feed_errors else None)
+                or ("input stream truncated before EOF" if broken_pipe else f"exit {rc}")
+            )
             raise error_cls(f"{error_prefix} (exit {rc}): {detail}")
     except BaseException:
         if proc.poll() is None:

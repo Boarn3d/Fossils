@@ -7,13 +7,16 @@ or read local `pending/`.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import re
 import tempfile
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from fossils.age import decrypt_git_blobs_to_file, encrypt_stream_to_tree, ordered_part_items
 from fossils.config import Config
+from fossils.dirhash import reject_git_lfs_pointers
 from fossils.git import (
     ConfigError,
     ConflictError,
@@ -32,6 +35,7 @@ REMOTE_WORK_REF = "refs/fossils/remote/work"
 REMOTE_RECORDS_REF = "refs/fossils/remote/records"
 SYNCED_HEAD_REF = "refs/fossils/synced/head"
 SYNCED_WORK_BRANCH_REF = "refs/fossils/synced/work-branch"
+SYNCED_RECIPIENTS_REF = "refs/fossils/synced/recipients"
 _TMP_WORK_REF = "refs/fossils/tmp/work"
 _TMP_RECORDS_REF = "refs/fossils/tmp/records"
 _DELTA_NAME_RE = re.compile(r"\A([0-9]{6})\.age\Z")
@@ -71,6 +75,19 @@ class PullResult:
 
 
 @dataclass(frozen=True)
+class RemoteReplaySummary:
+    """Summary of a zero-trust isolated replay of the encrypted sync remote."""
+
+    remote_url: str
+    remote_branch: str
+    outer_commit: str
+    delta_count: int
+    inner_object_format: str
+    work_oid: str
+    records_oid: str
+
+
+@dataclass(frozen=True)
 class _OuterLayout:
     """Validated outer encrypted tree (`base.age` + consecutive `delta/000001.age`..)."""
 
@@ -103,11 +120,11 @@ class _OuterCache:
             return None
         return self.open(object_format=object_format).resolve_ref(SYNCED_HEAD_REF)
 
-    def synced_work_branch(self, *, object_format: str | None = None) -> str | None:
+    def _read_small_ref_text(self, ref: str, *, object_format: str | None = None) -> str | None:
         if not (self.path / "HEAD").is_file():
             return None
         outer = self.open(object_format=object_format)
-        oid = outer.resolve_ref(SYNCED_WORK_BRANCH_REF)
+        oid = outer.resolve_ref(ref)
         if oid is None:
             return None
         try:
@@ -115,6 +132,12 @@ class _OuterCache:
             return data.decode("utf-8").strip() or None
         except (FossilsError, UnicodeDecodeError):
             return None
+
+    def synced_work_branch(self, *, object_format: str | None = None) -> str | None:
+        return self._read_small_ref_text(SYNCED_WORK_BRANCH_REF, object_format=object_format)
+
+    def synced_recipients(self, *, object_format: str | None = None) -> str | None:
+        return self._read_small_ref_text(SYNCED_RECIPIENTS_REF, object_format=object_format)
 
     @staticmethod
     def _has_readable_head(outer: Repo, commit_oid: str) -> bool:
@@ -129,7 +152,7 @@ class _OuterCache:
         return outer.objects_exist([e.oid for e in entries])
 
     def fetch_head(self, remote_url: str, branch: str, outer_head: str) -> Repo:
-        """Fetch outer tip into bare cache repo, self-healing if any cached object is missing."""
+        """Fetch outer tip into bare cache repo, self-healing non-destructively on failure."""
         fmt = _oid_object_format(outer_head)
         outer = self.open(object_format=fmt)
         if self._has_readable_head(outer, outer_head):
@@ -143,15 +166,35 @@ class _OuterCache:
             if self._has_readable_head(outer, outer_head):
                 return outer
 
-        rebuilt = self.open(object_format=fmt, rebuild=True)
-        rebuilt.fetch_ref(remote_url, refspec, depth=1)
-        if rebuilt.resolve_ref(outer_ref) != outer_head:
-            raise ConflictError("remote encrypted branch moved during fetch; retry sync")
-        if not self._has_readable_head(rebuilt, outer_head):
-            raise VerificationError(
-                "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".tmp-cache-", dir=self.path.parent) as tmpdir:
+            tmp_root = Path(tmpdir)
+            staged_path = tmp_root / "outer_cache.git"
+            staged = Repo.open_bare(
+                staged_path,
+                object_format=fmt,
+                git_config=_OUTER_CACHE_CONFIG,
+                rebuild=True,
             )
-        return rebuilt
+            staged.fetch_ref(remote_url, refspec, depth=1)
+            if staged.resolve_ref(outer_ref) != outer_head:
+                raise ConflictError("remote encrypted branch moved during fetch; retry sync")
+            if not self._has_readable_head(staged, outer_head):
+                raise VerificationError(
+                    "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
+                )
+            backup_path = tmp_root / "prev_cache.git"
+            moved_old = False
+            if self.path.exists():
+                self.path.replace(backup_path)
+                moved_old = True
+            try:
+                staged_path.replace(self.path)
+            except BaseException:
+                if moved_old and backup_path.exists() and not self.path.exists():
+                    backup_path.replace(self.path)
+                raise
+        return self.open(object_format=fmt)
 
 
 def _is_valid_pkg_entry(entry: TreeEntry) -> bool:
@@ -240,13 +283,33 @@ def _create_verified_encrypted_bundle(
     identities: list[str],
     chunk_size_bytes: int,
     age_bin: str,
+    verify_standalone: bool = False,
 ) -> Path:
-    """Build bundle, verify advertised heads match pinned OIDs, and encrypt with `age`."""
+    """Build bundle, verify heads (and standalone importability for full), and encrypt."""
     tmp_bundle = dest_dir / f".plain-{pkg_name}.bundle"
     try:
         repo.bundle_create(tmp_bundle, bundle_args)
         if set(repo.bundle_list_heads(tmp_bundle)) != expected_heads:
             raise ConflictError("repository refs changed while creating bundle; retry epush")
+        if verify_standalone:
+            with Repo.temporary(object_format=repo.object_format()) as verify_repo:
+                ordered_heads = sorted(expected_heads)
+                refspecs = [
+                    f"+{refname}:refs/fossils/verify/{idx}"
+                    for idx, (_oid, refname) in enumerate(ordered_heads)
+                ]
+                try:
+                    verify_repo.bundle_fetch(tmp_bundle, refspecs)
+                except FossilsError as exc:
+                    raise VerificationError(
+                        f"full bundle failed standalone import verification: {exc}"
+                    ) from exc
+                for idx, (oid, refname) in enumerate(ordered_heads):
+                    if verify_repo.resolve_commit(f"refs/fossils/verify/{idx}") != oid:
+                        raise VerificationError(
+                            f"full bundle standalone verification mismatch for {refname}"
+                        )
+                verify_repo.fsck_full()
         with tmp_bundle.open("rb") as bundle_stream:
             encrypt_stream_to_tree(
                 bundle_stream,
@@ -260,6 +323,28 @@ def _create_verified_encrypted_bundle(
     finally:
         tmp_bundle.unlink(missing_ok=True)
     return dest_dir / pkg_name
+
+
+def _encryption_targets_digest(
+    recipients: tuple[str, ...],
+    identity_paths: list[str],
+) -> str:
+    """Return a local SHA-256 digest of effective encryption recipients and identity key contents."""
+    items: set[bytes] = set()
+    for recipient in recipients:
+        items.add(b"r:" + recipient.strip().encode("utf-8"))
+    for path_str in identity_paths:
+        raw = Path(path_str).read_bytes()
+        lines = [
+            line.strip()
+            for line in raw.splitlines()
+            if line.strip() and not line.lstrip().startswith(b"#")
+        ]
+        items.add(b"i:" + hashlib.sha256(b"\n".join(lines)).digest())
+    hasher = hashlib.sha256(b"fossils-age-targets-v1\n")
+    for item in sorted(items):
+        hasher.update(str(len(item)).encode("ascii") + b"\x00" + item + b"\n")
+    return hasher.hexdigest()
 
 
 def _resolve_identity_paths(
@@ -354,6 +439,11 @@ def _epush_locked(
     local_work = repo.resolve_commit(work_ref)
     if local_work is None:
         raise ConfigError(f"work branch {work_branch!r} has no commits")
+    if repo.is_shallow():
+        raise ConfigError(
+            "cannot run epush from a shallow Git repository; "
+            "run `git fetch --unshallow` first so encrypted bundles contain complete history"
+        )
 
     remote_work = repo.resolve_ref(REMOTE_WORK_REF)
     remote_records = repo.resolve_ref(REMOTE_RECORDS_REF)
@@ -364,6 +454,8 @@ def _epush_locked(
     cache = _OuterCache(repo)
     synced_oid = cache.synced_head(object_format=remote_fmt)
     synced_work_branch = cache.synced_work_branch(object_format=remote_fmt)
+    synced_recipients = cache.synced_recipients(object_format=remote_fmt)
+    targets_digest = _encryption_targets_digest(config.age_recipients, identity_paths)
 
     records_untouched = False
     local_records: str | None
@@ -387,6 +479,16 @@ def _epush_locked(
             raise ConflictError(
                 f"work_branch changed ({synced_work_branch!r} -> {work_branch!r}); "
                 "run epush --full to rebuild base.age for the new branch"
+            )
+        if (
+            mode == "delta"
+            and synced_recipients is not None
+            and synced_recipients != targets_digest
+        ):
+            raise ConflictError(
+                "age encryption recipients or identity key contents changed since the last "
+                "synced baseline; run epush --full so every current device can decrypt the "
+                "full backup chain from scratch"
             )
         if mode == "full":
             if not records_contains_remote:
@@ -449,6 +551,7 @@ def _epush_locked(
             assert local_records is not None
             pkg_name = "base.age"
             pkg_display = "base.age"
+            reject_git_lfs_pointers(repo, [work_ref])
             bundle_args = [work_ref, RECORDS_REF]
             expected_heads = {(local_work, work_ref), (local_records, RECORDS_REF)}
         else:
@@ -458,6 +561,7 @@ def _epush_locked(
             bundle_args = []
             expected_heads = set()
             if push_work:
+                reject_git_lfs_pointers(repo, [work_ref, f"^{remote_work}"])
                 bundle_args.extend([work_ref, f"^{remote_work}"])
                 expected_heads.add((local_work, work_ref))
             if push_records:
@@ -475,6 +579,7 @@ def _epush_locked(
             identities=identity_paths,
             chunk_size_bytes=eff_chunk_bytes,
             age_bin=config.age_bin,
+            verify_standalone=(mode == "full"),
         )
         new_entry = _store_encrypted_entry(outer_repo, pkg_path)
 
@@ -501,6 +606,7 @@ def _epush_locked(
     outer_repo.push_ref(
         remote_url,
         f"{new_outer_oid}:refs/heads/{remote_branch}",
+        lease=(f"refs/heads/{remote_branch}", outer_head),
         context="encrypted remote",
     )
 
@@ -515,11 +621,13 @@ def _epush_locked(
         ]
     )
     wb_blob = outer_repo.hash_object_write(work_branch.encode("utf-8"))
+    rec_blob = outer_repo.hash_object_write(targets_digest.encode("ascii"))
     outer_repo.update_refs_atomic(
         [
             (f"refs/fossils/outer/{remote_branch}", new_outer_oid, ""),
             (SYNCED_HEAD_REF, new_outer_oid, ""),
             (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
+            (SYNCED_RECIPIENTS_REF, rec_blob, ""),
         ]
     )
     if mode == "full":
@@ -566,6 +674,7 @@ def epull(
     config: Config,
     *,
     remote: str | None = None,
+    strict: bool = False,
     ots_backend: object | None = None,
 ) -> PullResult:
     """Download, decrypt, verify, and merge encrypted work + formal records from remote."""
@@ -586,6 +695,7 @@ def epull(
             target_remote=target_remote,
             remote_branch=config.remote_branch,
             identity_paths=identity_paths,
+            strict=strict,
             ots_backend=ots_backend,
         )
 
@@ -598,11 +708,11 @@ def _epull_locked(
     target_remote: str,
     remote_branch: str,
     identity_paths: list[str],
+    strict: bool,
     ots_backend: object | None,
 ) -> PullResult:
     remote_url = repo.resolve_sync_remote_url(target_remote)
     work_ref = f"refs/heads/{work_branch}"
-    allowed_refs = {work_ref, RECORDS_REF}
 
     outer_head = ls_remote_head(remote_url, remote_branch)
     if outer_head is None:
@@ -660,6 +770,7 @@ def _epull_locked(
                         (f"delta/{e.path.decode('ascii')}", e) for e in new_layout.deltas[n_old:]
                     ]
 
+        replayed_base = replay_entries is None
         if replay_entries is not None:
             tmp_work: str | None = cur_remote_work
             tmp_records: str | None = cur_remote_records
@@ -676,44 +787,19 @@ def _epull_locked(
         with tempfile.TemporaryDirectory(prefix=".tmp-epull-", dir=stage_parent) as tmpdir:
             tmp_root = Path(tmpdir)
             try:
-                for idx, (label, entry) in enumerate(replay_entries):
-                    bundle_path = tmp_root / f"pkg-{idx}.bundle"
-                    decrypt_git_blobs_to_file(
-                        outer_repo,
-                        _entry_blob_oids(outer_repo, entry, label),
-                        bundle_path,
-                        identities=identity_paths,
-                        age_bin=config.age_bin,
-                    )
-                    repo.bundle_verify(bundle_path)
-                    heads = repo.bundle_list_heads(bundle_path)
-                    if not heads:
-                        raise VerificationError(f"empty bundle head list in {label}")
-
-                    seen_refs: set[str] = set()
-                    refspecs: list[str] = []
-                    for oid, refname in heads:
-                        if refname not in allowed_refs or refname in seen_refs:
-                            raise VerificationError(
-                                f"unexpected or duplicate ref in bundle {label}: {refname!r}"
-                            )
-                        seen_refs.add(refname)
-                        if refname == work_ref:
-                            refspecs.append(f"+{work_ref}:{_TMP_WORK_REF}")
-                            tmp_work = oid
-                        else:
-                            refspecs.append(f"+{RECORDS_REF}:{_TMP_RECORDS_REF}")
-                            tmp_records = oid
-                    repo.bundle_fetch(bundle_path, refspecs)
-                    bundle_path.unlink(missing_ok=True)
-
-                if tmp_work is None or tmp_records is None:
-                    raise VerificationError("replayed bundles did not yield both work and records")
-                if (
-                    repo.resolve_commit(tmp_work) != tmp_work
-                    or repo.resolve_commit(tmp_records) != tmp_records
-                ):
-                    raise VerificationError("replayed OIDs are not direct commit objects")
+                tmp_work, tmp_records = _replay_encrypted_bundles(
+                    outer_repo,
+                    repo,
+                    replay_entries,
+                    tmp_root=tmp_root,
+                    work_ref=work_ref,
+                    stage_work_ref=_TMP_WORK_REF,
+                    stage_records_ref=_TMP_RECORDS_REF,
+                    identity_paths=identity_paths,
+                    age_bin=config.age_bin,
+                    initial_work_oid=tmp_work,
+                    initial_records_oid=tmp_records,
+                )
 
                 atomic_updates: list[tuple[str, str | None, str | None]] = [
                     (REMOTE_WORK_REF, tmp_work, cur_remote_work),
@@ -728,12 +814,13 @@ def _epull_locked(
                 raise
 
         wb_blob = outer_repo.hash_object_write(work_branch.encode("utf-8"))
-        outer_repo.update_refs_atomic(
-            [
-                (SYNCED_HEAD_REF, outer_head, ""),
-                (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
-            ]
-        )
+        cache_updates: list[tuple[str, str | None, str | None]] = [
+            (SYNCED_HEAD_REF, outer_head, ""),
+            (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
+        ]
+        if replayed_base and (old_rec_oid := outer_repo.resolve_ref(SYNCED_RECIPIENTS_REF)) is not None:
+            cache_updates.append((SYNCED_RECIPIENTS_REF, None, old_rec_oid))
+        outer_repo.update_refs_atomic(cache_updates)
         cur_remote_work = tmp_work
         cur_remote_records = tmp_records
 
@@ -743,6 +830,25 @@ def _epull_locked(
     )
     work_status = _update_pulled_work(repo, work_branch, cur_remote_work)
 
+    if strict:
+        if records_status == "untrusted_pending":
+            fps = ", ".join(untrusted_fps)
+            raise VerificationError(
+                f"strict epull failed: remote records contain untrusted signing key(s) ({fps}); "
+                f"work status={work_status}"
+            )
+        if records_status == "deferred":
+            reason = deferred_reason or "unknown reason"
+            raise VerificationError(
+                f"strict epull failed: remote records verification deferred ({reason}); "
+                f"work status={work_status}"
+            )
+        if work_status in ("diverged", "dirty_skipped", "branch_not_checked_out"):
+            raise ConflictError(
+                f"strict epull failed: working branch was not updated ({work_status}); "
+                f"records status={records_status}"
+            )
+
     return PullResult(
         outer_commit=outer_head,
         skipped_download=skipped_download,
@@ -751,3 +857,178 @@ def _epull_locked(
         untrusted_fingerprints=untrusted_fps,
         deferred_reason=deferred_reason,
     )
+
+
+def _replay_encrypted_bundles(
+    outer_repo: Repo,
+    target_repo: Repo,
+    entries: Sequence[tuple[str, TreeEntry | Path]],
+    *,
+    tmp_root: Path,
+    work_ref: str,
+    stage_work_ref: str,
+    stage_records_ref: str,
+    identity_paths: Sequence[str],
+    age_bin: str,
+    initial_work_oid: str | None = None,
+    initial_records_oid: str | None = None,
+) -> tuple[str, str]:
+    """Decrypt, verify, allowlist-check, and fetch encrypted bundles into staging refs."""
+    allowed_refs = {work_ref, RECORDS_REF}
+    work_oid = initial_work_oid
+    records_oid = initial_records_oid
+    updated_work = False
+    updated_records = False
+
+    for idx, (label, source) in enumerate(entries):
+        if isinstance(source, Path):
+            bundle_path = source
+        else:
+            bundle_path = tmp_root / f"pkg-{idx}.bundle"
+            decrypt_git_blobs_to_file(
+                outer_repo,
+                _entry_blob_oids(outer_repo, source, label),
+                bundle_path,
+                identities=identity_paths,
+                age_bin=age_bin,
+            )
+        target_repo.bundle_verify(bundle_path)
+        heads = target_repo.bundle_list_heads(bundle_path)
+        if not heads:
+            raise VerificationError(f"empty bundle head list in {label}")
+
+        seen_refs: set[str] = set()
+        refspecs: list[str] = []
+        for oid, refname in heads:
+            if refname not in allowed_refs or refname in seen_refs:
+                raise VerificationError(
+                    f"unexpected or duplicate ref in bundle {label}: {refname!r}"
+                )
+            seen_refs.add(refname)
+            if refname == work_ref:
+                refspecs.append(f"+{work_ref}:{stage_work_ref}")
+                work_oid = oid
+                updated_work = True
+            else:
+                refspecs.append(f"+{RECORDS_REF}:{stage_records_ref}")
+                records_oid = oid
+                updated_records = True
+        target_repo.bundle_fetch(bundle_path, refspecs)
+        bundle_path.unlink(missing_ok=True)
+
+    if work_oid is None or records_oid is None:
+        raise VerificationError("replayed bundles did not yield both work and records")
+    work_rev = stage_work_ref if updated_work else work_oid
+    records_rev = stage_records_ref if updated_records else records_oid
+    if (
+        target_repo.resolve_commit(work_rev) != work_oid
+        or target_repo.resolve_commit(records_rev) != records_oid
+    ):
+        raise VerificationError("replayed OIDs are not direct commit objects")
+    return work_oid, records_oid
+
+
+def _detect_bundle_object_format(bundle_path: Path) -> str:
+    """Inspect a Git bundle's ASCII header to detect `sha256` vs `sha1` object format."""
+    with bundle_path.open("rb") as handle:
+        for _ in range(32):
+            line = handle.readline(256)
+            if not line:
+                break
+            stripped = line.rstrip(b"\r\n")
+            if not stripped:
+                break
+            if stripped == b"@object-format=sha256":
+                return "sha256"
+    return "sha1"
+
+
+@contextlib.contextmanager
+def open_replayed_remote(
+    repo: WorkRepo,
+    config: Config,
+    *,
+    remote: str | None = None,
+) -> Iterator[tuple[Repo, RemoteReplaySummary]]:
+    """Replay the encrypted remote from scratch inside isolated temp repos (zero local cache)."""
+    if not config.work_branch:
+        raise ConfigError("[sync].work_branch is not configured (edit .git/fossils/config.toml)")
+    target_remote = remote if remote is not None else config.remote
+    if not target_remote:
+        raise ConfigError("[sync].remote is not configured (edit .git/fossils/config.toml)")
+    if not config.remote_branch:
+        raise ConfigError("[sync].remote_branch is not configured (edit .git/fossils/config.toml)")
+    identity_paths = _resolve_identity_paths(repo, config.age_identities)
+
+    remote_url = repo.resolve_sync_remote_url(target_remote)
+    outer_head = ls_remote_head(remote_url, config.remote_branch)
+    if outer_head is None:
+        raise VerificationError(
+            f"encrypted remote branch {config.remote_branch!r} not found at "
+            f"{redact_url(target_remote)}"
+        )
+
+    outer_fmt = _oid_object_format(outer_head)
+    work_ref = f"refs/heads/{config.work_branch}"
+
+    with (
+        Repo.temporary(object_format=outer_fmt) as outer_repo,
+        tempfile.TemporaryDirectory(prefix="fossils-fsck-remote-") as tmpdir,
+    ):
+        outer_ref = f"refs/fossils/outer/{config.remote_branch}"
+        outer_repo.fetch_ref(remote_url, f"+refs/heads/{config.remote_branch}:{outer_ref}", depth=1)
+        if outer_repo.resolve_ref(outer_ref) != outer_head:
+            raise ConflictError("remote encrypted branch moved during fsck fetch; retry")
+        if not _OuterCache._has_readable_head(outer_repo, outer_head):
+            raise VerificationError(
+                "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
+            )
+        layout = _parse_outer_layout(outer_repo, outer_head)
+
+        tmp_root = Path(tmpdir)
+        base_bundle = tmp_root / "pkg-0.bundle"
+        decrypt_git_blobs_to_file(
+            outer_repo,
+            _entry_blob_oids(outer_repo, layout.base, "base.age"),
+            base_bundle,
+            identities=identity_paths,
+            age_bin=config.age_bin,
+        )
+        inner_fmt = _detect_bundle_object_format(base_bundle)
+
+        with Repo.temporary(object_format=inner_fmt) as restored_repo:
+            replay_entries: list[tuple[str, TreeEntry | Path]] = [
+                ("base.age", base_bundle),
+                *((f"delta/{e.path.decode('ascii')}", e) for e in layout.deltas),
+            ]
+            drill_work_ref = "refs/fossils/drill/work"
+            drill_records_ref = "refs/fossils/drill/records"
+            work_oid, records_oid = _replay_encrypted_bundles(
+                outer_repo,
+                restored_repo,
+                replay_entries,
+                tmp_root=tmp_root,
+                work_ref=work_ref,
+                stage_work_ref=drill_work_ref,
+                stage_records_ref=drill_records_ref,
+                identity_paths=identity_paths,
+                age_bin=config.age_bin,
+                initial_work_oid=None,
+                initial_records_oid=None,
+            )
+
+            restored_repo.fsck_full()
+            reject_git_lfs_pointers(restored_repo, [work_oid])
+
+            yield (
+                restored_repo,
+                RemoteReplaySummary(
+                    remote_url=redact_url(remote_url),
+                    remote_branch=config.remote_branch,
+                    outer_commit=outer_head,
+                    delta_count=len(layout.deltas),
+                    inner_object_format=inner_fmt,
+                    work_oid=work_oid,
+                    records_oid=records_oid,
+                ),
+            )

@@ -48,6 +48,17 @@ class PublishResult:
     nothing_to_publish: bool = False
 
 
+@dataclass(frozen=True)
+class PublicAuditResult:
+    """Summary of a read-only isolated audit of the public proofs branch."""
+
+    remote_url: str
+    branch: str
+    commit_oid: str
+    snapshot_count: int
+    proof_count: int
+
+
 def _strip_git_suffix(path: str) -> str:
     path = path.rstrip("/")
     if path.endswith("/.git"):
@@ -334,6 +345,7 @@ def publish_proofs(
         pub_repo.push_ref(
             target_url,
             f"{new_commit}:refs/heads/{target_branch}",
+            lease=(f"refs/heads/{target_branch}", remote_head),
             context="public branch",
         )
         return PublishResult(
@@ -342,4 +354,63 @@ def publish_proofs(
             commit_oid=new_commit,
             published_paths=tuple(newly_added),
             nothing_to_publish=False,
+        )
+
+
+def audit_public_branch(
+    repo: WorkRepo,
+    config: Config,
+    *,
+    remote: str | None = None,
+    branch: str | None = None,
+    strict_ots: bool = True,
+    ots_backend: OtsBackend | None = None,
+) -> PublicAuditResult:
+    """Fetch the public proofs branch into an isolated temp repo and verify layout & every proof."""
+    target_remote = remote if remote is not None else config.publish_remote
+    if not target_remote:
+        raise ConfigError(
+            "no publish remote specified and [publish].remote is not configured"
+        )
+    target_branch = branch if branch is not None else config.publish_branch
+    if not target_branch:
+        raise ConfigError(
+            "no publish branch specified and [publish].branch is not configured"
+        )
+    repo.validate_branch_name(target_branch, "publish branch")
+    target_url = repo.resolve_remote_url(target_remote, push=False)
+
+    remote_head = ls_remote_head(target_url, target_branch)
+    if remote_head is None:
+        raise VerificationError(
+            f"public branch {target_branch!r} not found at {redact_url(target_url)}"
+        )
+    remote_fmt = detect_remote_object_format(target_url, remote_head)
+    backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(config.ots_bin)
+
+    with Repo.temporary(object_format=remote_fmt) as pub_repo:
+        fetched_ref = f"refs/remotes/pub/{target_branch}"
+        pub_repo.fetch_ref(target_url, f"refs/heads/{target_branch}:{fetched_ref}", depth=1)
+        fetched_head = pub_repo.resolve_ref(fetched_ref)
+        if fetched_head is None:
+            raise ConflictError(f"remote public branch {target_branch!r} vanished during fetch")
+        pub_repo.fsck_full()
+        _, _, remote_proofs = _parse_public_tip(pub_repo, fetched_head)
+        if remote_proofs:
+            trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
+            for (h_hex, pid), materials in sorted(remote_proofs.items()):
+                verify_proof_materials(
+                    materials,
+                    trusted_fps=trusted_fps,
+                    ots_backend=backend,
+                    strict_ots=strict_ots,
+                    expected_h=h_hex,
+                    expected_pid=pid,
+                )
+        return PublicAuditResult(
+            remote_url=redact_url(target_url),
+            branch=target_branch,
+            commit_oid=fetched_head,
+            snapshot_count=len({h for h, _ in remote_proofs}),
+            proof_count=len(remote_proofs),
         )

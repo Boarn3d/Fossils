@@ -19,7 +19,7 @@ This document specifies the exact on-disk formats, cryptographic constructions, 
 
 Given a Git tree or exported `work/` directory:
 
-1. Walk all regular files (rejecting symlinks, submodules, FIFOs/devices, control characters, empty/`.`/`..` segments, `.git` components, non-UTF-8 paths, and case-folding path collisions).
+1. Walk all regular files (rejecting symlinks, submodules, Git LFS v1 pointers, FIFOs/devices, control characters, empty/`.`/`..` segments, `.git` components, non-UTF-8 paths, and case-folding path collisions).
 2. Read each file's raw bytes as-is (no CRLF conversion, no Unicode normalization). Ignore empty directories, file permissions, and timestamps.
 3. Sort relative paths (using `/` separators, no leading `/`) by UTF-8 byte order ascending.
 4. Compute:
@@ -110,7 +110,7 @@ The encrypted remote branch stores only `age`-encrypted Git bundles—no plainte
    - **Full (`base.age`)**: Complete history of `<workBranch>` and `refs/fossils/records`.
    - **Delta (`delta/NNNNNN.age`)**: Incremental range `^<last_synced_tip> <local_tip>`. If local `refs/fossils/records` does not yet contain remote records (e.g. an offline travel device), a delta push uploads work commits only without touching remote records.
    - Before encrypting, Fossils verifies `git bundle list-heads` matches the exact pinned commit OIDs so concurrent branch moves cannot corrupt sync state.
-2. **`age` encryption**: The plaintext bundle is streamed through `age -e` using all configured `[keys].age_identities` (`-i <identity>`) and `[keys].age_recipients` (`-r <recipient>`) as encryption targets.
+2. **`age` encryption**: The plaintext bundle is streamed through `age -e` using all configured `[keys].age_identities` (`-i <identity>`) and `[keys].age_recipients` (`-r <recipient>`) as encryption targets. Because `age` X25519 stanzas are anonymous, all writing devices using separate keys must keep their effective recipient sets aligned; when adding, removing, or rotating keys locally, Fossils rejects incremental `delta` pushes and requires `epush --full` so every current device can independently decrypt the entire chain from `base.age` forward. Re-encrypting with `epush --full` does not revoke a removed key's ability to decrypt previously saved ciphertext commits.
 3. **Chunk splitting**:
    - If the ciphertext fits within `[sync].chunk_size_mib` (default `32` MiB), it is stored as a single Git blob (`base.age` or `delta/000001.age`).
    - If it exceeds `chunkSizeMiB`, the raw ciphertext byte stream is sliced into fixed-size chunks inside a directory of the same name:
@@ -132,6 +132,7 @@ The encrypted remote branch stores only `age`-encrypted Git bundles—no plainte
    - Record remote tracking refs (`refs/fossils/remote/work`, `refs/fossils/remote/records`).
    - Verify remote `refs/fossils/records` (G-Set monotonicity, normalized snapshots, Ed25519 signatures against trusted fingerprints, and strict Bitcoin OTS verification) before updating local `refs/fossils/records`. If keys are not yet trusted or OTS verification cannot run offline, work is still recovered while formal records remain deferred in `refs/fossils/remote/records`.
    - Fast-forward the local work branch only when checked out cleanly, passing `--no-overwrite-ignore` so ignored local files are never overwritten.
+   - By default, `epull` exits `0` after safely updating `refs/fossils/remote/*` even when formal records are `deferred`/`untrusted_pending` or the work branch is `dirty_skipped`/`diverged`/`branch_not_checked_out`; pass `--strict` in automation or recovery drills to fail explicitly with `VerificationError` (exit `3`) or `ConflictError` (exit `4`) unless both records verification and work-branch update succeed.
 
 ---
 
@@ -139,47 +140,116 @@ The encrypted remote branch stores only `age`-encrypted Git bundles—no plainte
 
 ### 4.1 Decrypting an Encrypted Sync Remote Manually
 
-All you need is `git`, `age`, and your `age` identity key (`age.key`):
+All you need is `git`, `age`, `bash`, and your `age` identity key (`age.key`). Set the four variables at the top to match your remote URL, encrypted branch name, work branch name, and key path:
 
-```sh
-# 1. Clone the encrypted outer repository
-git clone <encrypted-remote-url> outer
-cd outer
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
 
-# 2. Helper: decrypt a single-file or chunked .age entry into a .bundle
+REMOTE_URL="${REMOTE_URL:?set REMOTE_URL}"
+REMOTE_BRANCH="${REMOTE_BRANCH:-main}"
+WORK_BRANCH="${WORK_BRANCH:-main}"
+AGE_KEY="${AGE_KEY:?set AGE_KEY}"
+
+# 1. Clone the specific encrypted outer branch
+git clone --single-branch --branch "$REMOTE_BRANCH" -- "$REMOTE_URL" outer
+
+# 2. Helper: decrypt a single-file or .part-chunked .age entry into a .bundle
 decrypt_pkg() {
-  if [ -d "$1" ]; then
-    cat "$1"/*.part | age -d -i /path/to/age.key > "$2"
+  local src="$1" dst="$2"
+  if [ -d "$src" ]; then
+    local parts=()
+    shopt -s nullglob
+    for p in "$src"/*; do
+      [[ "$(basename "$p")" =~ ^[0-9]{6}\.part$ ]] || { echo "unexpected part: $p" >&2; exit 1; }
+      parts+=("$p")
+    done
+    shopt -u nullglob
+    [ "${#parts[@]}" -gt 0 ] || { echo "empty chunk dir: $src" >&2; exit 1; }
+    cat -- "${parts[@]}" | age -d -i "$AGE_KEY" > "$dst"
+  elif [ -f "$src" ]; then
+    age -d -i "$AGE_KEY" "$src" > "$dst"
   else
-    age -d -i /path/to/age.key "$1" > "$2"
+    echo "missing encrypted package: $src" >&2
+    exit 1
   fi
 }
 
-# 3. Decrypt base.age and any delta/*.age bundles in order
-mkdir -p ../recovered_bundles
-decrypt_pkg base.age ../recovered_bundles/base.bundle
-for d in delta/*.age; do
-  [ -e "$d" ] || break
-  decrypt_pkg "$d" "../recovered_bundles/$(basename "$d" .age).bundle"
+# 3. Decrypt base.age and any delta/*.age bundles in numeric order
+mkdir -p recovered_bundles
+decrypt_pkg outer/base.age recovered_bundles/base.bundle
+shopt -s nullglob
+for d in outer/delta/*.age; do
+  [[ "$(basename "$d")" =~ ^[0-9]{6}\.age$ ]] || { echo "unexpected delta: $d" >&2; exit 1; }
+  decrypt_pkg "$d" "recovered_bundles/$(basename "$d" .age).bundle"
 done
+shopt -u nullglob
 
-# 4. Restore the Git repository from the bundles
-cd ..
-git clone recovered_bundles/base.bundle restored-repo
-cd restored-repo
-for b in ../recovered_bundles/[0-9]*.bundle; do
-  [ -e "$b" ] || break
-  git fetch "$b" 'refs/heads/*:refs/heads/*' 'refs/fossils/records:refs/fossils/records'
-done
+# 4. Initialize an empty repository matching the bundle's object format (sha1 or sha256)
+OBJ_FMT=sha1
+while IFS= read -r line; do
+  [ -z "$line" ] && break
+  [ "$line" = "@object-format=sha256" ] && OBJ_FMT=sha256
+done < recovered_bundles/base.bundle
+git init -b "$WORK_BRANCH" --object-format="$OBJ_FMT" restored-repo
+
+# 5. Replay base.bundle and all delta bundles into temporary refs (handles partial deltas safely)
+WORK_REF="refs/heads/$WORK_BRANCH"
+RECORDS_REF="refs/fossils/records"
+(
+  cd restored-repo
+  shopt -s nullglob
+  bundles=(../recovered_bundles/base.bundle ../recovered_bundles/[0-9][0-9][0-9][0-9][0-9][0-9].bundle)
+  shopt -u nullglob
+  for b in "${bundles[@]}"; do
+    git bundle verify "$b" >/dev/null
+    specs=()
+    while read -r oid ref; do
+      case "$ref" in
+        "$WORK_REF")    specs+=("$WORK_REF:refs/recover/work") ;;
+        "$RECORDS_REF") specs+=("$RECORDS_REF:refs/recover/records") ;;
+        *) echo "unexpected ref in bundle $b: $ref" >&2; exit 1 ;;
+      esac
+    done < <(git bundle list-heads "$b")
+    [ "${#specs[@]}" -gt 0 ] || { echo "empty bundle: $b" >&2; exit 1; }
+    git fetch --no-tags -- "$b" "${specs[@]}"
+  done
+
+  # 6. Verify object integrity and materialize final refs + working tree
+  git rev-parse --verify refs/recover/work >/dev/null
+  git rev-parse --verify refs/recover/records >/dev/null
+  git fsck --full
+  git update-ref "$RECORDS_REF" "$(git rev-parse refs/recover/records)"
+  git -c core.autocrlf=false checkout -B "$WORK_BRANCH" refs/recover/work
+  git update-ref -d refs/recover/work
+  git update-ref -d refs/recover/records
+)
 ```
+
+> **Retrieving vs. verifying records**: The script above recovers your working tree (`refs/heads/<workBranch>`) and retrieves the stored formal records commit (`refs/fossils/records`) with full Git object integrity (`git fsck --full`). Retrieving `refs/fossils/records` does **not** by itself cryptographically verify the proofs inside it. To independently verify a recovered proof without Fossils, inspect `git ls-tree -r --name-only refs/fossils/records`, extract `proofs/h1/<H>/<proof-id>/` and `snapshots/h1/<H>/`, and follow §4.2 (`VERIFY.md`) to verify `digest.h1`, `author.pub` (against your trusted key fingerprint), `work.sig`, and `signed.ots`.
 
 ### 4.2 Verifying a Proof Manually
 
 Every exported folder (`fossils export`) and every published branch (`fossils publish`) includes a self-contained `VERIFY.md` with exact commands to verify `digest.h1`, `work.sig`, `signed.ots`, and `work/` using only `python3`, `ssh-keygen`, and `ots`.
 
+### 4.3 Automated Consistency Checks & Recovery Drills (`fossils fsck`)
+
+`fossils fsck` runs read-only checks without modifying local refs, working tree files, `.git/fossils/outer_cache.git`, or remote branches:
+
+- **`--local`**: Rejects shallow clones and Git LFS pointers in `work_branch`, runs `git fsck --full`, verifies every snapshot and proof in `refs/fossils/records`, and inspects `.git/fossils/pending/` for corruption.
+- **`--remote`**: Fetches `<remoteBranch>` into a fresh isolated temporary outer repo (bypassing local cache), decrypts and replays `base.age` and every `delta/*.age` into a fresh empty inner repo matching the bundle's object format, runs `git fsck --full` and LFS checks, and verifies the recovered `refs/fossils/records`.
+- **`--publish`**: Fetches the public proofs branch into an isolated temporary repo, runs `git fsck --full`, enforces the exact `{README.md, VERIFY.md, proofs/}` zero-leakage layout, and verifies every published proof.
+- **Strict by default**: Without `--offline`, all proof checks require strict on-chain Bitcoin OTS verification and fail loudly if the verification node is unavailable. Passing `--offline` explicitly switches OTS checks to offline header/root-hash/structure inspection and reports that Bitcoin verification was skipped.
+
 ---
 
 ## 5. Security Boundaries
 
-- **Protected**: Proof forgery or backdating (Ed25519 + Bitcoin PoW), proof stripping across devices (G-Set monotonicity), ciphertext eavesdropping or tampering on the sync remote (`age` AEAD), private work leakage on the public proof branch (isolated tree), and host Git config/hook/ignore interference.
-- **Assumed trusted**: Your local machine, your OpenSSH signing private key, your `age` decryption identity, and the Bitcoin node used for `ots verify`.
+- **Protected**: Proof forgery or backdating (Ed25519 + Bitcoin PoW), proof stripping across devices (G-Set monotonicity), ciphertext eavesdropping or tampering on the sync remote (`age` AEAD), work content and private history exposure on the public proof branch (isolated tree), and host Git config/hook/ignore interference.
+- **Not protected / out of scope**:
+  - **Authorship & identity**: Cryptographic proofs establish snapshot existence and possession of the signing private key by a Bitcoin block time; real-world identity, originality, and legal rights require separate evidence.
+  - **Remote & network metadata**: The encrypted sync host can observe ciphertext sizes, chunk counts, push timestamps/frequency, outer commit history, and network/account metadata; published proofs expose digests, public keys, signatures, and timestamps (allowing correlation across records sharing a key or verification of candidate work).
+  - **Sync scope & availability**: Encrypted sync covers only the configured `work_branch` and `refs/fossils/records`—not uncommitted files, untracked files, other branches, `.git/fossils/pending/`, `.git/fossils/config.toml`, private keys, or external Git LFS objects. Because Git LFS stores actual payloads outside Git's object database, Fossils explicitly refuses Git LFS v1 pointer blobs in `stamp`, `verify`, and `epush` rather than silently hashing or backing up pointer stubs. Tamper-evident proofs do not replace backup redundancy, key backups, or remote availability.
+  - **Crash atomicity vs. hardware power-loss durability**: Fossils uses staged directory renames (`pending/`, `export`), atomic Git ref transactions, and non-destructive cache swaps so process crashes, network drops, or failed writes leave previously committed state intact for safe retry. Fossils does not issue explicit `fsync` barriers on files/directories or override Git's `core.fsync`; sudden hardware power-loss durability depends on the host OS, filesystem, and Git configuration.
+- **Assumed trusted**: Your local operating system and execution environment, custody of your OpenSSH signing key and `age` decryption identity, the underlying `git` / `openssh` / `age` / `ots` implementations, and the Bitcoin consensus and verification node used for `ots verify`.

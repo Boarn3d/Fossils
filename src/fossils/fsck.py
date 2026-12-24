@@ -1,0 +1,255 @@
+"""Read-only consistency check and disaster-recovery drill (`fossils fsck`)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from fossils.config import Config
+from fossils.dirhash import reject_git_lfs_pointers
+from fossils.git import VerificationError, WorkRepo
+from fossils.ots import OtsBackend
+from fossils.publish import PublicAuditResult, audit_public_branch
+from fossils.records import RECORDS_REF, load_records_map, validate_records_tree
+from fossils.signing import trusted_fingerprint_set
+from fossils.stamp import audit_pending_items
+from fossils.sync import RemoteReplaySummary, open_replayed_remote
+
+
+@dataclass(frozen=True)
+class LocalFsckResult:
+    """Read-only local repository, formal records, and pending-receipt check summary."""
+
+    object_format: str
+    records_present: bool
+    snapshot_count: int
+    proof_count: int
+    pending_healthy: int
+
+
+@dataclass(frozen=True)
+class RemoteFsckResult:
+    """Zero-trust isolated encrypted-remote recovery drill summary."""
+
+    replay: RemoteReplaySummary
+    snapshot_count: int
+    proof_count: int
+    work_relation: str
+    records_relation: str
+
+
+@dataclass(frozen=True)
+class FsckReport:
+    """Aggregated read-only `fossils fsck` report."""
+
+    offline_ots: bool
+    local: LocalFsckResult | None = None
+    remote: RemoteFsckResult | None = None
+    publish: PublicAuditResult | None = None
+    skipped: tuple[str, ...] = ()
+
+
+def _compare_local_tip(repo: WorkRepo, local_ref: str, remote_oid: str) -> str:
+    local_oid = repo.resolve_commit(local_ref)
+    if local_oid is None:
+        return "local_missing"
+    if local_oid == remote_oid:
+        return "synced"
+    if repo.resolve_commit(remote_oid) is None:
+        return "remote_unfetched"
+    if repo.is_ancestor(local_oid, remote_oid):
+        return "remote_ahead"
+    if repo.is_ancestor(remote_oid, local_oid):
+        return "local_ahead"
+    return "diverged"
+
+
+def _check_local(
+    repo: WorkRepo,
+    config: Config,
+    *,
+    strict_ots: bool,
+    ots_backend: OtsBackend | None,
+) -> LocalFsckResult:
+    if repo.is_shallow():
+        raise VerificationError(
+            "local repository is a shallow clone; run `git fetch --unshallow` "
+            "so history and backups are complete"
+        )
+    repo.fsck_full()
+
+    if config.work_branch is not None:
+        work_ref = f"refs/heads/{config.work_branch}"
+        if repo.resolve_commit(work_ref) is not None:
+            reject_git_lfs_pointers(repo, [work_ref])
+
+    raw_records = repo.resolve_ref(RECORDS_REF)
+    records_oid = repo.resolve_commit(RECORDS_REF)
+    if raw_records is not None and records_oid is None:
+        raise VerificationError(f"{RECORDS_REF} does not resolve to a valid commit: {raw_records}")
+    records_present = records_oid is not None
+    snapshot_count = 0
+    proof_count = 0
+    if records_oid is not None:
+        rmap = load_records_map(repo, records_oid)
+        if rmap.proofs:
+            trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
+            rmap = validate_records_tree(
+                repo,
+                records_oid,
+                trusted_fps=trusted_fps,
+                ots_backend=ots_backend,
+                ots_bin=config.ots_bin,
+                strict_ots=strict_ots,
+            )
+            snapshot_count = len(rmap.snapshots)
+            proof_count = sum(len(pm) for pm in rmap.proofs.values())
+
+    pending_healthy, pending_errors = audit_pending_items(repo)
+    if pending_errors:
+        details = "; ".join(f"{req_id}: {err}" for req_id, err in pending_errors)
+        raise VerificationError(f"corrupted local pending request(s): {details}")
+
+    return LocalFsckResult(
+        object_format=repo.object_format(),
+        records_present=records_present,
+        snapshot_count=snapshot_count,
+        proof_count=proof_count,
+        pending_healthy=pending_healthy,
+    )
+
+
+def _check_remote(
+    repo: WorkRepo,
+    config: Config,
+    *,
+    strict_ots: bool,
+    ots_backend: OtsBackend | None,
+) -> RemoteFsckResult:
+    with open_replayed_remote(repo, config) as (restored_repo, replay):
+        rmap = load_records_map(restored_repo, replay.records_oid)
+        snapshot_count = 0
+        proof_count = 0
+        if rmap.proofs:
+            trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
+            rmap = validate_records_tree(
+                restored_repo,
+                replay.records_oid,
+                trusted_fps=trusted_fps,
+                ots_backend=ots_backend,
+                ots_bin=config.ots_bin,
+                strict_ots=strict_ots,
+            )
+            snapshot_count = len(rmap.snapshots)
+            proof_count = sum(len(pm) for pm in rmap.proofs.values())
+
+        assert config.work_branch is not None
+        work_rel = _compare_local_tip(repo, f"refs/heads/{config.work_branch}", replay.work_oid)
+        rec_rel = _compare_local_tip(repo, RECORDS_REF, replay.records_oid)
+        return RemoteFsckResult(
+            replay=replay,
+            snapshot_count=snapshot_count,
+            proof_count=proof_count,
+            work_relation=work_rel,
+            records_relation=rec_rel,
+        )
+
+
+def run_fsck(
+    repo: WorkRepo,
+    config: Config,
+    *,
+    check_local: bool = False,
+    check_remote: bool = False,
+    check_publish: bool = False,
+    offline: bool = False,
+    ots_backend: OtsBackend | None = None,
+) -> FsckReport:
+    """Run read-only integrity checks and disaster-recovery drills across requested scopes."""
+    explicit = check_local or check_remote or check_publish
+    skipped: list[str] = []
+
+    if explicit:
+        do_local = check_local
+        do_remote = check_remote
+        do_publish = check_publish
+    else:
+        do_local = True
+        do_remote = bool(config.remote or config.remote_branch)
+        do_publish = bool(config.publish_remote or config.publish_branch)
+        if not do_remote:
+            skipped.append("remote (not configured)")
+        if not do_publish:
+            skipped.append("publish (not configured)")
+
+    strict_ots = not offline
+    local_res = (
+        _check_local(repo, config, strict_ots=strict_ots, ots_backend=ots_backend)
+        if do_local
+        else None
+    )
+    remote_res = (
+        _check_remote(repo, config, strict_ots=strict_ots, ots_backend=ots_backend)
+        if do_remote
+        else None
+    )
+    publish_res = (
+        audit_public_branch(
+            repo,
+            config,
+            strict_ots=strict_ots,
+            ots_backend=ots_backend,
+        )
+        if do_publish
+        else None
+    )
+    return FsckReport(
+        offline_ots=offline,
+        local=local_res,
+        remote=remote_res,
+        publish=publish_res,
+        skipped=tuple(skipped),
+    )
+
+
+def format_fsck(report: FsckReport) -> str:
+    """Format a `FsckReport` into a concise, explicit terminal summary."""
+    ots_line = (
+        "offline structure only (Bitcoin verification skipped)"
+        if report.offline_ots
+        else "strict (Bitcoin node)"
+    )
+    lines = [f"fsck ok (ots: {ots_line})"]
+
+    if report.local is not None:
+        loc = report.local
+        rec_desc = (
+            f"{loc.snapshot_count} snapshot(s), {loc.proof_count} proof(s)"
+            if loc.records_present
+            else "none"
+        )
+        lines.append(
+            f"  local:   ok (format={loc.object_format}, records={rec_desc}, "
+            f"pending={loc.pending_healthy} ok)"
+        )
+
+    if report.remote is not None:
+        rem = report.remote
+        rp = rem.replay
+        lines.append(
+            f"  remote:  ok ({rp.remote_url} [{rp.remote_branch}] @ {rp.outer_commit[:12]}, "
+            f"base.age + {rp.delta_count} delta(s), inner={rp.inner_object_format}, "
+            f"records={rem.snapshot_count} snapshot(s) / {rem.proof_count} proof(s), "
+            f"work={rem.work_relation}, records_sync={rem.records_relation})"
+        )
+
+    if report.publish is not None:
+        pub = report.publish
+        lines.append(
+            f"  publish: ok ({pub.remote_url} [{pub.branch}] @ {pub.commit_oid[:12]}, "
+            f"{pub.snapshot_count} snapshot(s) / {pub.proof_count} proof(s), zero-leakage layout)"
+        )
+
+    if report.skipped:
+        lines.append(f"  skipped: {', '.join(report.skipped)}")
+
+    return "\n".join(lines)

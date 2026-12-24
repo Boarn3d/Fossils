@@ -809,3 +809,156 @@ def test_epull_rejects_non_ascii_unicode_delta_filename(
     with pytest.raises(VerificationError, match="unexpected file in outer delta/") as exc_info:
         epull(repo, cfg, remote=str(bare_git_repo))
     assert exc_info.value.exit_code == 3
+
+
+def test_sync_crash_recovery_preserves_cache_and_retries_cleanly(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interruptions after push, between main/cache ref updates, or on fetch failure stay recoverable."""
+    from fossils.sync import SYNCED_HEAD_REF, _OuterCache
+
+    _, identity = age_keypair
+    backend = FakeOtsBackend(confirmed=True)
+
+    dev_a = _init_dev(tmp_path / "dev_a")
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    repo_a = Repo.open(dev_a)
+    cfg_a = Config.from_repo(repo_a)
+
+    c1 = _commit(dev_a, "doc.md", b"v1\n", "c1")
+    h1 = _admit(dev_a, c1, ssh_ed25519_key, backend, 850001)
+    r1 = epush(repo_a, cfg_a)
+    assert r1.outer_commit is not None
+
+    # 1. Crash right after remote accepted push, before local tracking refs update:
+    # epush refuses stale state; epull reconciles cleanly without losing formal records.
+    c2 = _commit(dev_a, "doc.md", b"v2\n", "c2")
+    _admit(dev_a, c2, ssh_ed25519_key, backend, 850002)
+    orig_update = Repo.update_refs_atomic
+    fail_once = {"armed": True}
+
+    def _crash_on_main_ref_update(self: Repo, updates):
+        if fail_once["armed"] and any(ref == REMOTE_WORK_REF for ref, _, _ in updates):
+            fail_once["armed"] = False
+            raise OSError("simulated crash after remote push")
+        return orig_update(self, updates)
+
+    monkeypatch.setattr(Repo, "update_refs_atomic", _crash_on_main_ref_update)
+    with pytest.raises(OSError, match="simulated crash after remote push"):
+        epush(repo_a, cfg_a)
+    monkeypatch.undo()
+
+    with pytest.raises(ConflictError):
+        epush(repo_a, cfg_a)
+    recov1 = epull(repo_a, cfg_a, ots_backend=backend)
+    assert recov1.work_status == "synced"
+    assert recov1.records_status == "synced"
+    assert repo_a.resolve_ref(REMOTE_WORK_REF) == c2
+    assert h1 in load_records_map(repo_a, repo_a.resolve_ref(RECORDS_REF) or "").proofs
+
+    # 2. Crash AFTER main repo tracking refs updated, BEFORE outer_cache synced ref updates:
+    # retrying epull reconciles cache cleanly and preserves records.
+    c3 = _commit(dev_a, "doc.md", b"v3\n", "c3")
+    fail_cache = {"armed": True}
+
+    def _crash_on_cache_ref_update(self: Repo, updates):
+        if fail_cache["armed"] and any(ref == SYNCED_HEAD_REF for ref, _, _ in updates):
+            fail_cache["armed"] = False
+            raise OSError("simulated crash before cache ref update")
+        return orig_update(self, updates)
+
+    monkeypatch.setattr(Repo, "update_refs_atomic", _crash_on_cache_ref_update)
+    with pytest.raises(OSError, match="simulated crash before cache ref update"):
+        epush(repo_a, cfg_a)
+    monkeypatch.undo()
+
+    assert repo_a.resolve_ref(REMOTE_WORK_REF) == c3
+    recov2 = epull(repo_a, cfg_a, ots_backend=backend)
+    assert recov2.work_status == "synced"
+    assert repo_a.resolve_ref(REMOTE_RECORDS_REF) == repo_a.resolve_ref(RECORDS_REF)
+
+    # 3. Network/fetch failure during fetch_head must NOT wipe existing healthy outer_cache.git!
+    cache = _OuterCache(repo_a)
+    saved_synced_head = cache.synced_head()
+    assert saved_synced_head is not None
+    fake_unfetched_oid = "f" * 40
+    with pytest.raises(FossilsError):
+        cache.fetch_head(str(tmp_path / "offline-missing-remote.git"), "main", fake_unfetched_oid)
+    assert cache.synced_head() == saved_synced_head
+    assert cache.synced_work_branch() == "main"
+
+
+def test_git_lfs_pointers_rejected_fail_closed_by_dirhash_stamp_and_epush(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+) -> None:
+    """Git LFS v1 pointer blobs are rejected by hash_tree/hash_directory/stamp/epush without false positives."""
+    from fossils.dirhash import hash_directory, hash_tree, is_git_lfs_pointer
+
+    lfs_pointer = (
+        b"version https://git-lfs.github.com/spec/v1\n"
+        b"oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n"
+        b"size 65536\n"
+    )
+    doc_mentioning_lfs = (
+        b"# Notes about Git LFS\n"
+        b"version https://git-lfs.github.com/spec/v1\n"
+        b"This is normal documentation, not an LFS pointer.\n"
+    )
+    assert is_git_lfs_pointer(lfs_pointer) is True
+    assert is_git_lfs_pointer(doc_mentioning_lfs) is False
+
+    _, identity = age_keypair
+    dev = _init_dev(tmp_path / "dev")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+
+    # Normal doc mentioning Git LFS works in both hash_tree and epush.
+    c1 = _commit(dev, "notes.md", doc_mentioning_lfs, "normal doc")
+    hash_tree(repo, c1)
+    r1 = epush(repo, cfg)
+    assert r1.outer_commit is not None
+
+    # Committing a real LFS pointer fails closed in hash_tree, hash_directory, stamp, and delta epush.
+    c2 = _commit(dev, "media.bin", lfs_pointer, "add lfs pointer")
+    with pytest.raises(VerificationError, match="Git LFS pointer"):
+        hash_tree(repo, c2)
+    lfs_work = tmp_path / "lfs_work"
+    lfs_work.mkdir()
+    (lfs_work / "media.bin").write_bytes(lfs_pointer)
+    with pytest.raises(VerificationError, match="Git LFS pointer"):
+        hash_directory(lfs_work)
+    with pytest.raises(VerificationError, match="Git LFS pointer"):
+        stamp(repo, cfg, target=c2, ots_backend=FakeOtsBackend(confirmed=False))
+    with pytest.raises(VerificationError, match="Git LFS pointer"):
+        epush(repo, cfg)
+    # Remote backup must remain at the prior valid baseline!
+    assert _git(bare_git_repo, "rev-parse", "refs/heads/main") == r1.outer_commit
+
+    # Even after deleting the LFS pointer in a newer commit, epush --full still catches historical LFS!
+    (dev / "media.bin").unlink()
+    _git(dev, "add", "-A")
+    _git(dev, "commit", "-m", "remove lfs pointer")
+    with pytest.raises(VerificationError, match="Git LFS pointer"):
+        epush(repo, cfg, full=True)

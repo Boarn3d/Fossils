@@ -1,0 +1,310 @@
+"""Integration tests for `fossils fsck` read-only consistency checks and recovery drills."""
+
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+from conftest import (
+    FakeOtsBackend,
+    admit_commit_for_test as _admit,
+    commit_file as _commit,
+    git as _git,
+    init_repo as _init_repo,
+    write_config,
+)
+
+from fossils.age import encrypt_stream_to_tree
+from fossils.cli import main
+from fossils.config import Config
+from fossils.fsck import format_fsck, run_fsck
+from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError
+from fossils.publish import publish_proofs
+from fossils.records import RECORDS_REF
+from fossils.stamp import stamp
+from fossils.sync import epull, epush
+
+
+def test_fsck_full_drill_local_remote_publish_offline_and_strict_ots(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Default fsck verifies local, encrypted remote drill, and publish strictly; --offline opts out of OTS node."""
+    _, identity = age_keypair
+    backend_ok = FakeOtsBackend(block_height=870000, confirmed=True)
+    backend_no_node = FakeOtsBackend(no_bitcoin_node=True)
+
+    pub_bare = tmp_path / "pub.git"
+    pub_bare.mkdir()
+    _git(pub_bare, "init", "--bare")
+
+    dev = _init_repo(tmp_path / "dev")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="vault-enc",
+        age_identities=[identity],
+        publish_remote=pub_bare,
+        publish_branch="proofs",
+    )
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+
+    # Chunked base.age + work-only delta + records-only delta + pending request + public branch.
+    c1 = _commit(dev, "blob.bin", os.urandom(80 * 1024), "c1")
+    _admit(dev, c1, ssh_ed25519_key, backend_ok, block_height=870001)
+    epush(repo, cfg, chunk_size_bytes=32 * 1024)
+
+    c2 = _commit(dev, "story.md", b"v2\n", "c2")
+    epush(repo, cfg)
+    _admit(dev, c2, ssh_ed25519_key, backend_ok, block_height=870002)
+    epush(repo, cfg)
+
+    publish_proofs(repo, cfg, publish_all=True, ots_backend=backend_ok)
+
+    c3 = _commit(dev, "story.md", b"v3-pending\n", "c3")
+    pending_rep = stamp(repo, cfg, target=c3, ots_backend=FakeOtsBackend(confirmed=False))
+    assert pending_rep.created_request_id is not None
+
+    # Delete local outer_cache.git to prove fsck --remote is read-only and never relies on or recreates it!
+    cache_dir = repo.common_dir / "fossils" / "outer_cache.git"
+    shutil.rmtree(cache_dir)
+
+    # 1. Default strict run checks all 3 configured scopes and passes with a working Bitcoin node.
+    report = run_fsck(repo, cfg, ots_backend=backend_ok)
+    assert report.offline_ots is False
+    assert report.skipped == ()
+    assert report.local is not None
+    assert report.local.snapshot_count == 2
+    assert report.local.proof_count == 2
+    assert report.local.pending_healthy == 1
+    assert report.remote is not None
+    assert report.remote.replay.delta_count == 2
+    assert report.remote.proof_count == 2
+    assert report.remote.work_relation == "local_ahead"
+    assert report.remote.records_relation == "synced"
+    assert report.publish is not None
+    assert report.publish.proof_count == 2
+    assert not cache_dir.exists()
+
+    rendered = format_fsck(report)
+    assert "strict (Bitcoin node)" in rendered
+    assert "zero-leakage layout" in rendered
+
+    # 2. Without --offline, an unavailable Bitcoin node MUST fail loudly (never silently downgrade!).
+    with pytest.raises(FossilsError, match="Bitcoin node unavailable"):
+        run_fsck(repo, cfg, ots_backend=backend_no_node)
+
+    # 3. With --offline, OTS falls back explicitly to offline structure check and clearly reports it.
+    offline_report = run_fsck(repo, cfg, offline=True, ots_backend=backend_no_node)
+    assert offline_report.offline_ots is True
+    assert "offline structure only (Bitcoin verification skipped)" in format_fsck(offline_report)
+
+    # 4. Composable scope flags: --local alone, --remote alone, --publish alone.
+    only_local = run_fsck(repo, cfg, check_local=True, ots_backend=backend_ok)
+    assert only_local.local is not None and only_local.remote is None and only_local.publish is None
+    only_remote = run_fsck(repo, cfg, check_remote=True, ots_backend=backend_ok)
+    assert only_remote.remote is not None and only_remote.local is None and only_remote.publish is None
+    only_pub = run_fsck(repo, cfg, check_publish=True, ots_backend=backend_ok)
+    assert only_pub.publish is not None and only_pub.local is None and only_pub.remote is None
+
+    # 5. CLI wiring test (`fossils fsck --local --offline` on a repo with no formal proofs/unconfigured remotes).
+    minimal = _init_repo(tmp_path / "minimal")
+    _commit(minimal, "readme.txt", b"hi\n", "init")
+    monkeypatch.chdir(minimal)
+    assert main(["fsck"]) == 0
+    out = capsys.readouterr().out
+    assert "skipped: remote (not configured), publish (not configured)" in out
+    assert main(["fsck", "--remote"]) == 2
+    assert main(["fsck", "--publish"]) == 2
+    with pytest.raises(ConfigError):
+        run_fsck(Repo.open(minimal), Config(), check_remote=True)
+
+
+def test_fsck_catches_corrupted_remote_delta_public_leak_pending_and_shallow(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+) -> None:
+    """fsck detects corrupted remote ciphertext, public branch leaks, corrupt pending, and shallow repos."""
+    _, identity = age_keypair
+    backend_ok = FakeOtsBackend(block_height=871000, confirmed=True)
+    pub_bare = tmp_path / "pub.git"
+    pub_bare.mkdir()
+    _git(pub_bare, "init", "--bare")
+
+    dev = _init_repo(tmp_path / "dev")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        publish_remote=pub_bare,
+        publish_branch="proofs",
+    )
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+
+    c1 = _commit(dev, "doc.md", b"v1\n", "c1")
+    _admit(dev, c1, ssh_ed25519_key, backend_ok, block_height=871001)
+    epush(repo, cfg)
+    c2 = _commit(dev, "doc.md", b"v2\n", "c2")
+    epush(repo, cfg)
+    publish_proofs(repo, cfg, publish_all=True, ots_backend=backend_ok)
+
+    # 1. Corrupt delta/000001.age on the remote bare repo while local repo & cache are 100% healthy:
+    # zero-trust remote drill MUST catch the corrupted ciphertext!
+    outer_bare = Repo.open_bare(bare_git_repo)
+    old_outer = outer_bare.resolve_ref("refs/heads/main")
+    assert old_outer is not None
+    root_entries = {e.path: e for e in outer_bare.ls_tree(old_outer)}
+    bad_delta_blob = outer_bare.hash_object_write(b"corrupted-age-ciphertext")
+    bad_delta_tree = outer_bare.mktree(
+        [TreeEntry("100644", "blob", bad_delta_blob, b"000001.age")]
+    )
+    bad_outer_tree = outer_bare.mktree(
+        [
+            root_entries[b"base.age"],
+            TreeEntry("040000", "tree", bad_delta_tree, b"delta"),
+        ]
+    )
+    bad_outer_commit = outer_bare.commit_tree(bad_outer_tree, [old_outer], "corrupt delta")
+    outer_bare.update_refs_atomic([("refs/heads/main", bad_outer_commit, old_outer)])
+
+    with pytest.raises(VerificationError, match="age decryption failed"):
+        run_fsck(repo, cfg, check_remote=True, ots_backend=backend_ok)
+
+    # 2. Inject an unexpected file onto the public branch -> fsck --publish MUST catch layout violation!
+    pub_repo = Repo.open_bare(pub_bare)
+    old_pub = pub_repo.resolve_ref("refs/heads/proofs")
+    assert old_pub is not None
+    pub_entries = list(pub_repo.ls_tree(old_pub))
+    leak_blob = pub_repo.hash_object_write(b"leaked secret")
+    pub_entries.append(TreeEntry("100644", "blob", leak_blob, b"secret.txt"))
+    bad_pub_commit = pub_repo.commit_tree(pub_repo.mktree(pub_entries), [old_pub], "leak")
+    pub_repo.update_refs_atomic([("refs/heads/proofs", bad_pub_commit, old_pub)])
+
+    with pytest.raises(VerificationError, match="does not match Fossils public branch layout"):
+        run_fsck(repo, cfg, check_publish=True, ots_backend=backend_ok)
+
+    # 3. Corrupt a local pending item's signature -> fsck --local MUST fail with VerificationError!
+    rep = stamp(repo, cfg, target=c2, ots_backend=FakeOtsBackend(confirmed=False))
+    assert rep.created_request_id is not None
+    sig_file = repo.common_dir / "fossils" / "pending" / rep.created_request_id / "work.sig"
+    sig_bytes = sig_file.read_bytes()
+    sig_file.write_bytes(sig_bytes[:-2] + b"XX")
+
+    with pytest.raises(VerificationError, match="corrupted local pending request"):
+        run_fsck(repo, cfg, check_local=True, ots_backend=backend_ok)
+
+    # 4. Shallow repository MUST fail fsck --local!
+    shallow_dir = tmp_path / "shallow"
+    _git(tmp_path, "clone", "--depth=1", f"file://{dev}", str(shallow_dir))
+    shallow_repo = Repo.open(shallow_dir)
+    with pytest.raises(VerificationError, match="shallow clone"):
+        run_fsck(shallow_repo, Config.from_repo(shallow_repo), check_local=True)
+
+    # 5. Non-commit refs/fossils/records MUST fail fsck --local!
+    bad_rec_dev = _init_repo(tmp_path / "bad_rec")
+    _commit(bad_rec_dev, "a.txt", b"ok\n", "c1")
+    bad_rec_repo = Repo.open(bad_rec_dev)
+    blob_oid = bad_rec_repo.hash_object_write(b"not a commit")
+    bad_rec_repo.update_refs_atomic([(RECORDS_REF, blob_oid, None)])
+    with pytest.raises(VerificationError, match="does not resolve to a valid commit"):
+        run_fsck(bad_rec_repo, Config.from_repo(bad_rec_repo), check_local=True)
+
+
+def test_fsck_remote_drill_supports_sha256_inner_work_repo(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    """Remote drill auto-detects SHA-256 inner bundles hosted on a SHA-1 encrypted remote."""
+    _, identity = age_keypair
+    dev = _init_repo(tmp_path / "dev256", object_format="sha256")
+    _commit(dev, "note.md", b"sha256 content\n", "c1")
+    write_config(
+        dev,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+    epush(repo, cfg)
+
+    rep = run_fsck(repo, cfg, check_remote=True)
+    assert rep.remote is not None
+    assert rep.remote.replay.inner_object_format == "sha256"
+    assert rep.remote.work_relation == "synced"
+    assert rep.remote.records_relation == "synced"
+
+
+def test_replay_rejects_unexpected_ref_in_epull_and_fsck(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    """Both epull and fsck --remote reject encrypted bundles containing an unexpected ref."""
+    recipient, identity = age_keypair
+    dev = _init_repo(tmp_path / "dev")
+    _commit(dev, "note.md", b"v1\n", "c1")
+    write_config(
+        dev,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+    epush(repo, cfg)
+
+    # Craft a valid Git bundle carrying an unexpected ref and inject it as delta/000001.age.
+    _git(dev, "branch", "rogue")
+    rogue_bundle = tmp_path / "rogue.bundle"
+    _git(dev, "bundle", "create", str(rogue_bundle), "refs/heads/rogue")
+    enc_dir = tmp_path / "enc"
+    enc_dir.mkdir()
+    with rogue_bundle.open("rb") as src:
+        encrypt_stream_to_tree(
+            src,
+            enc_dir,
+            "000001.age",
+            recipients=[recipient],
+            chunk_size_bytes=1024 * 1024,
+        )
+
+    outer_bare = Repo.open_bare(bare_git_repo)
+    old_outer = outer_bare.resolve_ref("refs/heads/main")
+    assert old_outer is not None
+    root_entries = {e.path: e for e in outer_bare.ls_tree(old_outer)}
+    delta_blob = outer_bare.hash_object_write((enc_dir / "000001.age").read_bytes())
+    delta_tree = outer_bare.mktree([TreeEntry("100644", "blob", delta_blob, b"000001.age")])
+    bad_outer_tree = outer_bare.mktree(
+        [
+            root_entries[b"base.age"],
+            TreeEntry("040000", "tree", delta_tree, b"delta"),
+        ]
+    )
+    bad_outer_commit = outer_bare.commit_tree(bad_outer_tree, [old_outer], "inject rogue ref")
+    outer_bare.update_refs_atomic([("refs/heads/main", bad_outer_commit, old_outer)])
+
+    expected = r"unexpected or duplicate ref in bundle delta/000001\.age: 'refs/heads/rogue'"
+    with pytest.raises(VerificationError, match=expected):
+        epull(repo, cfg)
+    with pytest.raises(VerificationError, match=expected):
+        run_fsck(repo, cfg, check_remote=True)
+

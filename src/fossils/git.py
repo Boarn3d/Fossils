@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import hashlib
 import os
 import re
 import shutil
@@ -28,7 +27,8 @@ _ISOLATED_GIT_ENV_KEYS = (
     "GIT_COMMON_DIR",
     "GIT_NAMESPACE",
 )
-_PUSH_CONFLICT_TOKENS = ("rejected", "non-fast-forward", "fetch first")
+_PUSH_CONFLICT_TOKENS = ("rejected", "non-fast-forward", "fetch first", "stale info")
+_NO_AUTO_MAINTENANCE_ARGS = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
 
 
 class FossilsError(Exception):
@@ -254,6 +254,7 @@ class Repo:
             yield cls.open_bare(
                 Path(tmpdir) / "repo.git",
                 object_format=object_format,
+                git_config={"gc.auto": "0", "maintenance.auto": "false"},
                 rebuild=True,
             )
 
@@ -435,6 +436,37 @@ class Repo:
             line.endswith(b" missing") for line in proc.stdout.splitlines()
         )
 
+    def list_small_blobs(
+        self,
+        rev_args: Sequence[str],
+        *,
+        max_bytes: int,
+    ) -> list[tuple[str, bytes]]:
+        """Return `(blob_oid, path_bytes)` for reachable blobs `<= max_bytes` in `rev_args`."""
+        if not rev_args:
+            return []
+        proc = self._git(["-c", "core.quotePath=false", "rev-list", "--objects", *rev_args])
+        oid_to_path: dict[str, bytes] = {}
+        for line in proc.stdout.splitlines():
+            if not line:
+                continue
+            oid_b, _, path_b = line.partition(b" ")
+            oid = oid_b.decode("ascii")
+            if oid not in oid_to_path:
+                oid_to_path[oid] = path_b
+        if not oid_to_path:
+            return []
+
+        payload = ("\n".join(oid_to_path) + "\n").encode("ascii")
+        check_proc = self._git(["cat-file", "--batch-check"], input_bytes=payload)
+        small: list[tuple[str, bytes]] = []
+        for line in check_proc.stdout.splitlines():
+            parts = line.split(b" ")
+            if len(parts) == 3 and parts[1] == b"blob" and int(parts[2]) <= max_bytes:
+                oid = parts[0].decode("ascii")
+                small.append((oid, oid_to_path[oid]))
+        return small
+
     def stream_blobs_batch(
         self,
         oids: Sequence[str],
@@ -518,20 +550,6 @@ class Repo:
         self.stream_blobs_batch(unique_oids, _read_one)
         return blobs
 
-    def hash_blobs_batch(self, oids: Sequence[str]) -> dict[str, str]:
-        """Stream raw blobs via one `git cat-file --batch` and return SHA-256 hex digests."""
-        unique_oids = list(dict.fromkeys(oids))
-        digests: dict[str, str] = {}
-
-        def _hash_one(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
-            hasher = hashlib.sha256()
-            for chunk in iter_blob_chunks(stream, size, oid):
-                hasher.update(chunk)
-            digests[oid] = hasher.hexdigest()
-
-        self.stream_blobs_batch(unique_oids, _hash_one)
-        return digests
-
     def extract_blobs_batch(self, items: Sequence[tuple[str, Path]]) -> None:
         """Stream multiple Git blobs to regular files (respecting umask) in one batch process."""
         if not items:
@@ -565,20 +583,106 @@ class Repo:
     ) -> bool:
         """Fetch a single refspec from `remote_url` without importing tags."""
         _validate_remote_url(remote_url)
-        args = ["fetch", f"--depth={depth}", "--no-tags", "--", remote_url, refspec]
+        args = [
+            *_NO_AUTO_MAINTENANCE_ARGS,
+            "fetch",
+            f"--depth={depth}",
+            "--no-tags",
+            "--",
+            remote_url,
+            refspec,
+        ]
         proc = self._git(args, check=check)
         return proc.returncode == 0
 
-    def push_ref(self, remote_url: str, refspec: str, *, context: str = "remote") -> None:
-        """Push a single refspec to `remote_url` with `--no-verify`, mapping rejection to Conflict."""
+    def push_ref(
+        self,
+        remote_url: str,
+        refspec: str,
+        *,
+        lease: tuple[str, str | None] | None = None,
+        context: str = "remote",
+    ) -> None:
+        """Push a single refspec to `remote_url` with `--no-verify` and optional CAS lease."""
         _validate_remote_url(remote_url)
-        proc = self._git(["push", "--no-verify", "--", remote_url, refspec], check=False)
+        args = ["push", "--no-verify"]
+        if lease is not None:
+            lease_ref, expected_oid = lease
+            if not lease_ref or any(ch in lease_ref for ch in ("\x00", "\n", "\r", ":")):
+                raise FossilsError(f"invalid lease ref name: {lease_ref!r}")
+            expect_str = (
+                ""
+                if expected_oid is None
+                else _validate_oid(expected_oid, "lease").decode("ascii")
+            )
+            args.append(f"--force-with-lease={lease_ref}:{expect_str}")
+        args.extend(["--", remote_url, refspec])
+        proc = self._git(args, check=False)
         if proc.returncode == 0:
             return
         stderr = redact_url(proc.stderr.decode("utf-8", errors="replace").strip())
         if any(tok in stderr.lower() for tok in _PUSH_CONFLICT_TOKENS):
             raise ConflictError(f"{context} push rejected (concurrent update): {stderr}")
         raise FossilsError(f"git push to {context} failed: {stderr}")
+
+    def is_shallow(self) -> bool:
+        """Return True if this repository is a shallow clone."""
+        return self._git(["rev-parse", "--is-shallow-repository"]).stdout.strip() == b"true"
+
+    def object_format(self) -> str:
+        """Return this repository's Git object format (`sha1` or `sha256`)."""
+        return self._git(["rev-parse", "--show-object-format"]).stdout.decode("ascii").strip()
+
+    def fsck_full(self) -> None:
+        """Run `git fsck --full`, raising VerificationError on any missing or corrupt object."""
+        proc = self._git(["fsck", "--full"], check=False)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+            raise VerificationError(f"git fsck --full failed: {detail}")
+
+    def bundle_verify(self, bundle_path: Path) -> None:
+        """Verify a Git bundle's format and prerequisites against this repo."""
+        proc = self._git(["bundle", "verify", str(bundle_path.resolve())], check=False)
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise VerificationError(f"git bundle verify failed: {stderr}")
+
+    def bundle_list_heads(self, bundle_path: Path) -> list[tuple[str, str]]:
+        """Return `(oid, refname)` pairs advertised by a Git bundle."""
+        proc = self._git(["bundle", "list-heads", str(bundle_path.resolve())])
+        heads: list[tuple[str, str]] = []
+        for line in proc.stdout.splitlines():
+            if not line:
+                continue
+            try:
+                raw_oid, raw_ref = line.split(b" ", 1)
+            except ValueError as exc:
+                raise VerificationError(f"malformed bundle head line: {line!r}") from exc
+            try:
+                oid = raw_oid.decode("ascii")
+                refname = raw_ref.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise VerificationError(f"non-UTF-8 bundle head line: {line!r}") from exc
+            if not _OID_RE.fullmatch(oid):
+                raise VerificationError(f"invalid bundle head OID: {oid!r}")
+            if not refname:
+                raise VerificationError(f"empty bundle head refname in line: {line!r}")
+            heads.append((oid, refname))
+        return heads
+
+    def bundle_fetch(self, bundle_path: Path, refspecs: Sequence[str]) -> None:
+        """Fetch selected refspecs from a Git bundle without importing tags."""
+        if refspecs:
+            self._git(
+                [
+                    *_NO_AUTO_MAINTENANCE_ARGS,
+                    "fetch",
+                    "--no-tags",
+                    "--",
+                    str(bundle_path.resolve()),
+                    *refspecs,
+                ]
+            )
 
     def prune_now(self) -> None:
         """Best-effort immediate prune of unreachable loose objects (for rebuildable caches)."""
@@ -638,41 +742,6 @@ class WorkRepo(Repo):
     def bundle_create(self, bundle_path: Path, args: Sequence[str]) -> None:
         """Create a Git bundle at `bundle_path` from revision/ref arguments."""
         self._git(["bundle", "create", str(bundle_path), *args])
-
-    def bundle_verify(self, bundle_path: Path) -> None:
-        """Verify a Git bundle's format and prerequisites against this repo."""
-        proc = self._git(["bundle", "verify", str(bundle_path.resolve())], check=False)
-        if proc.returncode != 0:
-            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise VerificationError(f"git bundle verify failed: {stderr}")
-
-    def bundle_list_heads(self, bundle_path: Path) -> list[tuple[str, str]]:
-        """Return `(oid, refname)` pairs advertised by a Git bundle."""
-        proc = self._git(["bundle", "list-heads", str(bundle_path.resolve())])
-        heads: list[tuple[str, str]] = []
-        for line in proc.stdout.splitlines():
-            if not line:
-                continue
-            try:
-                raw_oid, raw_ref = line.split(b" ", 1)
-            except ValueError as exc:
-                raise VerificationError(f"malformed bundle head line: {line!r}") from exc
-            try:
-                oid = raw_oid.decode("ascii")
-                refname = raw_ref.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise VerificationError(f"non-UTF-8 bundle head line: {line!r}") from exc
-            if not _OID_RE.fullmatch(oid):
-                raise VerificationError(f"invalid bundle head OID: {oid!r}")
-            if not refname:
-                raise VerificationError(f"empty bundle head refname in line: {line!r}")
-            heads.append((oid, refname))
-        return heads
-
-    def bundle_fetch(self, bundle_path: Path, refspecs: Sequence[str]) -> None:
-        """Fetch selected refspecs from a Git bundle without importing tags."""
-        if refspecs:
-            self._git(["fetch", "--no-tags", "--", str(bundle_path.resolve()), *refspecs])
 
     # -- Remote alias resolution --
 

@@ -805,3 +805,403 @@ def test_switching_work_branch_blocks_delta_and_recovers_after_full_push(
     pull_b = epull(repo_b, Config.from_repo(repo_b))
     assert pull_b.work_status == "checked_out"
     assert (dev_b / "doc.md").read_bytes() == b"v2 on new\n"
+
+
+def test_shallow_repo_rejected_by_epush_and_full_bundle_standalone_verified(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    """Shallow repos cannot epush; standalone full-bundle verification catches incomplete bundles."""
+    recipient, identity = age_keypair
+
+    # Seed a full 2-commit repo and push a valid baseline backup first.
+    src = _init_device(tmp_path / "src")
+    _commit_file(src, "doc.md", b"v1\n", "c1")
+    c2 = _commit_file(src, "doc.md", b"v2\n", "c2")
+    write_config(
+        src,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    src_repo = Repo.open(src)
+    baseline = epush(src_repo, Config.from_repo(src_repo))
+    assert baseline.outer_commit is not None
+
+    # Create a depth=1 shallow clone of `src`.
+    shallow = tmp_path / "shallow"
+    _git(tmp_path, "clone", "--depth=1", f"file://{src}", str(shallow))
+    _git(shallow, "config", "user.name", "Author")
+    _git(shallow, "config", "user.email", "author@example.com")
+    write_config(
+        shallow,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    shallow_repo = Repo.open(shallow)
+    assert shallow_repo.is_shallow() is True
+
+    # epush refuses shallow repos before touching the remote backup.
+    with pytest.raises(ConfigError, match="unshallow"):
+        epush(shallow_repo, Config.from_repo(shallow_repo), full=True)
+    assert _git(bare_git_repo, "rev-parse", "refs/heads/main") == baseline.outer_commit
+
+    # Even if called directly, standalone full-bundle verification catches shallow bundles.
+    rec_oid = ensure_records_root(shallow_repo)
+    stage = tmp_path / "shallow_stage"
+    stage.mkdir()
+    with pytest.raises(VerificationError, match="standalone import verification"):
+        _create_verified_encrypted_bundle(
+            shallow_repo,
+            ["refs/heads/main", RECORDS_REF],
+            {(c2, "refs/heads/main"), (rec_oid, RECORDS_REF)},
+            stage,
+            "base.age",
+            recipients=(recipient,),
+            identities=[],
+            chunk_size_bytes=64 * 1024,
+            age_bin="age",
+            verify_standalone=True,
+        )
+
+    # After unshallowing, pushing to a fresh remote succeeds and recovers cleanly in an empty repo.
+    _git(shallow, "fetch", "--unshallow")
+    assert shallow_repo.is_shallow() is False
+    fresh_remote = tmp_path / "fresh_remote.git"
+    fresh_remote.mkdir()
+    _git(fresh_remote, "init", "--bare")
+    write_config(
+        shallow,
+        work_branch="main",
+        remote=fresh_remote,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    res = epush(shallow_repo, Config.from_repo(shallow_repo))
+    assert res.mode == "full"
+
+    empty_dev = _init_device(tmp_path / "empty_dev")
+    write_config(
+        empty_dev,
+        work_branch="main",
+        remote=fresh_remote,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    empty_repo = Repo.open(empty_dev)
+    pull_res = epull(empty_repo, Config.from_repo(empty_repo))
+    assert pull_res.work_status == "checked_out"
+    assert (empty_dev / "doc.md").read_bytes() == b"v2\n"
+    empty_repo.fsck_full()
+
+
+def test_protocol_manual_recovery_script_end_to_end(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+) -> None:
+    """Execute the exact bash recovery script in docs/PROTOCOL.md §4.1 across base, deltas & chunks."""
+    import re
+    import subprocess
+
+    from fossils.records import verify_proof_tree_entry
+
+    protocol_md = (Path(__file__).resolve().parents[2] / "docs" / "PROTOCOL.md").read_text(
+        encoding="utf-8"
+    )
+    sec_match = re.search(
+        r"### 4\.1 .*?```bash\n(.*?)\n```",
+        protocol_md,
+        flags=re.DOTALL,
+    )
+    assert sec_match is not None, "could not locate §4.1 bash recovery block in docs/PROTOCOL.md"
+    script_path = tmp_path / "recover.sh"
+    script_path.write_text(sec_match.group(1) + "\n", encoding="utf-8")
+
+    _recipient, identity = age_keypair
+    author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    backend = FakeOtsBackend(block_height=840000, confirmed=True)
+
+    # Non-default remote branch ("vault-enc" while bare HEAD is "main") & non-default work branch.
+    src = _init_device(tmp_path / "src")
+    _git(src, "checkout", "-b", "book")
+    payload = os.urandom(90 * 1024)
+    c1 = _commit_file(src, "blob.bin", payload, "c1")
+    h1, pid1 = _admit_commit(src, c1, ssh_ed25519_key, backend, block_height=840001)
+    write_config(
+        src,
+        signing_key=ssh_ed25519_key,
+        work_branch="book",
+        remote=bare_git_repo,
+        remote_branch="vault-enc",
+        age_identities=[identity],
+    )
+    src_repo = Repo.open(src)
+
+    def _run_manual_recovery(run_dir: Path, remote_dir: Path, remote_br: str, work_br: str) -> Path:
+        run_dir.mkdir()
+        env = os.environ.copy()
+        env.update(
+            {
+                "REMOTE_URL": str(remote_dir),
+                "REMOTE_BRANCH": remote_br,
+                "WORK_BRANCH": work_br,
+                "AGE_KEY": str(identity),
+            }
+        )
+        subprocess.run(["bash", str(script_path)], cwd=run_dir, env=env, check=True)
+        return run_dir / "restored-repo"
+
+    # 1. Base-only (chunked .part directory) recovery.
+    epush(src_repo, Config.from_repo(src_repo), chunk_size_bytes=32 * 1024)
+    r_base = _run_manual_recovery(tmp_path / "rec_base", bare_git_repo, "vault-enc", "book")
+    assert _git(r_base, "rev-parse", "refs/heads/book") == c1
+    assert _git(r_base, "rev-parse", RECORDS_REF) == src_repo.resolve_ref(RECORDS_REF)
+    assert (r_base / "blob.bin").read_bytes() == payload
+
+    # 2. Add all three delta kinds: work-only, records-only, and both work + records.
+    c2 = _commit_file(src, "story.md", b"ch2\n", "c2")
+    epush(src_repo, Config.from_repo(src_repo))  # delta/000001 (work only)
+    _admit_commit(src, c2, ssh_ed25519_key, backend, block_height=840002)
+    epush(src_repo, Config.from_repo(src_repo))  # delta/000002 (records only)
+    c3 = _commit_file(src, "story.md", b"ch3\n", "c3")
+    h3, pid3 = _admit_commit(src, c3, ssh_ed25519_key, backend, block_height=840003)
+    epush(src_repo, Config.from_repo(src_repo))  # delta/000003 (both)
+
+    r_full = _run_manual_recovery(tmp_path / "rec_all", bare_git_repo, "vault-enc", "book")
+    assert _git(r_full, "rev-parse", "refs/heads/book") == c3
+    assert _git(r_full, "rev-parse", RECORDS_REF) == src_repo.resolve_ref(RECORDS_REF)
+    assert (r_full / "story.md").read_bytes() == b"ch3\n"
+    assert (r_full / "blob.bin").read_bytes() == payload
+
+    # Verify formal proof recovered in refs/fossils/records (distinct from merely fetching the ref).
+    rec_repo = Repo.open(r_full)
+    rmap = load_records_map(rec_repo, rec_repo.resolve_ref(RECORDS_REF) or "")
+    assert set(rmap.proofs) >= {h1, h3}
+    _, height = verify_proof_tree_entry(
+        rec_repo,
+        rmap.proofs[h3][pid3],
+        h3,
+        pid3,
+        trusted_fps=frozenset({author_fp}),
+        ots_backend=backend,
+        strict_ots=True,
+    )
+    assert height == 840003
+    assert pid1 in rmap.proofs[h1]
+
+    # 3. SHA-256 work repository manual recovery.
+    src256 = _init_device(tmp_path / "src256", object_format="sha256")
+    c256 = _commit_file(src256, "note.md", b"sha256 work\n", "c1")
+    bare256 = tmp_path / "bare256.git"
+    bare256.mkdir()
+    _git(bare256, "init", "--bare")
+    write_config(
+        src256,
+        work_branch="main",
+        remote=bare256,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    epush(Repo.open(src256), Config.from_repo(Repo.open(src256)))
+    r_256 = _run_manual_recovery(tmp_path / "rec_256", bare256, "main", "main")
+    assert _git(r_256, "rev-parse", "refs/heads/main") == c256
+    assert (r_256 / "note.md").read_bytes() == b"sha256 work\n"
+
+
+def test_recipient_and_key_rotation_require_full_push_for_independent_recovery(
+    tmp_path: Path,
+    bare_git_repo: Path,
+) -> None:
+    """Adding, removing, or rotating age keys blocks delta epush until --full rebuilds base.age."""
+    from conftest import make_age_keypair
+
+    rec_a, id_a = make_age_keypair(tmp_path, "a.key")
+    rec_b, id_b = make_age_keypair(tmp_path, "b.key")
+    rec_c, id_c = make_age_keypair(tmp_path, "c.key")
+
+    dev_a = _init_device(tmp_path / "dev_a")
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[id_a],
+        age_recipients=[rec_b],
+    )
+    _commit_file(dev_a, "doc.md", b"v1\n", "c1")
+    repo_a = Repo.open(dev_a)
+    epush(repo_a, Config.from_repo(repo_a))
+
+    # 1. Adding recipient C (without --full) must be rejected on delta push.
+    _commit_file(dev_a, "doc.md", b"v2\n", "c2")
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[id_a],
+        age_recipients=[rec_b, rec_c],
+    )
+    with pytest.raises(ConflictError, match="epush --full"):
+        epush(repo_a, Config.from_repo(repo_a))
+
+    # After --full, A, B, and C can each independently recover from an empty repo!
+    epush(repo_a, Config.from_repo(repo_a), full=True)
+    for label, id_path in (("a", id_a), ("b", id_b), ("c", id_c)):
+        fresh = _init_device(tmp_path / f"rec_{label}")
+        write_config(
+            fresh,
+            work_branch="main",
+            remote=bare_git_repo,
+            remote_branch="main",
+            age_identities=[id_path],
+        )
+        res = epull(Repo.open(fresh), Config.from_repo(Repo.open(fresh)))
+        assert res.work_status == "checked_out"
+        assert (fresh / "doc.md").read_bytes() == b"v2\n"
+
+    # 2. Removing recipient B also blocks delta push until --full; afterward B cannot decrypt new tip.
+    _commit_file(dev_a, "doc.md", b"v3\n", "c3")
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[id_a],
+        age_recipients=[rec_c],
+    )
+    with pytest.raises(ConflictError, match="epush --full"):
+        epush(repo_a, Config.from_repo(repo_a))
+    epush(repo_a, Config.from_repo(repo_a), full=True)
+
+    fresh_b_after = _init_device(tmp_path / "rec_b_removed")
+    write_config(
+        fresh_b_after,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[id_b],
+    )
+    with pytest.raises(VerificationError, match="age decryption failed"):
+        epull(Repo.open(fresh_b_after), Config.from_repo(Repo.open(fresh_b_after)))
+
+    # 3. Rotating key IN-PLACE at the exact same identity file path must ALSO block delta push!
+    _rec_a2, id_a2 = make_age_keypair(tmp_path, "a_new.key")
+    id_a.write_bytes(id_a2.read_bytes())
+    _commit_file(dev_a, "doc.md", b"v4\n", "c4")
+    with pytest.raises(ConflictError, match="epush --full"):
+        epush(repo_a, Config.from_repo(repo_a))
+    epush(repo_a, Config.from_repo(repo_a), full=True)
+
+    # Both rotated A (same path) and C can independently recover v4 from scratch.
+    for label, id_path in (("a2", id_a), ("c2", id_c)):
+        fresh = _init_device(tmp_path / f"rec_{label}")
+        write_config(
+            fresh,
+            work_branch="main",
+            remote=bare_git_repo,
+            remote_branch="main",
+            age_identities=[id_path],
+        )
+        assert epull(Repo.open(fresh), Config.from_repo(Repo.open(fresh))).work_status == "checked_out"
+        assert (fresh / "doc.md").read_bytes() == b"v4\n"
+    assert rec_a != _rec_a2
+
+
+def test_epull_strict_raises_explicit_errors_and_recovers_after_fixing_conditions(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`epull --strict` raises VerificationError(3) for unverified records and ConflictError(4) for work."""
+    _, identity = age_keypair
+    author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    backend_ok = FakeOtsBackend(confirmed=True)
+    backend_offline = FakeOtsBackend(no_bitcoin_node=True)
+
+    dev_a = _init_device(tmp_path / "dev_a")
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    c1 = _commit_file(dev_a, "doc.md", b"v1\n", "c1")
+    _admit_commit(dev_a, c1, ssh_ed25519_key, backend_ok, block_height=860001)
+    repo_a = Repo.open(dev_a)
+    epush(repo_a, Config.from_repo(repo_a))
+
+    # 1. Missing trusted_fingerprints -> VerificationError (exit 3), while remote refs & work survive.
+    dev_b = _init_device(tmp_path / "dev_b")
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    repo_b = Repo.open(dev_b)
+    with pytest.raises(VerificationError, match="untrusted signing key") as exc_untrusted:
+        epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
+    assert exc_untrusted.value.exit_code == 3
+    assert repo_b.resolve_ref(REMOTE_RECORDS_REF) is not None
+    assert (dev_b / "doc.md").read_bytes() == b"v1\n"
+
+    # 2. Trusted key added, but OTS node unavailable -> VerificationError (exit 3) for deferred records.
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        trusted_fingerprints=[author_fp],
+    )
+    with pytest.raises(VerificationError, match="verification deferred") as exc_def:
+        epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_offline)
+    assert exc_def.value.exit_code == 3
+
+    # Once Bitcoin node is available, strict retry succeeds cleanly!
+    ok_res = epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
+    assert ok_res.records_status == "initialized"
+    assert ok_res.work_status == "synced"
+
+    # 3. Push v2 from A; dirty worktree on B -> ConflictError (exit 4) via Python API AND CLI!
+    _commit_file(dev_a, "doc.md", b"v2\n", "c2")
+    epush(repo_a, Config.from_repo(repo_a))
+    (dev_b / "dirty.txt").write_bytes(b"unsaved\n")
+
+    with pytest.raises(ConflictError, match="dirty_skipped") as exc_dirty:
+        epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
+    assert exc_dirty.value.exit_code == 4
+
+    monkeypatch.chdir(dev_b)
+    assert main(["epull", "--strict"]) == 4
+
+    # 4. Clean worktree, switch to another branch -> ConflictError (exit 4, branch_not_checked_out).
+    (dev_b / "dirty.txt").unlink()
+    _git(dev_b, "checkout", "-b", "other")
+    with pytest.raises(ConflictError, match="branch_not_checked_out") as exc_branch:
+        epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
+    assert exc_branch.value.exit_code == 4
+
+    # 5. Switch back to main and diverge -> ConflictError (exit 4, diverged).
+    _git(dev_b, "checkout", "main")
+    _commit_file(dev_b, "local.md", b"diverged\n", "div")
+    with pytest.raises(ConflictError, match="diverged") as exc_div:
+        epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
+    assert exc_div.value.exit_code == 4
+
+    # 6. Reset main to v1 and retry via CLI `fossils epull --strict` -> exit 0 and fast-forwards to v2!
+    _git(dev_b, "reset", "--hard", c1)
+    assert main(["epull", "--strict"]) == 0
+    assert (dev_b / "doc.md").read_bytes() == b"v2\n"

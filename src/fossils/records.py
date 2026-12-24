@@ -652,6 +652,7 @@ def validate_records_tree(
     trusted_fps: frozenset[str],
     ots_backend: OtsBackend | None = None,
     ots_bin: str = "ots",
+    strict_ots: bool = True,
 ) -> RecordsMap:
     """Enforce all Fossils admission rules on a records tree and return its `RecordsMap`."""
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(ots_bin)
@@ -677,7 +678,7 @@ def validate_records_tree(
                 materials_by_key[(h_hex, pid)],
                 trusted_fps=trusted_fps,
                 ots_backend=backend,
-                strict_ots=True,
+                strict_ots=strict_ots,
                 expected_h=h_hex,
                 expected_pid=pid,
             )
