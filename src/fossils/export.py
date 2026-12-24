@@ -25,7 +25,6 @@ from fossils.merkle import (
     format_merkle_v1,
     hash_regular_file,
     merkle_from_directory,
-    merkle_from_tree,
     open_regular_file,
     parse_inclusion_json,
     scan_directory_files,
@@ -45,8 +44,6 @@ from fossils.records import (
 )
 from fossils.signing import public_key_fingerprint, trusted_fingerprint_set
 from fossils.templates import VERIFY_MD
-
-_CANONICAL_MODES = frozenset({"100644"})
 
 
 @dataclass(frozen=True)
@@ -149,7 +146,7 @@ def export_proof(
     if snap_oid is None or m_proof_oid is None:
         raise VerificationError(f"no formal proof found for {DIGEST_SCHEME}/{m_hex}")
 
-    validate_normalized_snapshot(repo, snap_oid, m_hex)
+    tree = validate_normalized_snapshot(repo, snap_oid, m_hex)
     snap_entries = repo.ls_tree_recursive(snap_oid)
     selected_pid, selected_materials, selected_height = select_earliest_proof(
         repo,
@@ -163,7 +160,6 @@ def export_proof(
     inclusion_bytes: bytes | None = None
     total_files = len(snap_entries)
     if only:
-        tree = merkle_from_tree(repo, snap_oid, allowed_modes=_CANONICAL_MODES)
         indices = select_snapshot_indices([leaf.path for leaf in tree.leaves], only)
         inclusion_bytes = encode_inclusion_json(build_inclusion_proof(tree, indices))
         selected_paths = {tree.leaves[idx].path for idx in indices}

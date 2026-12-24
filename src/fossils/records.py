@@ -17,6 +17,7 @@ from fossils.merkle import (
     DIGEST_FILENAME,
     DIGEST_PREFIX,
     DIGEST_SCHEME,
+    MerkleTree,
     digest_hex,
     merkle_from_tree,
     open_regular_file,
@@ -638,8 +639,8 @@ def validate_normalized_snapshot(
     repo: Repo,
     snap_tree_oid: str,
     expected_hex: str,
-) -> None:
-    """Validate that a snapshot tree contains only canonical `100644` blobs and non-empty `040000` subtrees matching `expected_hex`."""
+) -> MerkleTree:
+    """Validate that a snapshot tree contains only canonical `100644` blobs and non-empty `040000` subtrees matching `expected_hex`, returning its `MerkleTree`."""
     empty_oid = repo.empty_tree_oid()
     for entry in repo.ls_tree_recursive_with_trees(snap_tree_oid):
         if entry.obj_type == "tree":
@@ -651,16 +652,17 @@ def validate_normalized_snapshot(
                 raise VerificationError(
                     f"empty subtree not allowed in normalized snapshot: {entry.path!r}"
                 )
-    raw_digest = merkle_from_tree(
+    tree = merkle_from_tree(
         repo,
         snap_tree_oid,
         allowed_modes=_CANONICAL_MODES,
-    ).root
-    actual_hex = digest_hex(raw_digest)
+    )
+    actual_hex = digest_hex(tree.root)
     if actual_hex != expected_hex:
         raise VerificationError(
             f"snapshot digest mismatch: directory key {expected_hex}, actual {actual_hex}"
         )
+    return tree
 
 
 def validate_records_history(
