@@ -1,15 +1,15 @@
 # Fossils
 
-**Prove you created your work before a specific point in time—without trusting a centralized notary or exposing your private drafts.**
+**Cryptographically timestamp and sign Git snapshots of private work—without exposing the work itself or relying on a single notary.**
 
-Fossils is a Git-native CLI for writers, researchers, artists, and engineers who want long-term, cryptographically verifiable proof of authorship and existence. It keeps your unpublished work completely private while letting you anchor proofs to Bitcoin, back up and sync encrypted repositories across devices, publish zero-leakage public proofs, and export self-contained evidence packages that anyone can verify years later—even if Fossils itself no longer exists.
+Fossils is a Git-native CLI for writers, researchers, artists, and engineers who want independently verifiable proof that a specific work snapshot and signature existed by a given time. It lets you anchor Ed25519-signed digests to Bitcoin via OpenTimestamps, sync `age`-encrypted Git bundles across devices, publish verifiable proof records without exposing work contents or private history, and export standalone evidence folders built on open formats and standard tools.
 
 ## What You Can Do With It
 
-- **Timestamp unpublished work privately**: Hash a Git snapshot (`Go dirhash h1:`), sign it with your OpenSSH Ed25519 key, and anchor the signature to the Bitcoin blockchain via OpenTimestamps—only a digest leaves your machine.
-- **Sync private work & proofs across devices**: Encrypt full and incremental (`delta`) Git bundles with `age` and push them to any ordinary Git remote (GitHub, Gitea, or a bare SSH server). The host only ever sees opaque `.age` ciphertext chunks.
-- **Publish public proof without leaking drafts**: Push only verifiable proof records (`digest.h1`, `author.pub`, `work.sig`, `signed.ots`) to a separate public Git branch—zero manuscript text, commit messages, or private history leak out.
-- **Prove authorship independently**: When you release a work or need to settle a dispute, export a standalone folder (`work/`, `proof/`, and `VERIFY.md`). Anyone can verify it offline or against Bitcoin using standard tools (`ssh-keygen`, `ots`, and Go `dirhash`).
+- **Timestamp private work without publishing it**: Hash a Git snapshot (`Go dirhash h1:`), sign it with your OpenSSH Ed25519 key, and anchor the signed digest to Bitcoin via OpenTimestamps—only a cryptographic commitment is sent to OTS calendars, never your work contents.
+- **Sync encrypted work & proofs across devices**: Encrypt full and incremental (`delta`) Git bundles for your configured work branch and formal records with `age`, and push them to any ordinary Git remote (GitHub, Gitea, or a bare SSH server). The host cannot read your work contents, filenames, or private commit history without the decryption key (though it can still observe ciphertext size, sync timing, and outer repository metadata).
+- **Publish verifiable proofs without exposing work contents**: Push only proof records (`digest.h1`, `author.pub`, `work.sig`, `signed.ots`) and `VERIFY.md` to a separate public Git branch—never work contents, original filenames, or private Git history. Published proofs intentionally allow anyone with a candidate copy of the work to verify a match, and records sharing a public key can be linked.
+- **Export standalone evidence for independent verification**: Export a folder containing `work/`, `proof/`, and `VERIFY.md`. Anyone can verify the work digest and Ed25519 signature offline with standard tools (`ssh-keygen` and Go `dirhash`), and verify the Bitcoin timestamp anchor with `ots` against a Bitcoin verification environment.
 
 ## How It Works
 
@@ -33,8 +33,8 @@ External remotes
 
 - **Keep your Git workflow untouched**: Commit, branch, amend, and rebase as you normally do. Fossils stays out of your working tree and never forces a new editor, folder layout, or platform.
 - **No accounts, no vendor lock-in**: Works with your own SSH and `age` keys on any plain Git remote—GitHub, Gitea, a self-hosted server, or an offline USB drive. There is no third-party service to sign up for or shut down.
-- **Private by default, public only on your terms**: Encrypted sync hides everything from the hosting server; publishing proofs shares only cryptographic receipts—never drafts, filenames, or commit history.
-- **Your evidence outlives this tool**: Proofs are anchored to your work's content rather than a fragile commit hash or platform account. Any stamped version can be exported and verified years later with standard command-line tools.
+- **Private by default, public only on your terms**: Encrypted sync protects the confidentiality of synced Git objects against hosts without your `age` key; publishing proofs shares only cryptographic receipts—never work contents, original filenames, or private commit history.
+- **Your evidence outlives this tool**: Proofs use publicly documented formats and standard tools to minimize dependence on Fossils itself. As long as you retain the work, proof files, specification, and verifiable Bitcoin chain data, anyone can verify exported evidence years later even if Fossils is no longer maintained.
 
 ## Typical Workflow
 
@@ -57,7 +57,7 @@ fossils epush
 # 6. Optionally publish proofs (without work text) to a public branch
 fossils publish --all
 
-# 7. Export a self-contained verification bundle for any stamped commit or h1:<base64>
+# 7. Export a standalone evidence folder for any stamped commit or h1:<base64>
 fossils export HEAD ./evidence-v1
 fossils verify ./evidence-v1/proof ./evidence-v1/work
 ```
@@ -126,6 +126,23 @@ For multi-device signing keys, append extra fingerprints to `[keys].trusted_fing
 | `fossils verify <proof_dir> [<work_dir> \| --work <work_dir>]` | Independently verify a proof directory (and optionally match a `work/` directory's Go `dirhash`) |
 
 `<version>` accepts a Git commit revision or `h1:<base64>`.
+
+## Scope, Privacy & Trust Boundaries
+
+### Data Scope & Visibility
+
+| Scope | Included / Visible | Not Included / Protected |
+| --- | --- | --- |
+| **Encrypted sync (`epush` / `epull`)** | Configured `[sync].work_branch` Git history and admitted `refs/fossils/records` (formal proofs + normalized snapshots) | Uncommitted working-tree edits, untracked files, other Git branches, unconfirmed `.git/fossils/pending/` requests, `.git/fossils/config.toml`, signing/decryption private keys, and external Git LFS objects |
+| **Encrypted remote host** | Ciphertext sizes, `.part` chunk counts, push timestamps/frequency, outer commit history, and account/network metadata (no traffic obfuscation or anonymity) | Plaintext work contents, original filenames, private commit messages, and inner Git history (protected by `age` AEAD) |
+| **Public proofs branch (`publish`)** | `digest.h1`, `author.pub`, `work.sig`, `signed.ots`, `README.md`, and `VERIFY.md` (allows third parties to match candidate work or link records sharing a public key) | Work contents, `snapshots/`, original filenames, and private Git history |
+
+### Guarantees & Assumptions
+
+- **Existence & signature, not legal authorship**: Proofs establish that a specific work snapshot and an Ed25519 signature over its digest existed no later than a Bitcoin block time. Real-world identity, independent creation, originality, and legal ownership require separate evidence.
+- **Verification layers**: Checking `digest.h1` against `work/` and verifying `work.sig` against `author.pub` work completely offline. Full timestamp verification (`ots verify`) additionally requires a Bitcoin verification environment (such as a local node or trusted block header data).
+- **Tamper-evidence ≠ availability**: Content digests, signatures, timestamps, and G-Set merge rules detect tampering and prevent silent proof stripping during normal sync, but they do not guarantee durability or availability. Managing backup redundancy, key custody, and remote uptime remains your responsibility.
+- **Trust assumptions**: Security relies on a trusted local OS environment, proper custody of your SSH signing key and `age` identity, correct implementations of `git`/`openssh`/`age`/`ots`, and Bitcoin consensus / verification node assumptions. See [docs/PROTOCOL.md](./docs/PROTOCOL.md) for the full technical specification.
 
 ## Development Setup & Tests
 

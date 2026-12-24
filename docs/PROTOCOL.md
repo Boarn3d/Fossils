@@ -181,5 +181,9 @@ Every exported folder (`fossils export`) and every published branch (`fossils pu
 
 ## 5. Security Boundaries
 
-- **Protected**: Proof forgery or backdating (Ed25519 + Bitcoin PoW), proof stripping across devices (G-Set monotonicity), ciphertext eavesdropping or tampering on the sync remote (`age` AEAD), private work leakage on the public proof branch (isolated tree), and host Git config/hook/ignore interference.
-- **Assumed trusted**: Your local machine, your OpenSSH signing private key, your `age` decryption identity, and the Bitcoin node used for `ots verify`.
+- **Protected**: Proof forgery or backdating (Ed25519 + Bitcoin PoW), proof stripping across devices (G-Set monotonicity), ciphertext eavesdropping or tampering on the sync remote (`age` AEAD), work content and private history exposure on the public proof branch (isolated tree), and host Git config/hook/ignore interference.
+- **Not protected / out of scope**:
+  - **Authorship & identity**: Cryptographic proofs establish snapshot existence and possession of the signing private key by a Bitcoin block time; real-world identity, originality, and legal rights require separate evidence.
+  - **Remote & network metadata**: The encrypted sync host can observe ciphertext sizes, chunk counts, push timestamps/frequency, outer commit history, and network/account metadata; published proofs expose digests, public keys, signatures, and timestamps (allowing correlation across records sharing a key or verification of candidate work).
+  - **Sync scope & availability**: Encrypted sync covers only the configured `work_branch` and `refs/fossils/records`—not uncommitted files, untracked files, other branches, `.git/fossils/pending/`, `.git/fossils/config.toml`, private keys, or external Git LFS objects. Tamper-evident proofs do not replace backup redundancy, key backups, or remote availability.
+- **Assumed trusted**: Your local operating system and execution environment, custody of your OpenSSH signing key and `age` decryption identity, the underlying `git` / `openssh` / `age` / `ots` implementations, and the Bitcoin consensus and verification node used for `ots verify`.
