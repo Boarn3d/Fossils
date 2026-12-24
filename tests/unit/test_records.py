@@ -12,8 +12,10 @@ from conftest import FakeOtsBackend, admit_proof_for_test, commit_files, git, ma
 from fossils.dirhash import digest_hex, format_h1, hash_tree
 from fossils.git import Config, ConfigError, FossilsError, Repo, TreeEntry, VerificationError
 from fossils.records import (
+    PROOF_MAX_SIZES,
     RECORDS_REF,
     ProofMaterials,
+    build_proofs_subtree,
     commit_admitted_proof,
     compute_proof_id,
     ensure_records_root,
@@ -21,8 +23,10 @@ from fossils.records import (
     merge_records_commits,
     normalize_snapshot_tree,
     parse_version_selector,
+    read_proofs_subtree_batch,
     validate_digest_h1,
     validate_records_tree,
+    write_proof_tree,
 )
 from fossils.signing import (
     derive_public_key,
@@ -602,3 +606,135 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     )
     with pytest.raises(VerificationError, match="too deep"):
         normalize_snapshot_tree(repo, c1)
+
+
+def test_batch_validate_merge_and_only_keys_fail_closed(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Batch proof verification handles empty/multi-proof trees, only_keys, and tampered deltas."""
+    repo = Repo.open(tmp_git_repo)
+    backend = FakeOtsBackend(confirmed=True)
+    trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
+
+    # Empty records tree passes validate_records_tree.
+    base_oid = ensure_records_root(repo)
+    empty_map = validate_records_tree(repo, base_oid, trusted_fps=trusted, ots_backend=backend)
+    assert empty_map.proofs == {} and empty_map.snapshots == {}
+
+    # Admit 3 proofs across 2 commits (two proofs for c1, one for c2) and validate.
+    c1 = commit_files(tmp_git_repo, {"a.md": b"v1\n"}, msg="c1")
+    c2 = commit_files(tmp_git_repo, {"a.md": b"v2\n"}, msg="c2")
+    h1, pid1a, _ = admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=810001),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    local_oid = repo.resolve_ref(RECORDS_REF)
+    assert local_oid is not None
+
+    _, pid1b, _ = admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=810002),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    h2, pid2, _ = admit_proof_for_test(
+        repo,
+        commit_oid=c2,
+        materials=_make_materials(tmp_git_repo, c2, ssh_ed25519_key, block_height=810003),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    multi_oid = repo.resolve_ref(RECORDS_REF)
+    assert multi_oid is not None
+    rmap = validate_records_tree(repo, multi_oid, trusted_fps=trusted, ots_backend=backend)
+    assert set(rmap.proofs[h1]) == {pid1a, pid1b}
+    assert set(rmap.proofs[h2]) == {pid2}
+
+    # read_proofs_subtree_batch(only_keys=...) loads only requested keys and rejects missing keys.
+    proofs_tree = repo.resolve_ref(f"{multi_oid}:proofs")
+    assert proofs_tree is not None
+    tree_oids, subset = read_proofs_subtree_batch(
+        repo, proofs_tree, only_keys=frozenset({(h1, pid1b), (h2, pid2)})
+    )
+    assert set(tree_oids) == {(h1, pid1b), (h2, pid2)}
+    assert set(subset) == {(h1, pid1b), (h2, pid2)}
+    with pytest.raises(VerificationError, match="missing"):
+        read_proofs_subtree_batch(repo, proofs_tree, only_keys=frozenset({(h1, "0" * 64)}))
+
+    # Mismatched digest directory key (proof for h1 placed under h2) fails validate_records_tree.
+    swapped_proofs = build_proofs_subtree(repo, {h2: {pid1a: rmap.proofs[h1][pid1a]}})
+    snaps_h1 = repo.mktree([TreeEntry("040000", "tree", rmap.snapshots[h2], h2.encode("ascii"))])
+    snaps_tree = repo.mktree([TreeEntry("040000", "tree", snaps_h1, b"h1")])
+    swapped_root = repo.mktree(
+        [
+            TreeEntry("040000", "tree", swapped_proofs, b"proofs"),
+            TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
+        ]
+    )
+    with pytest.raises(VerificationError, match="does not match directory key"):
+        validate_records_tree(repo, swapped_root, trusted_fps=trusted, ots_backend=backend)
+
+    # Oversized proof blob fails validate_records_tree.
+    oversized_mat = ProofMaterials(
+        digest_h1=subset[(h2, pid2)].digest_h1,
+        author_pub=subset[(h2, pid2)].author_pub,
+        work_sig=b"x" * (PROOF_MAX_SIZES["work.sig"] + 1),
+        signed_ots=subset[(h2, pid2)].signed_ots,
+    )
+    oversized_pid = compute_proof_id(oversized_mat)
+    oversized_proofs = build_proofs_subtree(
+        repo, {h2: {oversized_pid: write_proof_tree(repo, oversized_mat)}}
+    )
+    oversized_root = repo.mktree(
+        [
+            TreeEntry("040000", "tree", oversized_proofs, b"proofs"),
+            TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
+        ]
+    )
+    with pytest.raises(VerificationError, match="exceeds maximum allowed"):
+        validate_records_tree(repo, oversized_root, trusted_fps=trusted, ots_backend=backend)
+
+    # merge_records_commits merges valid multi-proof delta cleanly (local_oid -> multi_oid).
+    merged_oid = merge_records_commits(
+        repo, local_oid, multi_oid, trusted_fps=trusted, ots_backend=backend
+    )
+    assert merged_oid == multi_oid
+
+    # merge_records_commits rejects a remote delta containing an untrusted new proof.
+    stranger_key = tmp_path / "stranger_merge_ed25519"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(stranger_key), "-q"],
+        check=True,
+        capture_output=True,
+    )
+    stranger_mat = _make_materials(tmp_git_repo, c2, stranger_key, block_height=810009)
+    stranger_pid = compute_proof_id(stranger_mat)
+    bad_proofs = build_proofs_subtree(
+        repo,
+        {
+            h1: {pid1a: rmap.proofs[h1][pid1a]},
+            h2: {stranger_pid: write_proof_tree(repo, stranger_mat)},
+        },
+    )
+    both_snaps = repo.mktree(
+        [
+            TreeEntry("040000", "tree", rmap.snapshots[h], h.encode("ascii"))
+            for h in sorted((h1, h2))
+        ]
+    )
+    bad_root = repo.mktree(
+        [
+            TreeEntry("040000", "tree", bad_proofs, b"proofs"),
+            TreeEntry("040000", "tree", repo.mktree([TreeEntry("040000", "tree", both_snaps, b"h1")]), b"snapshots"),
+        ]
+    )
+    bad_remote = repo.commit_tree(bad_root, [local_oid], "untrusted remote proof")
+    with pytest.raises(VerificationError, match="untrusted"):
+        merge_records_commits(repo, local_oid, bad_remote, trusted_fps=trusted, ots_backend=backend)
+
