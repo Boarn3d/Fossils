@@ -632,7 +632,7 @@ def test_publish_all_incremental_verifies_only_new_proofs(
     ssh_ed25519_key: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Incremental `publish --all` skips crypto checks for byte-identical remote proofs."""
+    """Incremental `publish --all` never touches `snapshots/` and skips crypto for remote proofs."""
     backend = FakeOtsBackend(confirmed=True)
     dev = _init_repo(tmp_path / "dev")
     _git(dev, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
@@ -644,7 +644,15 @@ def test_publish_all_incremental_verifies_only_new_proofs(
     repo = Repo.open(dev)
     cfg = Config.from_repo(repo)
 
-    # Initial publish verifies all 3 proofs.
+    # Initial publish verifies all 3 proofs and never touches `snapshots/`.
+    orig_resolve = Repo.resolve_ref
+    touched_specs: list[str] = []
+
+    def _spy_resolve(self: Repo, ref: str) -> str | None:
+        touched_specs.append(ref)
+        return orig_resolve(self, ref)
+
+    monkeypatch.setattr(Repo, "resolve_ref", _spy_resolve)
     init_backend = FakeOtsBackend(confirmed=True)
     res_init = publish_proofs(
         repo,
@@ -654,8 +662,10 @@ def test_publish_all_incremental_verifies_only_new_proofs(
         branch="proofs",
         ots_backend=init_backend,
     )
+    monkeypatch.setattr(Repo, "resolve_ref", orig_resolve)
     assert len(res_init.published_paths) == 3
     assert init_backend.verify_strict_calls == 3
+    assert not any("snapshots" in spec for spec in touched_specs)
 
     from fossils import records as records_mod
 

@@ -151,20 +151,14 @@ def _select_and_verify_proofs(
                         f"immutable proof path conflict at proofs/h1/{h_hex}/{pid}/"
                     )
                 continue
-            verified_h, computed_pid, _ = verify_proof_materials(
+            verify_proof_materials(
                 materials,
                 trusted_fps=trusted_fps,
                 ots_backend=backend,
                 strict_ots=True,
+                expected_h=h_hex,
+                expected_pid=pid,
             )
-            if verified_h != h_hex:
-                raise VerificationError(
-                    f"proof digest {verified_h} does not match directory key {h_hex}"
-                )
-            if computed_pid != pid:
-                raise VerificationError(
-                    f"proof-id {computed_pid} does not match directory name {pid}"
-                )
         return local_proofs
 
     assert version is not None
