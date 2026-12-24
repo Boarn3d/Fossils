@@ -19,7 +19,7 @@ This document specifies the exact on-disk formats, cryptographic constructions, 
 
 Given a Git tree or exported `work/` directory:
 
-1. Walk all regular files (rejecting symlinks, submodules, Git LFS v1 pointers, FIFOs/devices, control characters, empty/`.`/`..` segments, `.git` components, non-UTF-8 paths, and case-folding path collisions).
+1. Walk all regular files (rejecting symlinks, submodules, Git LFS v1 pointers, FIFOs/devices, control characters, backslashes (`\`), empty/`.`/`..` segments, `.git` components, non-UTF-8 paths, and case-folding path collisions).
 2. Read each file's raw bytes as-is (no CRLF conversion, no Unicode normalization). Ignore empty directories, file permissions, and timestamps.
 3. Sort relative paths (using `/` separators, no leading `/`) by UTF-8 byte order ascending.
 4. Compute the RFC 6962 binary Merkle Tree root with domain-separated SHA-256 hashes (preventing second-preimage attacks):
