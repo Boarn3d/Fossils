@@ -12,6 +12,7 @@ from typing import Protocol
 
 from fossils.git import FossilsError, VerificationError
 
+MAX_OTS_BYTES = 1024 * 1024
 _OTS_TIMEOUT_SECONDS = 60
 # Fixed 33-byte OpenTimestamps v1 header + OpSHA256 file hash opcode (0x08).
 _OTS_V1_SHA256_PREFIX = (
@@ -29,6 +30,15 @@ def _validate_ots_header(ots_bytes: bytes) -> None:
         _OTS_V1_SHA256_PREFIX
     ):
         raise VerificationError("OTS proof must use v1 SHA-256 header")
+
+
+def _read_bounded_ots(path: Path) -> bytes:
+    size = path.stat().st_size
+    if size > MAX_OTS_BYTES:
+        raise VerificationError(
+            f"OTS proof size {size} exceeds maximum allowed {MAX_OTS_BYTES} bytes"
+        )
+    return path.read_bytes()
 
 
 @dataclass(frozen=True)
@@ -140,7 +150,7 @@ class CliOtsBackend:
             ots_path = tmp_path / "signed.ots"
             if not ots_path.is_file():
                 raise FossilsError("ots stamp did not create signed.ots")
-            return ots_path.read_bytes()
+            return _read_bounded_ots(ots_path)
 
     def upgrade(self, ots_bytes: bytes) -> bytes:
         with tempfile.TemporaryDirectory(prefix="fossils-ots-upgrade-") as tmpdir:
@@ -151,7 +161,7 @@ class CliOtsBackend:
             if proc.returncode != 0:
                 stderr = proc.stderr.decode("utf-8", errors="replace").strip()
                 raise FossilsError(f"ots upgrade failed (exit {proc.returncode}): {stderr}")
-            return copy_path.read_bytes()
+            return _read_bounded_ots(copy_path)
 
     def verify_strict(self, signed_bytes: bytes, ots_bytes: bytes) -> OtsResult:
         _validate_ots_header(ots_bytes)

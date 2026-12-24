@@ -306,3 +306,53 @@ def test_cli_stamp_export_verify_and_arg_validation(
     os.mkfifo(bad_proof / "digest.h1")
     with pytest.raises(VerificationError, match="regular file"):
         verify_proof_dir(bad_proof, ots_backend=backend)
+
+
+def test_cli_stamp_update_rejects_oversized_ots_upgrade_from_shim(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An OTS shim returning a 1048577-byte signed.ots on upgrade must fail without admission."""
+    import sys
+
+    shim = tmp_path / "fake-ots"
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        "import hashlib, pathlib, sys\n"
+        "HDR = b'\\x00OpenTimestamps\\x00\\x00Proof\\x00\\xbf\\x89\\xe2\\xe8\\x84\\xe8\\x92\\x94\\x01\\x08'\n"
+        "cmd, path = sys.argv[1], pathlib.Path(sys.argv[2])\n"
+        "if cmd == 'stamp':\n"
+        "    root = hashlib.sha256(path.read_bytes()).digest()\n"
+        "    path.with_name(path.name + '.ots').write_bytes(HDR + root + b'\\x00' * 16)\n"
+        "elif cmd == 'upgrade':\n"
+        "    prefix = path.read_bytes()[:65]\n"
+        "    path.write_bytes(prefix + b'\\x00' * (1024 * 1024 + 1 - len(prefix)))\n"
+        "else:\n"
+        "    sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+
+    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    _git(tmp_git_repo, "config", "--local", "fossils.otsBin", str(shim))
+    (tmp_git_repo / "work.txt").write_bytes(b"hello\n")
+    _git(tmp_git_repo, "add", "work.txt")
+    _git(tmp_git_repo, "commit", "-m", "v1")
+
+    monkeypatch.chdir(tmp_git_repo)
+    assert main(["stamp"]) == 0
+    assert "pending created:" in capsys.readouterr().out
+
+    assert main(["stamp", "--update"]) == 0
+    out = capsys.readouterr()
+    assert "upgrade deferred" in out.out
+    assert "exceeds maximum allowed" in out.out
+    assert "admitted:" not in out.out
+
+    repo = Repo.open(tmp_git_repo)
+    assert repo.resolve_ref(RECORDS_REF) is None
+    pending_dirs = list((repo.common_dir / "fossils" / "pending").iterdir())
+    assert len(pending_dirs) == 1

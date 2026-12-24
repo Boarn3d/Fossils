@@ -19,7 +19,7 @@ from conftest import (
 )
 
 from fossils.git import FossilsError, VerificationError
-from fossils.ots import CliOtsBackend, OtsResult, PendingOtsError
+from fossils.ots import MAX_OTS_BYTES, CliOtsBackend, OtsResult, PendingOtsError
 
 
 def _info_stdout(signed_bytes: bytes, *heights: int, include_pending: bool = False) -> bytes:
@@ -261,6 +261,28 @@ def test_cli_ots_backend_stamp_and_upgrade(monkeypatch: pytest.MonkeyPatch) -> N
     backend = CliOtsBackend("ots")
     assert backend.stamp(signed) == pending_bytes
     assert backend.upgrade(pending_bytes) == upgraded_bytes
+
+    # Exact MAX_OTS_BYTES (1048576) passes; MAX_OTS_BYTES + 1 raises VerificationError.
+    exact_payload = b"A" * MAX_OTS_BYTES
+    oversized_payload = b"A" * (MAX_OTS_BYTES + 1)
+
+    def _run_payload(payload: bytes):
+        def _inner(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            target = Path(f"{cmd[2]}.ots") if cmd[1] == "stamp" else Path(cmd[2])
+            target.write_bytes(payload)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        return _inner
+
+    monkeypatch.setattr(subprocess, "run", _run_payload(exact_payload))
+    assert len(backend.stamp(signed)) == MAX_OTS_BYTES
+    assert len(backend.upgrade(pending_bytes)) == MAX_OTS_BYTES
+
+    monkeypatch.setattr(subprocess, "run", _run_payload(oversized_payload))
+    with pytest.raises(VerificationError, match="exceeds maximum allowed"):
+        backend.stamp(signed)
+    with pytest.raises(VerificationError, match="exceeds maximum allowed"):
+        backend.upgrade(pending_bytes)
 
 
 def test_real_ots_binary_cli_contract() -> None:

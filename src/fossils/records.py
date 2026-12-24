@@ -18,7 +18,7 @@ from fossils.git import (
     TreeEntry,
     VerificationError,
 )
-from fossils.ots import CliOtsBackend, OtsBackend
+from fossils.ots import MAX_OTS_BYTES, CliOtsBackend, OtsBackend
 from fossils.signing import (
     normalize_public_key,
     public_key_fingerprint,
@@ -32,7 +32,7 @@ PROOF_MAX_SIZES: dict[str, int] = {
     "digest.h1": 64,
     "author.pub": 1024,
     "work.sig": 65536,
-    "signed.ots": 1024 * 1024,
+    "signed.ots": MAX_OTS_BYTES,
 }
 
 _DIGEST_H1_RE = re.compile(rb"\Ah1:[A-Za-z0-9+/]{43}=\n\Z")
@@ -154,6 +154,20 @@ def normalize_snapshot_tree(repo: Repo, tree_oid: str) -> str:
         raise VerificationError("snapshot tree is too deep") from exc
 
 
+def _validate_proof_sizes(materials: ProofMaterials) -> None:
+    for fname, data in (
+        ("digest.h1", materials.digest_h1),
+        ("author.pub", materials.author_pub),
+        ("work.sig", materials.work_sig),
+        ("signed.ots", materials.signed_ots),
+    ):
+        max_bytes = PROOF_MAX_SIZES[fname]
+        if len(data) > max_bytes:
+            raise VerificationError(
+                f"proof file {fname!r} size {len(data)} exceeds maximum allowed {max_bytes} bytes"
+            )
+
+
 def verify_proof_materials(
     materials: ProofMaterials,
     *,
@@ -164,6 +178,7 @@ def verify_proof_materials(
     expected_pid: str | None = None,
 ) -> tuple[str, str, int]:
     """Verify digest, public key format/trust, OpenSSH signature, and OTS attestation."""
+    _validate_proof_sizes(materials)
     h_hex = validate_digest_h1(materials.digest_h1)
     if expected_h is not None and h_hex != expected_h:
         raise VerificationError(
@@ -430,6 +445,7 @@ def read_proof_tree(repo: Repo, proof_tree_oid: str) -> ProofMaterials:
 
 def write_proof_tree(repo: Repo, materials: ProofMaterials) -> str:
     """Store the 4 canonical proof blobs and return their `100644` leaf tree OID."""
+    _validate_proof_sizes(materials)
     blobs = {
         b"author.pub": materials.author_pub,
         b"digest.h1": materials.digest_h1,

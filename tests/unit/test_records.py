@@ -27,6 +27,7 @@ from fossils.records import (
     validate_digest_h1,
     validate_normalized_snapshot,
     validate_records_tree,
+    verify_proof_materials,
     write_proof_tree,
 )
 from fossils.signing import (
@@ -648,6 +649,66 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
         normalize_snapshot_tree(repo, c1)
 
 
+def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"size-cap\n"})
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=808000, confirmed=False)
+    mat = _make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=808000)
+    trusted = frozenset({public_key_fingerprint(mat.author_pub)})
+
+    oversized_ots = ProofMaterials(
+        digest_h1=mat.digest_h1,
+        author_pub=mat.author_pub,
+        work_sig=mat.work_sig,
+        signed_ots=b"x" * (PROOF_MAX_SIZES["signed.ots"] + 1),
+    )
+    oversized_sig = ProofMaterials(
+        digest_h1=mat.digest_h1,
+        author_pub=mat.author_pub,
+        work_sig=b"x" * (PROOF_MAX_SIZES["work.sig"] + 1),
+        signed_ots=mat.signed_ots,
+    )
+
+    for bad in (oversized_ots, oversized_sig):
+        with pytest.raises(VerificationError, match="exceeds maximum allowed"):
+            verify_proof_materials(bad, trusted_fps=trusted, ots_backend=backend, strict_ots=True)
+        with pytest.raises(VerificationError, match="exceeds maximum allowed"):
+            write_proof_tree(repo, bad)
+
+    # Exact-limit signed.ots (1048576 bytes) must still pass the size check.
+    exact_ots = ProofMaterials(
+        digest_h1=mat.digest_h1,
+        author_pub=mat.author_pub,
+        work_sig=mat.work_sig,
+        signed_ots=b"x" * PROOF_MAX_SIZES["signed.ots"],
+    )
+    assert write_proof_tree(repo, exact_ots)
+
+    # Oversized pending file fails fast and stays isolated from healthy pending requests.
+    rep1 = stamp(repo, cfg, ots_backend=backend)
+    assert rep1.created_request_id is not None
+    bad_dir = repo.common_dir / "fossils" / "pending" / "000-oversized"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "meta.json").write_text('{"request_id": "000-oversized"}\n', encoding="utf-8")
+    (bad_dir / "digest.h1").write_bytes(mat.digest_h1)
+    (bad_dir / "author.pub").write_bytes(mat.author_pub)
+    (bad_dir / "work.sig").write_bytes(mat.work_sig)
+    (bad_dir / "signed.ots").write_bytes(b"\x00" * (PROOF_MAX_SIZES["signed.ots"] + 1))
+
+    backend.confirmed = True
+    rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert len(rep2.admitted) == 1
+    assert rep2.pending_remaining == ("000-oversized",)
+    assert len(rep2.upgrade_errors) == 1
+    assert rep2.upgrade_errors[0][0] == "000-oversized"
+    assert "exceeds maximum allowed" in rep2.upgrade_errors[0][1]
+
+
 def test_batch_validate_merge_and_only_keys_fail_closed(
     tmp_git_repo: Path,
     tmp_path: Path,
@@ -728,9 +789,18 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
         signed_ots=subset[(h2, pid2)].signed_ots,
     )
     oversized_pid = compute_proof_id(oversized_mat)
-    oversized_proofs = build_proofs_subtree(
-        repo, {h2: {oversized_pid: write_proof_tree(repo, oversized_mat)}}
+    oversized_leaf = repo.mktree(
+        [
+            TreeEntry("100644", "blob", repo.hash_object_write(data), name)
+            for name, data in (
+                (b"author.pub", oversized_mat.author_pub),
+                (b"digest.h1", oversized_mat.digest_h1),
+                (b"signed.ots", oversized_mat.signed_ots),
+                (b"work.sig", oversized_mat.work_sig),
+            )
+        ]
     )
+    oversized_proofs = build_proofs_subtree(repo, {h2: {oversized_pid: oversized_leaf}})
     oversized_root = repo.mktree(
         [
             TreeEntry("040000", "tree", oversized_proofs, b"proofs"),
@@ -777,4 +847,3 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     bad_remote = repo.commit_tree(bad_root, [local_oid], "untrusted remote proof")
     with pytest.raises(VerificationError, match="untrusted"):
         merge_records_commits(repo, local_oid, bad_remote, trusted_fps=trusted, ots_backend=backend)
-
