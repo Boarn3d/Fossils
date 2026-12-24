@@ -10,19 +10,7 @@ import pytest
 from conftest import FakeOtsBackend, admit_proof_for_test, commit_files, git, make_fake_ots_proof
 
 from fossils.dirhash import digest_hex, format_h1, hash_tree
-from fossils.git import (
-    ConfigError,
-    FossilsError,
-    TreeEntry,
-    VerificationError,
-    commit_tree,
-    find_repo,
-    hash_object_write,
-    load_config,
-    ls_tree,
-    mktree,
-    resolve_ref,
-)
+from fossils.git import Config, ConfigError, FossilsError, Repo, TreeEntry, VerificationError
 from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
@@ -50,7 +38,7 @@ def _make_materials(
     *,
     block_height: int = 800000,
 ) -> ProofMaterials:
-    repo = find_repo(repo_dir)
+    repo = Repo.open(repo_dir)
     d = format_h1(hash_tree(repo, commit_oid))
     pub = derive_public_key(key_path)
     sig = sign_digest(d, key_path)
@@ -85,7 +73,7 @@ def test_validate_digest_h1_and_proof_id_framing() -> None:
 
 def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
     c1 = commit_files(tmp_git_repo, {"a.md": b"A\n", "b.md": b"B"})
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     expected_h = "775aa5a3ebfcea30faf7ebee326de1c10ecced87873905efac50607fcbb3cad3"
 
     assert parse_version_selector(repo, "HEAD") == expected_h
@@ -103,19 +91,18 @@ def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
 def test_normalize_snapshot_tree_reuses_unchanged_and_rebuilds_only_affected(
     tmp_git_repo: Path,
 ) -> None:
-    repo = find_repo(tmp_git_repo)
-    blob_doc = hash_object_write(repo, b"doc")
-    blob_sh = hash_object_write(repo, b"#!/bin/sh\n")
+    repo = Repo.open(tmp_git_repo)
+    blob_doc = repo.hash_object_write(b"doc")
+    blob_sh = repo.hash_object_write(b"#!/bin/sh\n")
 
     # Pure 100644 tree -> O(1) reuse of original tree OID.
-    other_tree = mktree(repo, [TreeEntry("100644", "blob", blob_doc, b"note.md")])
-    pure_root = mktree(repo, [TreeEntry("040000", "tree", other_tree, b"other")])
+    other_tree = repo.mktree([TreeEntry("100644", "blob", blob_doc, b"note.md")])
+    pure_root = repo.mktree([TreeEntry("040000", "tree", other_tree, b"other")])
     assert normalize_snapshot_tree(repo, pure_root) == pure_root
 
     # Tree with 100755 in `scripts/` and untouched `other/`:
-    scripts_755 = mktree(repo, [TreeEntry("100755", "blob", blob_sh, b"run.sh")])
-    mixed_root = mktree(
-        repo,
+    scripts_755 = repo.mktree([TreeEntry("100755", "blob", blob_sh, b"run.sh")])
+    mixed_root = repo.mktree(
         [
             TreeEntry("040000", "tree", other_tree, b"other"),
             TreeEntry("040000", "tree", scripts_755, b"scripts"),
@@ -124,17 +111,17 @@ def test_normalize_snapshot_tree_reuses_unchanged_and_rebuilds_only_affected(
     norm_root = normalize_snapshot_tree(repo, mixed_root)
     assert norm_root != mixed_root
 
-    top_entries = {e.path: e for e in ls_tree(repo, norm_root)}
+    top_entries = {e.path: e for e in repo.ls_tree(norm_root)}
     # Untouched `other/` subtree is reused verbatim!
     assert top_entries[b"other"].oid == other_tree
     # `scripts/run.sh` is now 100644 reusing the exact same blob OID!
-    script_entries = ls_tree(repo, top_entries[b"scripts"].oid)
+    script_entries = repo.ls_tree(top_entries[b"scripts"].oid)
     assert script_entries == [TreeEntry("100644", "blob", blob_sh, b"run.sh")]
 
     # Symlink (120000) and submodule (160000) are rejected.
     c1 = commit_files(tmp_git_repo, {"f.txt": b"x"})
-    sym_tree = mktree(repo, [TreeEntry("120000", "blob", blob_doc, b"link")])
-    sub_tree = mktree(repo, [TreeEntry("160000", "commit", c1, b"sub")])
+    sym_tree = repo.mktree([TreeEntry("120000", "blob", blob_doc, b"link")])
+    sub_tree = repo.mktree([TreeEntry("160000", "commit", c1, b"sub")])
     with pytest.raises(VerificationError):
         normalize_snapshot_tree(repo, sym_tree)
     with pytest.raises(VerificationError):
@@ -147,7 +134,7 @@ def test_admission_four_rules_and_trust_enforcement(
     ssh_ed25519_key: Path,
 ) -> None:
     c1 = commit_files(tmp_git_repo, {"a.md": b"A\n", "b.md": b"B"})
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     backend = FakeOtsBackend(block_height=800001)
 
     trusted_pub = derive_public_key(ssh_ed25519_key)
@@ -164,7 +151,7 @@ def test_admission_four_rules_and_trust_enforcement(
         ots_backend=backend,
     )
     assert height == 800001
-    records_oid = resolve_ref(repo, RECORDS_REF)
+    records_oid = repo.resolve_ref(RECORDS_REF)
     assert records_oid is not None
     validate_records_tree(repo, records_oid, trusted_fps=trusted_set, ots_backend=backend)
 
@@ -191,24 +178,25 @@ def test_admission_four_rules_and_trust_enforcement(
     proof_dir_oid = rmap.proofs[h_hex][pid]
 
     # Missing snapshots/ side.
-    h_proof_tree = mktree(repo, [TreeEntry("040000", "tree", proof_dir_oid, pid.encode("ascii"))])
-    proofs_h1 = mktree(repo, [TreeEntry("040000", "tree", h_proof_tree, h_hex.encode("ascii"))])
-    proofs_only = mktree(repo, [TreeEntry("040000", "tree", proofs_h1, b"h1")])
-    broken_no_snap = mktree(repo, [TreeEntry("040000", "tree", proofs_only, b"proofs")])
+    h_proof_tree = repo.mktree([TreeEntry("040000", "tree", proof_dir_oid, pid.encode("ascii"))])
+    proofs_h1 = repo.mktree([TreeEntry("040000", "tree", h_proof_tree, h_hex.encode("ascii"))])
+    proofs_only = repo.mktree([TreeEntry("040000", "tree", proofs_h1, b"h1")])
+    broken_no_snap = repo.mktree([TreeEntry("040000", "tree", proofs_only, b"proofs")])
     with pytest.raises(VerificationError):
         validate_records_tree(repo, broken_no_snap, trusted_fps=trusted_set, ots_backend=backend)
 
     # Wrong proof-id directory name.
     wrong_pid = "0" * 64
-    bad_pid_tree = mktree(
-        repo, [TreeEntry("040000", "tree", proof_dir_oid, wrong_pid.encode("ascii"))]
+    bad_pid_tree = repo.mktree(
+        [TreeEntry("040000", "tree", proof_dir_oid, wrong_pid.encode("ascii"))]
     )
-    bad_proofs_h1 = mktree(repo, [TreeEntry("040000", "tree", bad_pid_tree, h_hex.encode("ascii"))])
-    bad_proofs = mktree(repo, [TreeEntry("040000", "tree", bad_proofs_h1, b"h1")])
-    snaps_h1 = mktree(repo, [TreeEntry("040000", "tree", snap_oid, h_hex.encode("ascii"))])
-    snaps_tree = mktree(repo, [TreeEntry("040000", "tree", snaps_h1, b"h1")])
-    broken_pid_root = mktree(
-        repo,
+    bad_proofs_h1 = repo.mktree(
+        [TreeEntry("040000", "tree", bad_pid_tree, h_hex.encode("ascii"))]
+    )
+    bad_proofs = repo.mktree([TreeEntry("040000", "tree", bad_proofs_h1, b"h1")])
+    snaps_h1 = repo.mktree([TreeEntry("040000", "tree", snap_oid, h_hex.encode("ascii"))])
+    snaps_tree = repo.mktree([TreeEntry("040000", "tree", snaps_h1, b"h1")])
+    broken_pid_root = repo.mktree(
         [
             TreeEntry("040000", "tree", bad_proofs, b"proofs"),
             TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
@@ -220,10 +208,9 @@ def test_admission_four_rules_and_trust_enforcement(
     # Snapshot content does not match H.
     c2 = commit_files(tmp_git_repo, {"a.md": b"CHANGED\n"})
     wrong_snap = normalize_snapshot_tree(repo, c2)
-    bad_snaps_h1 = mktree(repo, [TreeEntry("040000", "tree", wrong_snap, h_hex.encode("ascii"))])
-    bad_snaps = mktree(repo, [TreeEntry("040000", "tree", bad_snaps_h1, b"h1")])
-    broken_snap_root = mktree(
-        repo,
+    bad_snaps_h1 = repo.mktree([TreeEntry("040000", "tree", wrong_snap, h_hex.encode("ascii"))])
+    bad_snaps = repo.mktree([TreeEntry("040000", "tree", bad_snaps_h1, b"h1")])
+    broken_snap_root = repo.mktree(
         [
             TreeEntry("040000", "tree", proofs_only, b"proofs"),
             TreeEntry("040000", "tree", bad_snaps, b"snapshots"),
@@ -238,7 +225,7 @@ def test_gset_merge_reuses_snapshot_and_creates_two_parent_commit_when_trees_equ
     ssh_ed25519_key: Path,
 ) -> None:
     c1 = commit_files(tmp_git_repo, {"doc.md": b"chapter 1\n"})
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     backend = FakeOtsBackend()
     trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
 
@@ -249,7 +236,7 @@ def test_gset_merge_reuses_snapshot_and_creates_two_parent_commit_when_trees_equ
     h_hex, pid_a, _ = admit_proof_for_test(
         repo, commit_oid=c1, materials=mat_a, trusted_fps=trusted, ots_backend=backend
     )
-    local_oid = resolve_ref(repo, RECORDS_REF)
+    local_oid = repo.resolve_ref(RECORDS_REF)
     assert local_oid is not None
 
     # Build a diverged commit directly from base_oid containing proof B (same H, different block).
@@ -258,7 +245,7 @@ def test_gset_merge_reuses_snapshot_and_creates_two_parent_commit_when_trees_equ
     _, pid_b, _ = admit_proof_for_test(
         repo, commit_oid=c1, materials=mat_b, trusted_fps=trusted, ots_backend=backend
     )
-    remote_oid = resolve_ref(repo, RECORDS_REF)
+    remote_oid = repo.resolve_ref(RECORDS_REF)
     assert remote_oid is not None
     assert pid_a != pid_b
 
@@ -273,10 +260,10 @@ def test_gset_merge_reuses_snapshot_and_creates_two_parent_commit_when_trees_equ
     assert parents == [local_oid, remote_oid]
 
     # Two diverged commits with identical root trees must still create a 2-parent merge commit.
-    same_tree = resolve_ref(repo, f"{local_oid}^{{tree}}")
+    same_tree = repo.resolve_ref(f"{local_oid}^{{tree}}")
     assert same_tree is not None
-    side1 = commit_tree(repo, same_tree, [base_oid], "device A admitted same proof")
-    side2 = commit_tree(repo, same_tree, [base_oid], "device B admitted same proof")
+    side1 = repo.commit_tree(same_tree, [base_oid], "device A admitted same proof")
+    side2 = repo.commit_tree(same_tree, [base_oid], "device B admitted same proof")
     assert side1 != side2
 
     merged_same_tree = merge_records_commits(
@@ -294,8 +281,8 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
 ) -> None:
     git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     c1 = commit_files(tmp_git_repo, {"novel.md": b"original draft\n"})
-    repo = find_repo(tmp_git_repo)
-    cfg = load_config(repo)
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
     expected_h = digest_hex(hash_tree(repo, c1))
 
     # 1. Calendar failure during stamp rolls back temporary pending ref cleanly.
@@ -311,7 +298,7 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     assert rep1.created_request_id is not None
     assert rep1.admitted == ()
     assert rep1.target_digest_hex == expected_h
-    assert resolve_ref(repo, f"{PENDING_REF_PREFIX}{rep1.created_request_id}") == c1
+    assert repo.resolve_ref(f"{PENDING_REF_PREFIX}{rep1.created_request_id}") == c1
 
     # 3. Repeated stamp on same content reuses existing pending (no duplicate).
     rep2 = stamp(repo, cfg, ots_backend=backend)
@@ -363,8 +350,8 @@ def test_concurrent_pending_cleanup_after_admission_does_not_crash(
 
     git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     commit_files(tmp_git_repo, {"doc.md": b"race\n"})
-    repo = find_repo(tmp_git_repo)
-    cfg = load_config(repo)
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
 
     backend = FakeOtsBackend(block_height=802000, confirmed=False)
     rep1 = stamp(repo, cfg, ots_backend=backend)
@@ -406,8 +393,8 @@ def test_stamp_rejects_mismatched_companion_pub_before_calling_ots(
 
     git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
-    repo = find_repo(tmp_git_repo)
-    cfg = load_config(repo)
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
 
     ots_called = False
 
@@ -449,8 +436,8 @@ def test_stamp_calls_verify_strict_once_and_isolates_corrupt_pending(
 ) -> None:
     git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     c1 = commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
-    repo = find_repo(tmp_git_repo)
-    cfg = load_config(repo)
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
     expected_h = digest_hex(hash_tree(repo, c1))
 
     backend = FakeOtsBackend(block_height=805000, confirmed=False)
@@ -510,7 +497,7 @@ def test_records_commits_succeed_without_git_user_identity(
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("HOME", str(empty_home))
 
-    repo = find_repo(clean_repo_dir)
+    repo = Repo.open(clean_repo_dir)
     root_oid = ensure_records_root(repo)
     assert root_oid is not None
 
@@ -541,8 +528,8 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
 
     git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     c1 = commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
-    repo = find_repo(tmp_git_repo)
-    cfg = load_config(repo)
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
 
     # #4: ConflictError during admission must propagate (exit 4), NOT degrade into a warning.
     backend = FakeOtsBackend(block_height=807000, confirmed=False)
@@ -563,7 +550,7 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     monkeypatch.undo()
     rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert len(rep2.admitted) == 1
-    records_oid = resolve_ref(repo, RECORDS_REF)
+    records_oid = repo.resolve_ref(RECORDS_REF)
     assert records_oid is not None
     rmap = load_records_map(repo, records_oid)
     h_hex = next(iter(rmap.proofs))
@@ -571,13 +558,13 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     proof_tree_oid = rmap.proofs[h_hex][pid]
 
     git_calls: list[list[str]] = []
-    orig_run_git = git_mod.run_git
+    orig_run_git = git_mod._run_git
 
     def _spy_run_git(args, **kwargs):
         git_calls.append(list(args))
         return orig_run_git(args, **kwargs)
 
-    monkeypatch.setattr(git_mod, "run_git", _spy_run_git)
+    monkeypatch.setattr(git_mod, "_run_git", _spy_run_git)
     mat = rec_mod.read_proof_tree(repo, proof_tree_oid)
     assert mat.digest_h1.startswith(b"h1:")
     assert not any(call[:2] == ["cat-file", "blob"] for call in git_calls)

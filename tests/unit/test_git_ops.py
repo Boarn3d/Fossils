@@ -1,4 +1,4 @@
-"""Unit tests for fossils.git_ops."""
+"""Unit tests for fossils.git (`Repo`, `WorkRepo`, lifecycle factories, and Git plumbing)."""
 
 from __future__ import annotations
 
@@ -11,78 +11,70 @@ import pytest
 from conftest import commit_file, git
 
 from fossils.git import (
+    ConfigError,
     ConflictError,
     FossilsError,
+    Repo,
     VerificationError,
-    ahead_behind,
-    bundle_list_heads,
-    bundle_verify,
-    find_repo,
-    hash_blobs_batch,
+    WorkRepo,
     iter_blob_chunks,
-    repo_lock,
-    resolve_ref,
-    update_refs_atomic,
+    ls_remote_head,
 )
 
 
 def test_update_refs_atomic_create_update_delete_and_rollback(tmp_git_repo: Path) -> None:
     c1 = commit_file(tmp_git_repo, "a.txt", b"1", "c1")
     c2 = commit_file(tmp_git_repo, "a.txt", b"2", "c2")
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
 
     # Atomic batch create.
-    update_refs_atomic(
-        repo,
+    repo.update_refs_atomic(
         [
             ("refs/fossils/r1", c1, None),
             ("refs/fossils/r2", c1, None),
-        ],
+        ]
     )
-    assert resolve_ref(repo, "refs/fossils/r1") == c1
-    assert resolve_ref(repo, "refs/fossils/r2") == c1
+    assert repo.resolve_ref("refs/fossils/r1") == c1
+    assert repo.resolve_ref("refs/fossils/r2") == c1
 
     # CAS mismatch on second item must roll back the entire batch (r1 stays at c1).
     with pytest.raises(ConflictError) as exc_info:
-        update_refs_atomic(
-            repo,
+        repo.update_refs_atomic(
             [
                 ("refs/fossils/r1", c2, c1),
                 ("refs/fossils/r2", c2, c2),  # wrong old OID (actual is c1)
-            ],
+            ]
         )
     assert exc_info.value.exit_code == 4
-    assert resolve_ref(repo, "refs/fossils/r1") == c1
-    assert resolve_ref(repo, "refs/fossils/r2") == c1
+    assert repo.resolve_ref("refs/fossils/r1") == c1
+    assert repo.resolve_ref("refs/fossils/r2") == c1
 
     # Duplicate create must also reject and roll back new refs in the same batch.
     with pytest.raises(ConflictError):
-        update_refs_atomic(
-            repo,
+        repo.update_refs_atomic(
             [
                 ("refs/fossils/r3", c2, None),
                 ("refs/fossils/r1", c2, None),  # already exists
-            ],
+            ]
         )
-    assert resolve_ref(repo, "refs/fossils/r3") is None
-    assert resolve_ref(repo, "refs/fossils/r1") == c1
+    assert repo.resolve_ref("refs/fossils/r3") is None
+    assert repo.resolve_ref("refs/fossils/r1") == c1
 
     # Valid CAS update + CAS delete in one atomic batch.
-    update_refs_atomic(
-        repo,
+    repo.update_refs_atomic(
         [
             ("refs/fossils/r1", c2, c1),
             ("refs/fossils/r2", None, c1),
-        ],
+        ]
     )
-    assert resolve_ref(repo, "refs/fossils/r1") == c2
-    assert resolve_ref(repo, "refs/fossils/r2") is None
+    assert repo.resolve_ref("refs/fossils/r1") == c2
+    assert repo.resolve_ref("refs/fossils/r2") is None
 
     # Unconditional update (old_oid="") and unconditional delete (old_oid=None).
-    update_refs_atomic(repo, [("refs/fossils/r1", c1, "")])
-    assert resolve_ref(repo, "refs/fossils/r1") == c1
-    update_refs_atomic(repo, [("refs/fossils/r1", None, None)])
-    assert resolve_ref(repo, "refs/fossils/r1") is None
+    repo.update_refs_atomic([("refs/fossils/r1", c1, "")])
+    assert repo.resolve_ref("refs/fossils/r1") == c1
+    repo.update_refs_atomic([("refs/fossils/r1", None, None)])
+    assert repo.resolve_ref("refs/fossils/r1") is None
 
 
 def test_ahead_behind_all_relations(tmp_git_repo: Path) -> None:
@@ -94,25 +86,25 @@ def test_ahead_behind_all_relations(tmp_git_repo: Path) -> None:
     c4 = commit_file(tmp_git_repo, "other.txt", b"side", "c4")
     git(tmp_git_repo, "checkout", "main")
 
-    repo = find_repo(tmp_git_repo)
-    assert ahead_behind(repo, c3, c3) == (0, 0)
-    assert ahead_behind(repo, c3, c1) == (2, 0)
-    assert ahead_behind(repo, c1, c3) == (0, 2)
-    assert ahead_behind(repo, c3, c4) == (2, 1)
-    assert ahead_behind(repo, c2, c4) == (1, 1)
+    repo = Repo.open(tmp_git_repo)
+    assert repo.ahead_behind(c3, c3) == (0, 0)
+    assert repo.ahead_behind(c3, c1) == (2, 0)
+    assert repo.ahead_behind(c1, c3) == (0, 2)
+    assert repo.ahead_behind(c3, c4) == (2, 1)
+    assert repo.ahead_behind(c2, c4) == (1, 1)
 
 
 def test_hash_blobs_batch_edge_cases(tmp_git_repo: Path) -> None:
     c1 = commit_file(tmp_git_repo, "a.txt", b"hello", "c1")
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
 
-    assert hash_blobs_batch(repo, []) == {}
-
-    with pytest.raises(FossilsError):
-        hash_blobs_batch(repo, [c1])  # commit, not blob
+    assert repo.hash_blobs_batch([]) == {}
 
     with pytest.raises(FossilsError):
-        hash_blobs_batch(repo, ["0" * 40])  # missing object
+        repo.hash_blobs_batch([c1])  # commit, not blob
+
+    with pytest.raises(FossilsError):
+        repo.hash_blobs_batch(["0" * 40])  # missing object
 
 
 def test_iter_blob_chunks() -> None:
@@ -151,37 +143,37 @@ def test_iter_blob_chunks() -> None:
 )
 def test_update_refs_atomic_rejects_invalid_oids(tmp_git_repo: Path, bad_oid: str) -> None:
     c1 = commit_file(tmp_git_repo, "a.txt", b"1", "c1")
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
 
     # Invalid new_oid must raise FossilsError (NOT ConflictError).
     with pytest.raises(FossilsError) as exc_new:
-        update_refs_atomic(repo, [("refs/fossils/bad", bad_oid, None)])
+        repo.update_refs_atomic([("refs/fossils/bad", bad_oid, None)])
     assert not isinstance(exc_new.value, ConflictError)
     assert exc_new.value.exit_code == 1
 
     # Invalid old_oid on update and delete must also raise FossilsError (NOT ConflictError).
     with pytest.raises(FossilsError) as exc_old_upd:
-        update_refs_atomic(repo, [("refs/fossils/bad", c1, bad_oid)])
+        repo.update_refs_atomic([("refs/fossils/bad", c1, bad_oid)])
     assert not isinstance(exc_old_upd.value, ConflictError)
     assert exc_old_upd.value.exit_code == 1
 
     with pytest.raises(FossilsError) as exc_old_del:
-        update_refs_atomic(repo, [("refs/fossils/bad", None, bad_oid)])
+        repo.update_refs_atomic([("refs/fossils/bad", None, bad_oid)])
     assert not isinstance(exc_old_del.value, ConflictError)
     assert exc_old_del.value.exit_code == 1
 
     # Empty string new_oid is also invalid.
     with pytest.raises(FossilsError) as exc_empty:
-        update_refs_atomic(repo, [("refs/fossils/bad", "", None)])
+        repo.update_refs_atomic([("refs/fossils/bad", "", None)])
     assert not isinstance(exc_empty.value, ConflictError)
-    assert resolve_ref(repo, "refs/fossils/bad") is None
-    assert resolve_ref(repo, "refs/heads/main") == c1
+    assert repo.resolve_ref("refs/fossils/bad") is None
+    assert repo.resolve_ref("refs/heads/main") == c1
 
 
 def test_run_git_disables_terminal_prompts_and_stdin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """run_git must isolate stdin and set GIT_TERMINAL_PROMPT=0 so commands never hang."""
+    """_run_git must isolate stdin and set GIT_TERMINAL_PROMPT=0 so commands never hang."""
     from fossils import git as git_mod
 
     seen: list[dict[str, object]] = []
@@ -192,24 +184,24 @@ def test_run_git_disables_terminal_prompts_and_stdin(
 
     monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
     monkeypatch.setattr(subprocess, "run", _fake_run)
-    git_mod.run_git(["status"])
+    git_mod._run_git(["status"])
     assert seen[0]["stdin"] == subprocess.DEVNULL
     assert isinstance(seen[0]["env"], dict)
     assert seen[0]["env"]["GIT_TERMINAL_PROMPT"] == "0"
     assert "GIT_DIR" not in seen[0]["env"]
 
-    git_mod.run_git(["hash-object", "--stdin"], input_bytes=b"abc")
+    git_mod._run_git(["hash-object", "--stdin"], input_bytes=b"abc")
     assert seen[1]["stdin"] is None
     assert seen[1]["input"] == b"abc"
     assert seen[1]["env"]["GIT_TERMINAL_PROMPT"] == "0"
     assert seen[1]["env"]["GIT_NO_REPLACE_OBJECTS"] == "1"
 
 
-def test_find_repo_ignores_foreign_git_dir_env(
+def test_repo_open_ignores_foreign_git_dir_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Host GIT_DIR pointing to another repo must never cross-contaminate find_repo/load_config."""
+    """Host GIT_DIR pointing to another repo must never cross-contaminate Repo.open."""
     from conftest import init_repo
 
     repo_a = init_repo(tmp_path / "repo_a")
@@ -217,21 +209,44 @@ def test_find_repo_ignores_foreign_git_dir_env(
     monkeypatch.setenv("GIT_DIR", str(repo_b / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(repo_b))
 
-    found = find_repo(repo_a)
+    found = Repo.open(repo_a)
+    assert isinstance(found, WorkRepo)
     assert found.toplevel == repo_a.resolve()
     assert found.common_dir == (repo_a / ".git").resolve()
 
 
+def test_repo_factories_open_bare_and_temporary_lifecycle(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """Repo.open returns WorkRepo; open_bare and temporary return bare Repo with managed cleanup."""
+    work = Repo.open(tmp_git_repo)
+    assert isinstance(work, WorkRepo)
+
+    bare_dir = tmp_path / "cache.git"
+    bare = Repo.open_bare(bare_dir, git_config={"core.compression": "0"})
+    assert type(bare) is Repo
+    assert not isinstance(bare, WorkRepo)
+    assert git(bare_dir, "config", "--local", "core.compression") == "0"
+
+    temp_path: Path | None = None
+    with Repo.temporary() as temp_repo:
+        assert type(temp_repo) is Repo
+        temp_path = temp_repo.toplevel
+        assert temp_path.is_dir()
+        oid = temp_repo.hash_object_write(b"ephemeral")
+        assert temp_repo.objects_exist([oid]) is True
+    assert temp_path is not None and not temp_path.exists()
+
+
 def test_remote_url_rejects_option_injection(tmp_git_repo: Path) -> None:
     """Leading `-` URLs like `--upload-pack=false:x` must be rejected with ConfigError."""
-    from fossils.git import ConfigError, ls_remote_head, resolve_remote_url, resolve_sync_remote_url
-
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     for bad_url in ("--upload-pack=false:x", "--receive-pack=id:x", "-oProxyCommand=id:x"):
         with pytest.raises(ConfigError):
-            resolve_remote_url(repo, bad_url)
+            repo.resolve_remote_url(bad_url)
         with pytest.raises(ConfigError):
-            resolve_sync_remote_url(repo, bad_url)
+            repo.resolve_sync_remote_url(bad_url)
         with pytest.raises(ConfigError):
             ls_remote_head(bad_url, "main")
 
@@ -242,14 +257,14 @@ def test_bundle_list_heads_valid_utf8_and_rejects_non_utf8_ref(
 ) -> None:
     """Valid UTF-8 bundle heads parse normally; non-UTF-8 refnames fail closed with exit code 3."""
     c1 = commit_file(tmp_git_repo, "a.txt", b"1", "c1")
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
 
     utf8_ref = "refs/heads/café"
     git(tmp_git_repo, "update-ref", utf8_ref, c1)
     valid_bundle = tmp_path / "valid.bundle"
     git(tmp_git_repo, "bundle", "create", str(valid_bundle), "refs/heads/main", utf8_ref)
-    bundle_verify(repo, valid_bundle)
-    assert set(bundle_list_heads(repo, valid_bundle)) == {
+    repo.bundle_verify(valid_bundle)
+    assert set(repo.bundle_list_heads(valid_bundle)) == {
         (c1, "refs/heads/main"),
         (c1, utf8_ref),
     }
@@ -268,9 +283,9 @@ def test_bundle_list_heads_valid_utf8_and_rejects_non_utf8_ref(
         check=True,
         capture_output=True,
     )
-    bundle_verify(repo, bad_bundle)
+    repo.bundle_verify(bad_bundle)
     with pytest.raises(VerificationError) as exc_info:
-        bundle_list_heads(repo, bad_bundle)
+        repo.bundle_list_heads(bad_bundle)
     assert exc_info.value.exit_code == 3
 
 
@@ -293,20 +308,20 @@ def test_bundle_list_heads_rejects_malformed_lines(
     """Malformed list-heads lines must raise VerificationError (exit code 3)."""
     from fossils import git as git_mod
 
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     monkeypatch.setattr(
         git_mod,
-        "run_git",
+        "_run_git",
         lambda args, **kwargs: subprocess.CompletedProcess(args, 0, stdout, b""),
     )
     with pytest.raises(VerificationError) as exc_info:
-        bundle_list_heads(repo, tmp_path / "dummy.bundle")
+        repo.bundle_list_heads(tmp_path / "dummy.bundle")
     assert exc_info.value.exit_code == 3
 
 
 def test_repo_lock_creates_lockfile_and_releases_on_exit_and_exception(tmp_git_repo: Path) -> None:
-    """repo_lock creates `<common_dir>/fossils/<filename>` and releases the flock on exit/error."""
-    repo = find_repo(tmp_git_repo)
+    """repo.lock creates `<common_dir>/fossils/<filename>` and releases flock on exit/error."""
+    repo = Repo.open(tmp_git_repo)
     lock_path = repo.common_dir / "fossils" / "test.lock"
     assert not lock_path.exists()
 
@@ -319,15 +334,13 @@ def test_repo_lock_creates_lockfile_and_releases_on_exit_and_exception(tmp_git_r
             fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
             return True
 
-    with repo_lock(repo, "test.lock"):
+    with repo.lock("test.lock"):
         assert lock_path.is_file()
         assert not _try_nonblocking_lock()
     assert _try_nonblocking_lock()
 
     with pytest.raises(RuntimeError, match="boom"):
-        with repo_lock(repo, "test.lock"):
+        with repo.lock("test.lock"):
             assert not _try_nonblocking_lock()
             raise RuntimeError("boom")
     assert _try_nonblocking_lock()
-
-

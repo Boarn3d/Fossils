@@ -21,7 +21,7 @@ from conftest import (
 
 from fossils.dirhash import digest_hex, format_h1, hash_tree
 from fossils.export import export_proof, verify_proof_dir
-from fossils.git import VerificationError, find_repo, load_config, resolve_ref
+from fossils.git import Config, Repo, VerificationError
 from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
@@ -43,8 +43,8 @@ def test_timestamp_and_standalone_export_without_age_or_remote(
     _git(repo_dir, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     _commit_files(repo_dir, {"a.md": b"A\n", "b.md": b"B"}, "v1")
 
-    repo = find_repo(repo_dir)
-    cfg = load_config(repo)
+    repo = Repo.open(repo_dir)
+    cfg = Config.from_repo(repo)
     assert cfg.remote is None
     assert cfg.age_recipients == ()
     assert cfg.age_identities == ()
@@ -100,13 +100,13 @@ def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
     _git(dev_a, "config", "--local", "fossils.ageRecipient", rec1)
     _commit_files(dev_a, {"a.md": b"A\n", "payload.bin": os.urandom(120 * 1024)}, "v1")
 
-    repo_a = find_repo(dev_a)
+    repo_a = Repo.open(dev_a)
     ots = FakeOtsBackend(block_height=891000, confirmed=True)
-    stamp(repo_a, load_config(repo_a), ots_backend=ots)
-    stamp(repo_a, load_config(repo_a), update_only=True, ots_backend=ots)
+    stamp(repo_a, Config.from_repo(repo_a), ots_backend=ots)
+    stamp(repo_a, Config.from_repo(repo_a), update_only=True, ots_backend=ots)
 
     # Push to host1 with rec1 and 1 MiB chunks.
-    epush(repo_a, load_config(repo_a), chunk_size_bytes=1024 * 1024)
+    epush(repo_a, Config.from_repo(repo_a), chunk_size_bytes=1024 * 1024)
 
     # Migrate to host2 with rec2 and 64 KiB chunks (clear local tracking refs/cache for fresh host).
     _git(dev_a, "config", "--local", "fossils.remote", str(backend2))
@@ -114,7 +114,7 @@ def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
     shutil.rmtree(repo_a.common_dir / "fossils" / "outer_cache.git")
     _git(dev_a, "update-ref", "-d", "refs/fossils/remote/work")
     _git(dev_a, "update-ref", "-d", "refs/fossils/remote/records")
-    epush(repo_a, load_config(repo_a), full=True, chunk_size_bytes=64 * 1024)
+    epush(repo_a, Config.from_repo(repo_a), full=True, chunk_size_bytes=64 * 1024)
 
     # Recover from host1 on dev_b1 and from host2 on dev_b2; compare every byte!
     author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
@@ -123,9 +123,9 @@ def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
         dev_b = _init_repo(tmp_path / f"dev_{label}")
         _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
         _git(dev_b, "config", "--local", "--add", "fossils.trustedFingerprint", author_fp)
-        repo_b = find_repo(dev_b)
-        epull(repo_b, load_config(repo_b), remote=str(host), ots_backend=ots)
-        rec_oid = resolve_ref(repo_b, RECORDS_REF)
+        repo_b = Repo.open(dev_b)
+        epull(repo_b, Config.from_repo(repo_b), remote=str(host), ots_backend=ots)
+        rec_oid = repo_b.resolve_ref(RECORDS_REF)
         assert rec_oid is not None
         rmap = load_records_map(repo_b, rec_oid)
         h_hex = next(iter(rmap.proofs))
@@ -144,7 +144,7 @@ def test_open_protocol_manual_proof_accepted_and_stranger_rejected(
     """Manually assembled §5.1 proof by trusted key is accepted; stranger key is rejected."""
     repo_dir = _init_repo(tmp_path / "open_proto")
     c1 = _commit_files(repo_dir, {"a.md": b"A\n", "b.md": b"B"}, "v1")
-    repo = find_repo(repo_dir)
+    repo = Repo.open(repo_dir)
 
     # Completely bypass `fossils.signing.sign_digest` and `stamp()`: construct proof using raw
     # `ssh-keygen -Y sign` + OpenTimestamps binary format directly!
@@ -172,7 +172,7 @@ def test_open_protocol_manual_proof_accepted_and_stranger_rejected(
     )
     assert h_hex == digest_hex(hash_tree(repo, c1))
     assert height == 892000
-    rec_oid = resolve_ref(repo, RECORDS_REF)
+    rec_oid = repo.resolve_ref(RECORDS_REF)
     assert rec_oid is not None
     validate_records_tree(repo, rec_oid, trusted_fps=trusted, ots_backend=ots)
 
@@ -213,8 +213,8 @@ def test_single_byte_tamper_matrix_all_six_vectors_fail(
     _git(repo_dir, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     _commit_files(repo_dir, {"a.md": b"A\n", "b.md": b"B"}, "v1")
 
-    repo = find_repo(repo_dir)
-    cfg = load_config(repo)
+    repo = Repo.open(repo_dir)
+    cfg = Config.from_repo(repo)
     ots = FakeOtsBackend(block_height=893000, confirmed=True)
     stamp(repo, cfg, ots_backend=ots)
     stamp(repo, cfg, update_only=True, ots_backend=ots)

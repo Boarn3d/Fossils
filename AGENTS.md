@@ -67,3 +67,8 @@ Before writing code, verify that your change stays strictly inside these boundar
 12. **No unsolicited protocols, frameworks, CLI flags, or schema migrations (Gall's Law).**
     - Do not introduce new cryptographic envelopes, generic concurrency/cancellation frameworks (`CancelToken`, `StreamingSubprocess`), new CLI options, JSON state caches, or backward-compatibility migration layers unless explicitly specified.
     - Respect module isolation boundaries enforced by `tests/unit/test_guardrails.py` (e.g., `sync` must stay decoupled from `ots`, `stamp`, and `pending`).
+
+13. **Open/Closed without ceremony (Author Code Taste).**
+    - Extend behavior by adding cohesive implementations behind small, real boundaries (e.g., `OtsBackend` protocol, `Repo` / `WorkRepo` capability hierarchy) rather than modifying unrelated callers or piling up `if kind == ...` branches.
+    - Never invent speculative registries, stateless factory classes, multi-layer mixin hierarchies, or abstract base classes for a single implementation.
+    - Keep `Repo` / `WorkRepo` as the sole gateway to Git commands; production modules outside `git.py` must never invoke raw `git` directly (enforced by `tests/unit/test_guardrails.py`).

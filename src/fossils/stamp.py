@@ -19,10 +19,7 @@ from fossils.git import (
     FossilsError,
     Repo,
     VerificationError,
-    repo_lock,
-    resolve_commit,
-    resolve_ref,
-    update_refs_atomic,
+    WorkRepo,
 )
 from fossils.ots import CliOtsBackend, OtsBackend, PendingOtsError
 from fossils.records import (
@@ -128,8 +125,8 @@ def _advance_pending_item(
 
     pending_hex = meta.get("digest_hex", "")
     pending_ref = f"{PENDING_REF_PREFIX}{request_id}"
-    resolved_commit = resolve_commit(repo, pending_ref) or resolve_commit(
-        repo, meta.get("commit_oid", "")
+    resolved_commit = repo.resolve_commit(pending_ref) or repo.resolve_commit(
+        meta.get("commit_oid", "")
     )
     if resolved_commit is None:
         return None, pending_hex, "anchored commit missing"
@@ -168,16 +165,16 @@ def _advance_pending_item(
     except FossilsError as exc:
         return None, pending_hex, str(exc)
 
-    ref_oid = resolve_ref(repo, pending_ref)
+    ref_oid = repo.resolve_ref(pending_ref)
     if ref_oid is not None:
         with contextlib.suppress(FossilsError):
-            update_refs_atomic(repo, [(pending_ref, None, ref_oid)])
+            repo.update_refs_atomic([(pending_ref, None, ref_oid)])
     shutil.rmtree(req_dir, ignore_errors=True)
     return admitted_entry, pending_hex, None
 
 
 def stamp(
-    repo: Repo,
+    repo: WorkRepo,
     config: Config,
     *,
     target: str | None = None,
@@ -185,7 +182,7 @@ def stamp(
     ots_backend: OtsBackend | None = None,
 ) -> StampReport:
     """Advance existing pending requests and optionally create a new timestamp request."""
-    with repo_lock(repo, "stamp.lock"):
+    with repo.lock("stamp.lock"):
         return _stamp_locked(
             repo,
             config,
@@ -196,7 +193,7 @@ def stamp(
 
 
 def _stamp_locked(
-    repo: Repo,
+    repo: WorkRepo,
     config: Config,
     *,
     target: str | None,
@@ -234,7 +231,7 @@ def _stamp_locked(
         )
 
     rev = target if target is not None else "HEAD"
-    commit_oid = resolve_commit(repo, rev)
+    commit_oid = repo.resolve_commit(rev)
     if commit_oid is None:
         raise ConfigError(f"cannot resolve commit: {rev!r}")
 
@@ -242,8 +239,8 @@ def _stamp_locked(
     digest_h1 = format_h1(raw_digest)
     h_hex = digest_hex(raw_digest)
 
-    records_oid = resolve_ref(repo, RECORDS_REF)
-    if records_oid is not None and resolve_ref(repo, f"{records_oid}:proofs/h1/{h_hex}") is not None:
+    records_oid = repo.resolve_ref(RECORDS_REF)
+    if records_oid is not None and repo.resolve_ref(f"{records_oid}:proofs/h1/{h_hex}") is not None:
         return StampReport(
             admitted=tuple(admitted),
             pending_remaining=tuple(pending_remaining),
@@ -268,7 +265,7 @@ def _stamp_locked(
 
     request_id = f"{h_hex[:16]}-{secrets.token_hex(6)}"
     pending_ref = f"{PENDING_REF_PREFIX}{request_id}"
-    update_refs_atomic(repo, [(pending_ref, commit_oid, None)])
+    repo.update_refs_atomic([(pending_ref, commit_oid, None)])
 
     stage_dir: Path | None = None
     try:
@@ -294,10 +291,10 @@ def _stamp_locked(
     except BaseException:
         if stage_dir is not None and stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
-        ref_oid = resolve_ref(repo, pending_ref)
+        ref_oid = repo.resolve_ref(pending_ref)
         if ref_oid is not None:
             with contextlib.suppress(FossilsError):
-                update_refs_atomic(repo, [(pending_ref, None, ref_oid)])
+                repo.update_refs_atomic([(pending_ref, None, ref_oid)])
         raise
 
     pending_remaining.append(request_id)

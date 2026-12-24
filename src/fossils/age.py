@@ -17,7 +17,6 @@ from fossils.git import (
     Repo,
     VerificationError,
     iter_blob_chunks,
-    stream_blobs_batch,
 )
 
 _IO_CHUNK = 65536
@@ -204,7 +203,7 @@ def decrypt_git_blobs_to_file(
             for chunk in iter_blob_chunks(stream, size, oid):
                 dst.write(chunk)
 
-        stream_blobs_batch(repo, blob_oids, _forward_blob)
+        repo.stream_blobs_batch(blob_oids, _forward_blob)
 
     try:
         with _run_age_pipeline(

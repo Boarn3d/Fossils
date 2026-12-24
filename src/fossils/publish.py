@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -11,21 +10,13 @@ from fossils.git import (
     Config,
     ConfigError,
     ConflictError,
-    FossilsError,
     Repo,
     TreeEntry,
     VerificationError,
-    commit_tree,
+    WorkRepo,
     detect_remote_object_format,
-    hash_object_write,
-    init_isolated_repo,
     ls_remote_head,
-    ls_tree,
-    mktree,
     redact_url,
-    resolve_ref,
-    resolve_remote_url,
-    run_git,
 )
 from fossils.ots import CliOtsBackend, OtsBackend
 from fossils.records import (
@@ -112,18 +103,14 @@ def _normalize_url_key(url: str) -> str:
     return _strip_git_suffix(str(Path(text).expanduser().resolve()))
 
 
-def _guard_publish_target(repo: Repo, config: Config, target_url: str, branch: str) -> None:
-    if not branch or branch.startswith("-") or any(c in branch for c in ("\x00", "\n", "\r")):
-        raise ConfigError(f"invalid publish branch name: {branch!r}")
-    if run_git(["check-ref-format", "--branch", branch], cwd=repo.toplevel, check=False).returncode:
-        raise ConfigError(f"invalid publish branch name: {branch!r}")
-
+def _guard_publish_target(repo: WorkRepo, config: Config, target_url: str, branch: str) -> None:
+    repo.validate_branch_name(branch, "publish branch")
     target_key = _normalize_url_key(target_url)
 
     if config.remote is not None:
         enc_urls = (
-            resolve_remote_url(repo, config.remote, push=False),
-            resolve_remote_url(repo, config.remote, push=True),
+            repo.resolve_remote_url(config.remote, push=False),
+            repo.resolve_remote_url(config.remote, push=True),
         )
         enc_keys = {_normalize_url_key(u) for u in enc_urls}
         if target_key in enc_keys and branch == config.remote_branch:
@@ -151,7 +138,7 @@ def _select_and_verify_proofs(
 ) -> dict[tuple[str, str], ProofMaterials]:
     """Read ONLY `proofs/` from `records_oid` (never touching `snapshots/`) and strictly verify."""
     if publish_all:
-        proofs_tree = resolve_ref(repo, f"{records_oid}:proofs")
+        proofs_tree = repo.resolve_ref(f"{records_oid}:proofs")
         if proofs_tree is None:
             raise VerificationError("no formal proofs found in refs/fossils/records")
         all_proofs = load_proofs_subtree(repo, proofs_tree)
@@ -174,7 +161,7 @@ def _select_and_verify_proofs(
 
     assert version is not None
     h_hex = parse_version_selector(repo, version)
-    h_tree = resolve_ref(repo, f"{records_oid}:proofs/h1/{h_hex}")
+    h_tree = repo.resolve_ref(f"{records_oid}:proofs/h1/{h_hex}")
     if h_tree is None:
         raise VerificationError(f"no formal proof found for h1/{h_hex}")
     pid_map = load_hash_proofs(repo, h_tree, h_hex)
@@ -195,11 +182,11 @@ def _parse_public_tip(
     commit_oid: str,
 ) -> tuple[str, dict[tuple[str, str], str], dict[tuple[str, str], ProofMaterials]]:
     """Validate ONLY the tip tree of a public proof branch in batched Git calls."""
-    root_tree = resolve_ref(pub_repo, f"{commit_oid}^{{tree}}")
+    root_tree = pub_repo.resolve_ref(f"{commit_oid}^{{tree}}")
     if root_tree is None:
         raise VerificationError(f"cannot resolve public branch tip tree: {commit_oid}")
 
-    root = {e.path: e for e in ls_tree(pub_repo, root_tree)}
+    root = {e.path: e for e in pub_repo.ls_tree(root_tree)}
     if set(root) != {b"README.md", b"VERIFY.md", b"proofs"}:
         raise VerificationError(
             "target branch tip does not match Fossils public branch layout "
@@ -239,20 +226,19 @@ def _build_public_root_tree(
         by_hash.setdefault(h_hex, {})[pid] = ptree_oid
 
     proofs_tree = build_proofs_subtree(pub_repo, by_hash)
-    readme_oid = hash_object_write(pub_repo, PUBLISH_README_MD.encode("utf-8"))
-    verify_oid = hash_object_write(pub_repo, VERIFY_MD.encode("utf-8"))
-    return mktree(
-        pub_repo,
+    readme_oid = pub_repo.hash_object_write(PUBLISH_README_MD.encode("utf-8"))
+    verify_oid = pub_repo.hash_object_write(VERIFY_MD.encode("utf-8"))
+    return pub_repo.mktree(
         [
             TreeEntry("100644", "blob", readme_oid, b"README.md"),
             TreeEntry("100644", "blob", verify_oid, b"VERIFY.md"),
             TreeEntry("040000", "tree", proofs_tree, b"proofs"),
-        ],
+        ]
     )
 
 
 def publish_proofs(
-    repo: Repo,
+    repo: WorkRepo,
     config: Config,
     *,
     version: str | None = None,
@@ -271,12 +257,12 @@ def publish_proofs(
     if not target_remote:
         raise ConfigError("no publish remote specified and fossils.publishRemote is not configured")
     target_branch = branch if branch is not None else config.publish_branch
-    target_url = resolve_remote_url(repo, target_remote, push=True)
+    target_url = repo.resolve_remote_url(target_remote, push=True)
     _guard_publish_target(repo, config, target_url, target_branch)
 
     trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
 
-    records_oid = resolve_ref(repo, RECORDS_REF)
+    records_oid = repo.resolve_ref(RECORDS_REF)
     if records_oid is None:
         raise VerificationError("no formal records found in refs/fossils/records")
 
@@ -290,28 +276,17 @@ def publish_proofs(
         backend=backend,
     )
 
-    with tempfile.TemporaryDirectory(prefix="fossils-publish-") as tmpdir:
-        remote_head = ls_remote_head(target_url, target_branch)
-        remote_fmt = detect_remote_object_format(target_url, remote_head)
-        pub_repo = init_isolated_repo(Path(tmpdir) / "pub.git", bare=True, object_format=remote_fmt)
+    remote_head = ls_remote_head(target_url, target_branch)
+    remote_fmt = detect_remote_object_format(target_url, remote_head)
 
+    with Repo.temporary(object_format=remote_fmt) as pub_repo:
         remote_root_tree: str | None = None
         remote_tree_oids: dict[tuple[str, str], str] = {}
         remote_proofs: dict[tuple[str, str], ProofMaterials] = {}
         if remote_head is not None:
             fetched_ref = f"refs/remotes/pub/{target_branch}"
-            run_git(
-                [
-                    "fetch",
-                    "--depth=1",
-                    "--no-tags",
-                    "--",
-                    target_url,
-                    f"refs/heads/{target_branch}:{fetched_ref}",
-                ],
-                cwd=pub_repo.toplevel,
-            )
-            fetched_head = resolve_ref(pub_repo, fetched_ref)
+            pub_repo.fetch_ref(target_url, f"refs/heads/{target_branch}:{fetched_ref}", depth=1)
+            fetched_head = pub_repo.resolve_ref(fetched_ref)
             if fetched_head is None:
                 raise ConflictError(
                     f"remote public branch {target_branch!r} vanished during fetch"
@@ -345,22 +320,16 @@ def publish_proofs(
             )
 
         parents = [remote_head] if remote_head is not None else []
-        new_commit = commit_tree(pub_repo, new_root_tree, parents, "fossils: publish proofs")
-        push_proc = run_git(
-            ["push", "--no-verify", "--", target_url, f"{new_commit}:refs/heads/{target_branch}"],
-            cwd=pub_repo.toplevel,
-            check=False,
+        new_commit = pub_repo.commit_tree(new_root_tree, parents, "fossils: publish proofs")
+        pub_repo.push_ref(
+            target_url,
+            f"{new_commit}:refs/heads/{target_branch}",
+            context="public branch",
         )
-        if push_proc.returncode == 0:
-            return PublishResult(
-                remote_url=redact_url(target_url),
-                branch=target_branch,
-                commit_oid=new_commit,
-                published_paths=tuple(newly_added),
-                nothing_to_publish=False,
-            )
-
-        stderr = redact_url(push_proc.stderr.decode("utf-8", errors="replace").strip())
-        if any(tok in stderr.lower() for tok in ("rejected", "non-fast-forward", "fetch first")):
-            raise ConflictError(f"public branch push rejected (concurrent update): {stderr}")
-        raise FossilsError(f"git push to public branch failed: {stderr}")
+        return PublishResult(
+            remote_url=redact_url(target_url),
+            branch=target_branch,
+            commit_oid=new_commit,
+            published_paths=tuple(newly_added),
+            nothing_to_publish=False,
+        )

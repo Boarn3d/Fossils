@@ -14,7 +14,7 @@ from conftest import FakeOtsBackend, admit_proof_for_test, git as _git, make_fak
 from fossils.cli import main
 from fossils.dirhash import digest_hex, format_h1, hash_tree
 from fossils.export import export_proof, verify_proof_dir
-from fossils.git import ConfigError, VerificationError, find_repo, load_config, resolve_ref
+from fossils.git import Config, ConfigError, Repo, VerificationError
 from fossils.records import RECORDS_REF, ProofMaterials
 from fossils.signing import (
     derive_public_key,
@@ -43,8 +43,8 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     _git(tmp_git_repo, "commit", "-m", "v1")
     v1_oid = _git(tmp_git_repo, "rev-parse", "HEAD")
 
-    repo = find_repo(tmp_git_repo)
-    cfg = load_config(repo)
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
     v1_raw = hash_tree(repo, v1_oid)
     v1_h1 = format_h1(v1_raw).decode("ascii").strip()
     v1_hex = digest_hex(v1_raw)
@@ -181,12 +181,12 @@ def test_independent_verification_from_exported_verify_md(
     _git(tmp_git_repo, "add", "-A")
     _git(tmp_git_repo, "commit", "-m", "vector")
 
-    repo = find_repo(tmp_git_repo)
-    cfg = load_config(repo)
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
     backend = FakeOtsBackend(block_height=830000, confirmed=True)
     stamp(repo, cfg, ots_backend=backend)
     stamp(repo, cfg, update_only=True, ots_backend=backend)
-    assert resolve_ref(repo, RECORDS_REF) is not None
+    assert repo.resolve_ref(RECORDS_REF) is not None
 
     export_dir = tmp_path / "standalone_delivery"
     export_proof(

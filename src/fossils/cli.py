@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fossils import __version__
 from fossils.export import export_proof, verify_proof_dir
-from fossils.git import ConfigError, FossilsError, find_repo, load_config, redact_url
+from fossils.git import Config, ConfigError, FossilsError, Repo, redact_url
 from fossils.ots import CliOtsBackend
 from fossils.publish import publish_proofs
 from fossils.signing import trusted_fingerprint_set
@@ -121,15 +121,15 @@ def _format_stamp_report(report: StampReport) -> str:
 def _cmd_stamp(args: argparse.Namespace) -> int:
     if args.update and args.commit is not None:
         raise ConfigError("--update cannot be combined with a target commit")
-    repo = find_repo()
-    report = stamp(repo, load_config(repo), target=args.commit, update_only=args.update)
+    repo = Repo.open()
+    report = stamp(repo, Config.from_repo(repo), target=args.commit, update_only=args.update)
     print(_format_stamp_report(report))
     return 0
 
 
 def _cmd_epush(args: argparse.Namespace) -> int:
-    repo = find_repo()
-    result = epush(repo, load_config(repo), full=args.full, delta=args.delta, force=args.force)
+    repo = Repo.open()
+    result = epush(repo, Config.from_repo(repo), full=args.full, delta=args.delta, force=args.force)
 
     lines: list[str] = []
     if result.nothing_to_push:
@@ -158,8 +158,8 @@ def _cmd_epush(args: argparse.Namespace) -> int:
 
 
 def _cmd_epull(args: argparse.Namespace) -> int:
-    repo = find_repo()
-    result = epull(repo, load_config(repo), remote=args.remote)
+    repo = Repo.open()
+    result = epull(repo, Config.from_repo(repo), remote=args.remote)
 
     dl_note = "skipped (remote unchanged)" if result.skipped_download else "updated"
     lines = [
@@ -196,8 +196,8 @@ def _cmd_epull(args: argparse.Namespace) -> int:
 
 
 def _cmd_publish(args: argparse.Namespace) -> int:
-    repo = find_repo()
-    config = load_config(repo)
+    repo = Repo.open()
+    config = Config.from_repo(repo)
     result = publish_proofs(
         repo,
         config,
@@ -220,8 +220,8 @@ def _cmd_publish(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    repo = find_repo()
-    result = export_proof(repo, load_config(repo), version=args.version, dest=Path(args.dir))
+    repo = Repo.open()
+    result = export_proof(repo, Config.from_repo(repo), version=args.version, dest=Path(args.dir))
     print(
         f"exported h1/{result.digest_hex} (proof {result.proof_id}, "
         f"block {result.block_height}, {result.file_count} files) -> {result.dest}"
@@ -238,8 +238,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     ots_bin = "ots"
     local_trusted: frozenset[str] | None = None
     with contextlib.suppress(ConfigError):
-        repo = find_repo()
-        cfg = load_config(repo)
+        repo = Repo.open()
+        cfg = Config.from_repo(repo)
         ots_bin = cfg.ots_bin
         with contextlib.suppress(ConfigError):
             if fps := trusted_fingerprint_set(repo, cfg):

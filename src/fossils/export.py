@@ -10,15 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fossils.dirhash import digest_hex, format_h1, hash_directory
-from fossils.git import (
-    Config,
-    ConfigError,
-    Repo,
-    VerificationError,
-    extract_blobs_batch,
-    ls_tree_recursive,
-    resolve_ref,
-)
+from fossils.git import Config, ConfigError, Repo, VerificationError
 from fossils.ots import CliOtsBackend, OtsBackend
 from fossils.records import (
     PROOF_FILENAMES,
@@ -80,18 +72,18 @@ def export_proof(
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(config.ots_bin)
     trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
 
-    records_oid = resolve_ref(repo, RECORDS_REF)
+    records_oid = repo.resolve_ref(RECORDS_REF)
     if records_oid is None:
         raise VerificationError("no formal records found in refs/fossils/records")
 
     h_hex = parse_version_selector(repo, version)
-    snap_oid = resolve_ref(repo, f"{records_oid}:snapshots/h1/{h_hex}")
-    h_proof_oid = resolve_ref(repo, f"{records_oid}:proofs/h1/{h_hex}")
+    snap_oid = repo.resolve_ref(f"{records_oid}:snapshots/h1/{h_hex}")
+    h_proof_oid = repo.resolve_ref(f"{records_oid}:proofs/h1/{h_hex}")
     if snap_oid is None or h_proof_oid is None:
         raise VerificationError(f"no formal proof found for h1/{h_hex}")
 
     validate_normalized_snapshot(repo, snap_oid, h_hex)
-    snap_entries = ls_tree_recursive(repo, snap_oid)
+    snap_entries = repo.ls_tree_recursive(snap_oid)
     pid_map = load_hash_proofs(repo, h_proof_oid, h_hex)
     selected_pid, selected_materials, selected_height = select_earliest_proof(
         repo,
@@ -115,8 +107,7 @@ def export_proof(
         stage_dir.chmod(0o755 & ~_current_umask())
         work_dir = stage_dir / "work"
         work_dir.mkdir()
-        extract_blobs_batch(
-            repo,
+        repo.extract_blobs_batch(
             [(entry.oid, work_dir / entry.path.decode("utf-8")) for entry in snap_entries],
         )
 

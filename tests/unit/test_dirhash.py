@@ -10,7 +10,7 @@ import pytest
 from conftest import commit_files, git
 
 from fossils.dirhash import digest_hex, format_h1, hash_directory, hash_tree, validate_path
-from fossils.git import TreeEntry, VerificationError, find_repo
+from fossils.git import Repo, TreeEntry, VerificationError
 
 _EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _VECTOR_H1 = b"h1:d1qlo+v86jD69+vuMm3hwQ7M7YeHOQXvrFBgf8uzytM=\n"
@@ -30,7 +30,7 @@ def test_official_cross_test_vector(tmp_path: Path, tmp_git_repo: Path) -> None:
     assert digest_hex(dir_raw) == _VECTOR_HEX
 
     commit_oid = commit_files(tmp_git_repo, {"a.md": b"A\n", "b.md": b"B"})
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     tree_raw = hash_tree(repo, commit_oid)
     assert tree_raw == dir_raw
     assert format_h1(tree_raw) == _VECTOR_H1
@@ -50,12 +50,12 @@ def test_crlf_preserved_verbatim(tmp_path: Path, tmp_git_repo: Path) -> None:
     assert crlf_digest != lf_digest
 
     commit_oid = commit_files(tmp_git_repo, {"doc.txt": b"hello\r\nworld\r\n"})
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     assert hash_tree(repo, commit_oid) == crlf_digest
 
 
 def test_executable_mode_100755_matches_100644(tmp_git_repo: Path) -> None:
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     oid = git(
         tmp_git_repo,
         "hash-object",
@@ -77,7 +77,7 @@ def test_empty_directories_ignored_and_empty_tree(tmp_path: Path, tmp_git_repo: 
     expected_empty = hashlib.sha256(b"").digest()
     assert hash_directory(empty_dir) == expected_empty
 
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     assert hash_tree(repo, _EMPTY_TREE_OID) == expected_empty
 
     # Adding an empty directory alongside a file must not change the digest.
@@ -111,7 +111,7 @@ def test_ordering_trap_a_dash_b_vs_a_slash_b(
         p.write_bytes(content)
 
     commit_oid = commit_files(tmp_git_repo, files)
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
 
     dir_digest = hash_directory(work_dir)
     tree_digest = hash_tree(repo, commit_oid)
@@ -119,14 +119,11 @@ def test_ordering_trap_a_dash_b_vs_a_slash_b(
 
     # Even if ls_tree_recursive returns entries in reverse/scrambled order,
     # hash_tree must re-sort by full relative path UTF-8 bytes and match identically.
-    from fossils import dirhash as dirhash_mod
-    from fossils import git as git_mod
-
-    real_entries = git_mod.ls_tree_recursive(repo, commit_oid)
+    real_entries = repo.ls_tree_recursive(commit_oid)
     monkeypatch.setattr(
-        dirhash_mod,
+        Repo,
         "ls_tree_recursive",
-        lambda _r, _t: list(reversed(real_entries)),
+        lambda _self, _t: list(reversed(real_entries)),
     )
     assert hash_tree(repo, commit_oid) == dir_digest
 
@@ -142,7 +139,7 @@ def test_large_file_streaming_and_duplicate_blobs(tmp_path: Path, tmp_git_repo: 
         p.write_bytes(content)
 
     commit_oid = commit_files(tmp_git_repo, files)
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     assert hash_tree(repo, commit_oid) == hash_directory(work_dir)
 
 
@@ -181,7 +178,7 @@ def test_casefold_collision_in_validate_path_and_git_tree(tmp_git_repo: Path) ->
 
     # Build a synthetic Git tree containing both a.md and A.md directly via mktree
     # (works even on case-insensitive host mounts).
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     blob_a = git(tmp_git_repo, "hash-object", "-w", "--stdin", input_bytes=b"lower")
     blob_u = git(tmp_git_repo, "hash-object", "-w", "--stdin", input_bytes=b"upper")
     tree_input = f"100644 blob {blob_u}\tA.md\n100644 blob {blob_a}\ta.md\n".encode()
@@ -248,7 +245,7 @@ def test_file_vs_dir_casefold_collision_both_orders(
     monkeypatch.setattr(os, "scandir", real_scandir)
 
     # hash_tree: synthetic Git tree containing both `foo` and `FOO/bar.txt`.
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     blob_oid = git(tmp_git_repo, "hash-object", "-w", "--stdin", input_bytes=b"data")
     sub_tree = git(tmp_git_repo, "mktree", input_bytes=f"100644 blob {blob_oid}\tbar.txt\n".encode())
     root_tree = git(
@@ -260,12 +257,10 @@ def test_file_vs_dir_casefold_collision_both_orders(
         hash_tree(repo, root_tree)
 
     # Explicitly test both entry iteration orders in hash_tree.
-    from fossils import dirhash as dirhash_mod
-
     entry_file = TreeEntry(mode="100644", obj_type="blob", oid=blob_oid, path=b"foo")
     entry_nested = TreeEntry(mode="100644", obj_type="blob", oid=blob_oid, path=b"FOO/bar.txt")
     for ordered in ([entry_file, entry_nested], [entry_nested, entry_file]):
-        monkeypatch.setattr(dirhash_mod, "ls_tree_recursive", lambda _r, _t, _e=ordered: _e)
+        monkeypatch.setattr(Repo, "ls_tree_recursive", lambda _self, _t, _e=ordered: _e)
         with pytest.raises(VerificationError, match="case-folding"):
             hash_tree(repo, _EMPTY_TREE_OID)
 
@@ -274,15 +269,15 @@ def test_tree_rejects_control_char_in_filename(
     tmp_git_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     blob_oid = git(tmp_git_repo, "hash-object", "-w", "--stdin", input_bytes=b"x")
 
-    from fossils import dirhash as dirhash_mod
-
     monkeypatch.setattr(
-        dirhash_mod,
+        Repo,
         "ls_tree_recursive",
-        lambda _r, _t: [TreeEntry(mode="100644", obj_type="blob", oid=blob_oid, path=b"bad\nname")],
+        lambda _self, _t: [
+            TreeEntry(mode="100644", obj_type="blob", oid=blob_oid, path=b"bad\nname")
+        ],
     )
     with pytest.raises(VerificationError, match="control character"):
         hash_tree(repo, _EMPTY_TREE_OID)
@@ -319,7 +314,7 @@ def test_directory_rejects_symlink_and_non_regular_file(tmp_path: Path) -> None:
 
 
 def test_tree_rejects_symlink_120000_and_submodule_160000(tmp_git_repo: Path) -> None:
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     blob_oid = git(tmp_git_repo, "hash-object", "-w", "--stdin", input_bytes=b"target")
 
     symlink_tree = git(

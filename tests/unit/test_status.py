@@ -11,7 +11,7 @@ from conftest import commit_file, git
 
 from fossils import __version__
 from fossils.cli import main
-from fossils.git import ConfigError, find_repo, resolve_ref, update_refs_atomic
+from fossils.git import ConfigError, Repo
 from fossils.status import collect_status, format_status
 
 
@@ -77,8 +77,8 @@ def test_status_unconfigured_repo_is_strictly_readonly(tmp_git_repo: Path) -> No
     assert report.records_sync is not None and report.records_sync.state == "not_synced"
 
     # Must not create refs/fossils/records or .git/fossils/.
-    repo = find_repo(tmp_git_repo)
-    assert resolve_ref(repo, "refs/fossils/records") is None
+    repo = Repo.open(tmp_git_repo)
+    assert repo.resolve_ref("refs/fossils/records") is None
     assert not (repo.common_dir / "fossils").exists()
 
 
@@ -112,7 +112,7 @@ def test_status_synthetic_records_pending_and_trusted_dedup(
     tmp_git_repo: Path,
     tmp_path: Path,
 ) -> None:
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
 
     # Generate a real temporary Ed25519 key to verify `ssh-keygen -lf` fingerprint resolution.
     key_path = tmp_path / "id_ed25519"
@@ -144,7 +144,7 @@ def test_status_synthetic_records_pending_and_trusted_dedup(
             ("b" * 64, "r" * 64),
         ],
     )
-    update_refs_atomic(repo, [("refs/fossils/records", records_oid, None)])
+    repo.update_refs_atomic([("refs/fossils/records", records_oid, None)])
 
     # Synthetic pending directories (plus a non-dir file that should be ignored).
     pending_root = repo.common_dir / "fossils" / "pending"
@@ -224,24 +224,24 @@ def test_status_sync_states_synced_ahead_behind_diverged(tmp_git_repo: Path) -> 
     c_side = commit_file(tmp_git_repo, "s.txt", b"side", "side")
     git(tmp_git_repo, "checkout", "main")
 
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
 
     # Synced (main == remote/work == c2).
-    update_refs_atomic(repo, [("refs/fossils/remote/work", c2, None)])
+    repo.update_refs_atomic([("refs/fossils/remote/work", c2, None)])
     r_synced = collect_status(tmp_git_repo)
     assert r_synced.work_sync is not None
     assert r_synced.work_sync.state == "synced"
     assert "synced" in format_status(r_synced)
 
     # Ahead (main == c2, remote/work == c1).
-    update_refs_atomic(repo, [("refs/fossils/remote/work", c1, c2)])
+    repo.update_refs_atomic([("refs/fossils/remote/work", c1, c2)])
     r_ahead = collect_status(tmp_git_repo)
     assert r_ahead.work_sync is not None
     assert (r_ahead.work_sync.state, r_ahead.work_sync.ahead) == ("ahead", 1)
     assert "ahead 1" in format_status(r_ahead)
 
     # Diverged (main == c2, remote/work == c_side).
-    update_refs_atomic(repo, [("refs/fossils/remote/work", c_side, c1)])
+    repo.update_refs_atomic([("refs/fossils/remote/work", c_side, c1)])
     r_div = collect_status(tmp_git_repo)
     assert r_div.work_sync is not None
     assert (r_div.work_sync.state, r_div.work_sync.ahead, r_div.work_sync.behind) == (
@@ -252,8 +252,7 @@ def test_status_sync_states_synced_ahead_behind_diverged(tmp_git_repo: Path) -> 
     assert "diverged (+1/-1)" in format_status(r_div)
 
     # Behind (records == c1, remote/records == c2).
-    update_refs_atomic(
-        repo,
+    repo.update_refs_atomic(
         [
             ("refs/fossils/records", c1, None),
             ("refs/fossils/remote/records", c2, None),

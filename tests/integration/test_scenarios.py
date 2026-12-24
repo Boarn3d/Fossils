@@ -23,14 +23,7 @@ from conftest import (
 
 from fossils.dirhash import format_h1, hash_tree
 from fossils.export import export_proof, verify_proof_dir
-from fossils.git import (
-    ConflictError,
-    Repo,
-    find_repo,
-    load_config,
-    ls_tree,
-    resolve_ref,
-)
+from fossils.git import Config, ConflictError, Repo
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF, load_proofs_subtree, load_records_map
 from fossils.signing import derive_public_key, public_key_fingerprint
@@ -70,8 +63,8 @@ def _init_bare(path: Path) -> Path:
 
 
 def _proof_id_set(repo_dir: Path) -> set[tuple[str, str]]:
-    repo = find_repo(repo_dir)
-    oid = resolve_ref(repo, RECORDS_REF)
+    repo = Repo.open(repo_dir)
+    oid = repo.resolve_ref(RECORDS_REF)
     if oid is None:
         return set()
     rmap = load_records_map(repo, oid)
@@ -109,24 +102,24 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
     dev_b = init_repo(tmp_path / "dev_b")
     _configure_device(dev_b, remote=bare_git_repo, recipient=recipient, identity=identity)
 
-    repo_a = find_repo(dev_a)
-    repo_b = find_repo(dev_b)
+    repo_a = Repo.open(dev_a)
+    repo_b = Repo.open(dev_b)
 
     # 1. A writes V1, starts stamp (stays pending), and epushes without being blocked.
     v1 = commit_file(dev_a, "novel.md", b"Chapter 1 draft\n", "v1")
     v1_h1 = format_h1(hash_tree(repo_a, v1)).decode("ascii").strip()
 
     backend_a = FakeOtsBackend(block_height=860001, confirmed=False)
-    st1 = stamp(repo_a, load_config(repo_a), ots_backend=backend_a)
+    st1 = stamp(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
     assert st1.created_request_id is not None
     assert len(list_pending_ids(repo_a)) == 1
 
-    push1 = epush(repo_a, load_config(repo_a))
+    push1 = epush(repo_a, Config.from_repo(repo_a))
     assert push1.mode == "full"
 
     # 2. Travel laptop B pulls V1 cleanly; pending is local to A and never uploaded.
     no_node = FakeOtsBackend(no_bitcoin_node=True)
-    pull_b1 = epull(repo_b, load_config(repo_b), ots_backend=no_node)
+    pull_b1 = epull(repo_b, Config.from_repo(repo_b), ots_backend=no_node)
     assert pull_b1.work_status == "checked_out"
     assert pull_b1.records_status == "initialized"
     assert (dev_b / "novel.md").read_bytes() == b"Chapter 1 draft\n"
@@ -134,55 +127,55 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
 
     # 3. Travel laptop B edits V2 and delta-pushes work back to relay.
     v2 = commit_file(dev_b, "novel.md", b"Chapter 1 + Chapter 2 on the train\n", "v2")
-    push_b2 = epush(repo_b, load_config(repo_b))
+    push_b2 = epush(repo_b, Config.from_repo(repo_b))
     assert push_b2.mode == "delta"
     assert push_b2.work_oid == v2
 
     # 4. Back on desktop A: epull advances main to V2 while V1 pending ref still protects V1.
-    pull_a2 = epull(repo_a, load_config(repo_a), ots_backend=backend_a)
+    pull_a2 = epull(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
     assert pull_a2.work_status == "fast_forwarded"
     assert (dev_a / "novel.md").read_bytes() == b"Chapter 1 + Chapter 2 on the train\n"
     assert len(list_pending_ids(repo_a)) == 1
 
     # 5. OTS confirms V1 -> A runs `stamp` (admits V1 AND submits V2) -> confirms & admits V2.
     backend_a.confirmed = True
-    st2 = stamp(repo_a, load_config(repo_a), ots_backend=backend_a)
+    st2 = stamp(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
     assert len(st2.admitted) == 1
     assert st2.created_request_id is not None
 
     backend_a.block_height = 860002
-    st3 = stamp(repo_a, load_config(repo_a), update_only=True, ots_backend=backend_a)
+    st3 = stamp(repo_a, Config.from_repo(repo_a), update_only=True, ots_backend=backend_a)
     assert len(st3.admitted) == 1
     assert list_pending_ids(repo_a) == ()
     assert len(_proof_id_set(dev_a)) == 2
 
     # 6. A delta-pushes both newly admitted formal proofs.
-    push_a3 = epush(repo_a, load_config(repo_a))
+    push_a3 = epush(repo_a, Config.from_repo(repo_a))
     assert push_a3.mode == "delta"
     assert push_a3.records_untouched is False
 
     # 7. Travel laptop B pulls again (no trust configured, no node): work synced, records pending trust.
-    pull_b3 = epull(repo_b, load_config(repo_b), ots_backend=no_node)
+    pull_b3 = epull(repo_b, Config.from_repo(repo_b), ots_backend=no_node)
     assert pull_b3.work_status == "synced"
     assert pull_b3.records_status == "untrusted_pending"
     assert pull_b3.untrusted_fingerprints == (author_fp,)
 
     # Even if B configures trustedFingerprint, lacking a Bitcoin node keeps records safely deferred.
     git(dev_b, "config", "--local", "fossils.trustedFingerprint", author_fp)
-    pull_b3b = epull(repo_b, load_config(repo_b), ots_backend=no_node)
+    pull_b3b = epull(repo_b, Config.from_repo(repo_b), ots_backend=no_node)
     assert pull_b3b.skipped_download is True
     assert pull_b3b.work_status == "synced"
     assert pull_b3b.records_status == "deferred"
 
     # 8. Travel laptop B writes V3 and does a work-only delta push without losing remote proofs!
     v3 = commit_file(dev_b, "novel.md", b"Chapter 1 + 2 + 3 epilogue\n", "v3")
-    push_b4 = epush(repo_b, load_config(repo_b))
+    push_b4 = epush(repo_b, Config.from_repo(repo_b))
     assert push_b4.mode == "delta"
     assert push_b4.records_untouched is True
     assert push_b4.work_oid == v3
 
     # 9. Desktop A pulls V3 while preserving both V1 and V2 formal proofs.
-    pull_a4 = epull(repo_a, load_config(repo_a), ots_backend=backend_a)
+    pull_a4 = epull(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
     assert pull_a4.work_status == "fast_forwarded"
     assert len(_proof_id_set(dev_a)) == 2
 
@@ -195,15 +188,15 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
         identity=identity,
         trusted_fp=author_fp,
     )
-    repo_c = find_repo(dev_c)
-    pull_c = epull(repo_c, load_config(repo_c), ots_backend=backend_a)
+    repo_c = Repo.open(dev_c)
+    pull_c = epull(repo_c, Config.from_repo(repo_c), ots_backend=backend_a)
     assert pull_c.work_status == "checked_out"
     assert pull_c.records_status == "initialized"
     assert (dev_c / "novel.md").read_bytes() == b"Chapter 1 + 2 + 3 epilogue\n"
     assert _proof_id_set(dev_c) == _proof_id_set(dev_a)
 
     export_v1 = tmp_path / "exported_v1"
-    export_proof(repo_c, load_config(repo_c), version=v1_h1, dest=export_v1, ots_backend=backend_a)
+    export_proof(repo_c, Config.from_repo(repo_c), version=v1_h1, dest=export_v1, ots_backend=backend_a)
     assert (export_v1 / "work" / "novel.md").read_bytes() == b"Chapter 1 draft\n"
     vres = verify_proof_dir(
         export_v1 / "proof",
@@ -237,13 +230,13 @@ def test_scenario_11_dual_device_offline_stamps_gset_merge_and_publish(
             publish_remote=public_bare,
         )
 
-    repo_a = find_repo(dev_a)
-    repo_b = find_repo(dev_b)
+    repo_a = Repo.open(dev_a)
+    repo_b = Repo.open(dev_b)
 
     # Shared V1 baseline on both devices.
     commit_file(dev_a, "base.md", b"shared v1\n", "v1")
-    epush(repo_a, load_config(repo_a))
-    epull(repo_b, load_config(repo_b), ots_backend=backend)
+    epush(repo_a, Config.from_repo(repo_a))
+    epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
 
     # Offline divergence: A stamps V2a; B independently stamps V2b.
     c_a = commit_file(dev_a, "from_a.md", b"written on A\n", "v2a")
@@ -253,12 +246,12 @@ def test_scenario_11_dual_device_offline_stamps_gset_merge_and_publish(
     admit_commit_for_test(dev_b, c_b, ssh_ed25519_key, backend, block_height=870002)
 
     # A pushes first; B's asynchronous push must fail with ConflictError.
-    epush(repo_a, load_config(repo_a))
+    epush(repo_a, Config.from_repo(repo_a))
     with pytest.raises(ConflictError):
-        epush(repo_b, load_config(repo_b))
+        epush(repo_b, Config.from_repo(repo_b))
 
     # B pulls: records auto-merges as 2-parent G-Set union; work safely reports diverged.
-    pull_b = epull(repo_b, load_config(repo_b), ots_backend=backend)
+    pull_b = epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
     assert pull_b.records_status == "merged"
     assert pull_b.work_status == "diverged"
     assert len(_proof_id_set(dev_b)) == 2
@@ -268,10 +261,10 @@ def test_scenario_11_dual_device_offline_stamps_gset_merge_and_publish(
 
     # B merges remote work, pushes merged work + merged records; A pulls cleanly.
     git(dev_b, "merge", "--no-edit", REMOTE_WORK_REF)
-    push_b = epush(repo_b, load_config(repo_b))
+    push_b = epush(repo_b, Config.from_repo(repo_b))
     assert push_b.mode == "delta"
 
-    pull_a = epull(repo_a, load_config(repo_a), ots_backend=backend)
+    pull_a = epull(repo_a, Config.from_repo(repo_a), ots_backend=backend)
     assert pull_a.work_status == "fast_forwarded"
     assert pull_a.records_status == "fast_forwarded"
     assert _proof_id_set(dev_a) == _proof_id_set(dev_b)
@@ -279,10 +272,10 @@ def test_scenario_11_dual_device_offline_stamps_gset_merge_and_publish(
     assert (dev_a / "from_b.md").read_bytes() == b"written on B\n"
 
     # Publish all proofs from A to public remote: 2 proofs present, zero snapshots.
-    pub_res = publish_proofs(repo_a, load_config(repo_a), publish_all=True, ots_backend=backend)
+    pub_res = publish_proofs(repo_a, Config.from_repo(repo_a), publish_all=True, ots_backend=backend)
     assert len(pub_res.published_paths) == 2
     pub_repo = Repo(public_bare, public_bare)
-    root_names = {entry.path for entry in ls_tree(pub_repo, pub_res.commit_oid)}
+    root_names = {entry.path for entry in pub_repo.ls_tree(pub_res.commit_oid)}
     assert root_names == {b"README.md", b"VERIFY.md", b"proofs"}
 
 
@@ -307,19 +300,19 @@ def test_scenario_12_force_rewrite_full_baseline_and_old_device_recovery(
             signing_key=ssh_ed25519_key,
         )
 
-    repo_a = find_repo(dev_a)
-    repo_b = find_repo(dev_b)
+    repo_a = Repo.open(dev_a)
+    repo_b = Repo.open(dev_b)
 
     # V1 stamped and synced to both A and B; then V2 synced too.
     v1 = commit_file(dev_a, "story.md", b"original v1\n", "v1")
     v1_h1 = format_h1(hash_tree(repo_a, v1)).decode("ascii").strip()
     admit_commit_for_test(dev_a, v1, ssh_ed25519_key, backend, block_height=880001)
-    epush(repo_a, load_config(repo_a))
-    epull(repo_b, load_config(repo_b), ots_backend=backend)
+    epush(repo_a, Config.from_repo(repo_a))
+    epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
 
     commit_file(dev_a, "story.md", b"v2 bad draft\n", "v2")
-    epush(repo_a, load_config(repo_a))
-    epull(repo_b, load_config(repo_b), ots_backend=backend)
+    epush(repo_a, Config.from_repo(repo_a))
+    epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
 
     # A amends V2 (rewriting history). Both default delta and `--full` must refuse.
     (dev_a / "story.md").write_bytes(b"v2 rewritten cleanly\n")
@@ -327,17 +320,17 @@ def test_scenario_12_force_rewrite_full_baseline_and_old_device_recovery(
     git(dev_a, "commit", "--amend", "-m", "v2 rewritten")
 
     with pytest.raises(ConflictError):
-        epush(repo_a, load_config(repo_a))
+        epush(repo_a, Config.from_repo(repo_a))
     with pytest.raises(ConflictError):
-        epush(repo_a, load_config(repo_a), full=True)
+        epush(repo_a, Config.from_repo(repo_a), full=True)
 
     # `--full --force` establishes a new baseline while preserving V1 proof in records.
-    forced = epush(repo_a, load_config(repo_a), full=True, force=True)
+    forced = epush(repo_a, Config.from_repo(repo_a), full=True, force=True)
     assert forced.mode == "full"
     assert forced.package_name == "base.age"
 
     # Old device B pulls: sees new base.age, reports diverged work, keeps records intact.
-    pull_b = epull(repo_b, load_config(repo_b), ots_backend=backend)
+    pull_b = epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
     assert pull_b.skipped_download is False
     assert pull_b.work_status == "diverged"
     assert pull_b.records_status == "synced"
@@ -347,17 +340,17 @@ def test_scenario_12_force_rewrite_full_baseline_and_old_device_recovery(
     git(dev_b, "reset", "--hard", REMOTE_WORK_REF)
     assert (dev_b / "story.md").read_bytes() == b"v2 rewritten cleanly\n"
     commit_file(dev_b, "story.md", b"v3 after force rebase\n", "v3")
-    push_b = epush(repo_b, load_config(repo_b))
+    push_b = epush(repo_b, Config.from_repo(repo_b))
     assert push_b.mode == "delta"
     assert push_b.package_name == "delta/000001.age"
 
     # A pulls V3 and can still export V1 via h1: even after history rewrites.
-    pull_a = epull(repo_a, load_config(repo_a), ots_backend=backend)
+    pull_a = epull(repo_a, Config.from_repo(repo_a), ots_backend=backend)
     assert pull_a.work_status == "fast_forwarded"
     assert (dev_a / "story.md").read_bytes() == b"v3 after force rebase\n"
 
     exp = tmp_path / "exp_v1"
-    export_proof(repo_a, load_config(repo_a), version=v1_h1, dest=exp, ots_backend=backend)
+    export_proof(repo_a, Config.from_repo(repo_a), version=v1_h1, dest=exp, ots_backend=backend)
     assert (exp / "work" / "story.md").read_bytes() == b"original v1\n"
 
 
@@ -382,34 +375,34 @@ def test_scenario_13_stale_device_across_delta_compaction_and_new_deltas(
             signing_key=ssh_ed25519_key,
         )
 
-    repo_a = find_repo(dev_a)
-    repo_b = find_repo(dev_b)
+    repo_a = Repo.open(dev_a)
+    repo_b = Repo.open(dev_b)
 
     # Generation 1: base1 (V1) + delta/000001 (V2), both A and B synced.
     commit_file(dev_a, "log.txt", b"v1\n", "v1")
-    epush(repo_a, load_config(repo_a))
+    epush(repo_a, Config.from_repo(repo_a))
     commit_file(dev_a, "log.txt", b"v2\n", "v2")
-    assert epush(repo_a, load_config(repo_a)).package_name == "delta/000001.age"
-    epull(repo_b, load_config(repo_b), ots_backend=backend)
+    assert epush(repo_a, Config.from_repo(repo_a)).package_name == "delta/000001.age"
+    epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
     assert (dev_b / "log.txt").read_bytes() == b"v2\n"
 
     # B goes offline. A adds delta2 (V3 + proof), compacts via --full, then adds 2 new deltas!
     v3 = commit_file(dev_a, "log.txt", b"v3\n", "v3")
     admit_commit_for_test(dev_a, v3, ssh_ed25519_key, backend, block_height=885001)
-    assert epush(repo_a, load_config(repo_a)).package_name == "delta/000002.age"
+    assert epush(repo_a, Config.from_repo(repo_a)).package_name == "delta/000002.age"
 
-    compact = epush(repo_a, load_config(repo_a), full=True)
+    compact = epush(repo_a, Config.from_repo(repo_a), full=True)
     assert compact.mode == "full"
     assert compact.package_name == "base.age"
 
     commit_file(dev_a, "log.txt", b"v4\n", "v4")
-    assert epush(repo_a, load_config(repo_a)).package_name == "delta/000001.age"
+    assert epush(repo_a, Config.from_repo(repo_a)).package_name == "delta/000001.age"
     v5 = commit_file(dev_a, "log.txt", b"v5\n", "v5")
     admit_commit_for_test(dev_a, v5, ssh_ed25519_key, backend, block_height=885002)
-    assert epush(repo_a, load_config(repo_a)).package_name == "delta/000002.age"
+    assert epush(repo_a, Config.from_repo(repo_a)).package_name == "delta/000002.age"
 
     # Stale B comes back online and pulls across the compaction boundary.
-    pull_b = epull(repo_b, load_config(repo_b), ots_backend=backend)
+    pull_b = epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
     assert pull_b.work_status == "fast_forwarded"
     assert pull_b.records_status == "fast_forwarded"
     assert (dev_b / "log.txt").read_bytes() == b"v5\n"
@@ -417,11 +410,11 @@ def test_scenario_13_stale_device_across_delta_compaction_and_new_deltas(
 
     # B immediately pushes delta/000003.age on top of the compacted generation.
     commit_file(dev_b, "log.txt", b"v6 from B\n", "v6")
-    push_b = epush(repo_b, load_config(repo_b))
+    push_b = epush(repo_b, Config.from_repo(repo_b))
     assert push_b.mode == "delta"
     assert push_b.package_name == "delta/000003.age"
 
-    pull_a = epull(repo_a, load_config(repo_a), ots_backend=backend)
+    pull_a = epull(repo_a, Config.from_repo(repo_a), ots_backend=backend)
     assert pull_a.work_status == "fast_forwarded"
     assert (dev_a / "log.txt").read_bytes() == b"v6 from B\n"
 
@@ -442,40 +435,40 @@ def test_scenario_15_mixed_chunked_and_single_file_packages_replay(
         identity=identity,
         chunk_size_mib=1,
     )
-    repo_a = find_repo(dev_a)
+    repo_a = Repo.open(dev_a)
 
     # >1 MiB incompressible payload -> chunked base.age/000001.part + 000002.part.
     blob_1 = os.urandom(1_250_000)
     commit_files(dev_a, {"asset1.bin": blob_1, "notes.md": b"initial\n"}, "v1 big")
-    push1 = epush(repo_a, load_config(repo_a))
+    push1 = epush(repo_a, Config.from_repo(repo_a))
     assert push1.mode == "full"
 
     # Tiny change -> single-file delta/000001.age.
     commit_file(dev_a, "notes.md", b"tiny edit\n", "v2 small")
-    push2 = epush(repo_a, load_config(repo_a))
+    push2 = epush(repo_a, Config.from_repo(repo_a))
     assert push2.package_name == "delta/000001.age"
 
     # Another >1 MiB incompressible payload -> chunked delta/000002.age/*.part.
     blob_2 = os.urandom(1_250_000)
     commit_file(dev_a, "asset2.bin", blob_2, "v3 big")
-    push3 = epush(repo_a, load_config(repo_a))
+    push3 = epush(repo_a, Config.from_repo(repo_a))
     assert push3.package_name == "delta/000002.age"
 
     # Verify outer bare remote actually has mixed tree (chunked dir) and blob (single file).
     bare_repo = Repo(bare_git_repo, bare_git_repo)
-    outer_head = resolve_ref(bare_repo, "refs/heads/main")
+    outer_head = bare_repo.resolve_ref("refs/heads/main")
     assert outer_head is not None
-    root_entries = {e.path: e for e in ls_tree(bare_repo, outer_head)}
+    root_entries = {e.path: e for e in bare_repo.ls_tree(outer_head)}
     assert root_entries[b"base.age"].obj_type == "tree"
-    delta_entries = {e.path: e for e in ls_tree(bare_repo, root_entries[b"delta"].oid)}
+    delta_entries = {e.path: e for e in bare_repo.ls_tree(root_entries[b"delta"].oid)}
     assert delta_entries[b"000001.age"].obj_type == "blob"
     assert delta_entries[b"000002.age"].obj_type == "tree"
 
     # Brand-new device C recovers all 3 commits byte-for-byte.
     dev_c = init_repo(tmp_path / "dev_c")
     _configure_device(dev_c, remote=bare_git_repo, recipient=recipient, identity=identity)
-    repo_c = find_repo(dev_c)
-    pull_c = epull(repo_c, load_config(repo_c))
+    repo_c = Repo.open(dev_c)
+    pull_c = epull(repo_c, Config.from_repo(repo_c))
     assert pull_c.work_status == "checked_out"
     assert (dev_c / "asset1.bin").read_bytes() == blob_1
     assert (dev_c / "asset2.bin").read_bytes() == blob_2
@@ -508,8 +501,8 @@ def test_scenario_20_dual_device_publish_race_and_clean_recovery(
             publish_remote=public_bare,
         )
 
-    repo_a = find_repo(dev_a)
-    repo_b = find_repo(dev_b)
+    repo_a = Repo.open(dev_a)
+    repo_b = Repo.open(dev_b)
 
     c_a = commit_file(dev_a, "a.md", b"work A\n", "a1")
     h_a, pid_a = admit_commit_for_test(dev_a, c_a, ssh_ed25519_key, backend, block_height=890001)
@@ -525,20 +518,20 @@ def test_scenario_20_dual_device_publish_race_and_clean_recovery(
         head = orig_ls_remote(remote_url, branch)
         if not raced and remote_url == str(public_bare):
             raced = True
-            publish_proofs(repo_a, load_config(repo_a), publish_all=True, ots_backend=backend)
+            publish_proofs(repo_a, Config.from_repo(repo_a), publish_all=True, ots_backend=backend)
         return head
 
     monkeypatch.setattr(publish_mod, "ls_remote_head", _racy_ls_remote)
     with pytest.raises(ConflictError):
-        publish_proofs(repo_b, load_config(repo_b), publish_all=True, ots_backend=backend)
+        publish_proofs(repo_b, Config.from_repo(repo_b), publish_all=True, ots_backend=backend)
     monkeypatch.undo()
 
     # B simply reruns publish --all: cleanly merges A's already-published proof with B's proof.
-    res = publish_proofs(repo_b, load_config(repo_b), publish_all=True, ots_backend=backend)
+    res = publish_proofs(repo_b, Config.from_repo(repo_b), publish_all=True, ots_backend=backend)
     assert res.nothing_to_publish is False
 
     pub_repo = Repo(public_bare, public_bare)
-    proofs_oid = resolve_ref(pub_repo, f"{res.commit_oid}:proofs")
+    proofs_oid = pub_repo.resolve_ref(f"{res.commit_oid}:proofs")
     assert proofs_oid is not None
     published = load_proofs_subtree(pub_repo, proofs_oid)
     assert pid_a in published[h_a]
@@ -571,13 +564,13 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
         )
 
     devices = {"A": dev_a, "B": dev_b}
-    repos = {name: find_repo(path) for name, path in devices.items()}
+    repos = {name: Repo.open(path) for name, path in devices.items()}
 
     # Seed initial commit on A and establish initial baseline on both A and B.
     commit_file(dev_a, "book.md", b"seed 0\n", "seed")
-    first_push = epush(repos["A"], load_config(repos["A"]))
+    first_push = epush(repos["A"], Config.from_repo(repos["A"]))
     assert first_push.mode == "full"
-    epull(repos["B"], load_config(repos["B"]), ots_backend=backend)
+    epull(repos["B"], Config.from_repo(repos["B"]), ots_backend=backend)
 
     # Track invariants across all steps.
     proofs_seen: dict[str, set[tuple[str, str]]] = {"A": set(), "B": set()}
@@ -597,12 +590,12 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
             identity=identity,
             trusted_fp=author_fp,
         )
-        repo_c = find_repo(dev_c)
-        pull_c = epull(repo_c, load_config(repo_c), ots_backend=backend)
+        repo_c = Repo.open(dev_c)
+        pull_c = epull(repo_c, Config.from_repo(repo_c), ots_backend=backend)
         assert pull_c.work_status == "checked_out"
         assert pull_c.records_status == "initialized"
-        assert resolve_ref(repo_c, "refs/heads/main") == expected_work_oid
-        assert resolve_ref(repo_c, RECORDS_REF) == expected_records_oid
+        assert repo_c.resolve_ref("refs/heads/main") == expected_work_oid
+        assert repo_c.resolve_ref(RECORDS_REF) == expected_records_oid
 
         # G-Set monotonicity on remote records.
         c_proofs = _proof_id_set(dev_c)
@@ -613,7 +606,7 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
         dev_name = rng.choice(["A", "B"])
         dev_path = devices[dev_name]
         repo = repos[dev_name]
-        cfg = load_config(repo)
+        cfg = Config.from_repo(repo)
 
         action = rng.choices(
             ["commit", "amend", "stamp", "stamp_update", "epush_delta", "epush_full", "epull", "publish"],
@@ -675,10 +668,10 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
                 backend.confirmed = True
                 pub_res = publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
                 pub_repo = Repo(public_bare, public_bare)
-                root_names = {e.path for e in ls_tree(pub_repo, pub_res.commit_oid)}
+                root_names = {e.path for e in pub_repo.ls_tree(pub_res.commit_oid)}
                 assert b"snapshots" not in root_names
                 assert root_names == {b"README.md", b"VERIFY.md", b"proofs"}
-                proofs_oid = resolve_ref(pub_repo, f"{pub_res.commit_oid}:proofs")
+                proofs_oid = pub_repo.resolve_ref(f"{pub_res.commit_oid}:proofs")
                 assert proofs_oid is not None
                 pmap = load_proofs_subtree(pub_repo, proofs_oid)
                 cur_pub = {(h, pid) for h, pm in pmap.items() for pid in pm}
@@ -697,12 +690,12 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
     backend.confirmed = True
     for name in ("A", "B"):
         backend.block_height += 1
-        stamp(repos[name], load_config(repos[name]), update_only=True, ots_backend=backend)
+        stamp(repos[name], Config.from_repo(repos[name]), update_only=True, ots_backend=backend)
 
     # Converge A -> relay -> B -> relay -> A.
     for name in ("A", "B", "A"):
         repo = repos[name]
-        cfg = load_config(repo)
+        cfg = Config.from_repo(repo)
         pull_res = epull(repo, cfg, ots_backend=backend)
         if pull_res.work_status == "diverged":
             git(devices[name], "merge", "--no-edit", "-X", "theirs", REMOTE_WORK_REF)
@@ -714,20 +707,20 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
             res = epush(repo, cfg, full=True, force=True)
             _verify_fresh_recovery(res.work_oid, res.records_oid)
 
-    epull(repos["B"], load_config(repos["B"]), ots_backend=backend)
+    epull(repos["B"], Config.from_repo(repos["B"]), ots_backend=backend)
     assert _snapshot_files(dev_a) == _snapshot_files(dev_b)
     assert _proof_id_set(dev_a) == _proof_id_set(dev_b)
     assert _proof_id_set(dev_a) >= remote_proofs_seen
     assert len(_proof_id_set(dev_a)) >= 1
 
     # Export and strictly verify every admitted digest (including ones whose commit was amended!).
-    rmap_final = load_records_map(repos["A"], resolve_ref(repos["A"], RECORDS_REF) or "")
+    rmap_final = load_records_map(repos["A"], repos["A"].resolve_ref(RECORDS_REF) or "")
     for idx, h_hex in enumerate(sorted(rmap_final.proofs)):
         h1_selector = format_h1(bytes.fromhex(h_hex)).decode("ascii").strip()
         dest = tmp_path / f"final_export_{idx}"
         export_proof(
             repos["A"],
-            load_config(repos["A"]),
+            Config.from_repo(repos["A"]),
             version=h1_selector,
             dest=dest,
             ots_backend=backend,

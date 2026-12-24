@@ -8,18 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fossils import __version__
-from fossils.git import (
-    Config,
-    ConfigError,
-    FossilsError,
-    Repo,
-    ahead_behind,
-    find_repo,
-    load_config,
-    ls_tree_recursive,
-    redact_url,
-    resolve_ref,
-)
+from fossils.git import Config, ConfigError, FossilsError, Repo, redact_url
 from fossils.records import RECORDS_REF
 from fossils.signing import derive_public_key, public_key_fingerprint, resolve_signing_key_path
 from fossils.stamp import list_pending_ids
@@ -113,23 +102,23 @@ def _probe_tools(*, age_bin: str = "age", ots_bin: str = "ots") -> tuple[ToolSta
 
 
 def _count_formal_proofs(repo: Repo) -> int:
-    records_oid = resolve_ref(repo, RECORDS_REF)
+    records_oid = repo.resolve_ref(RECORDS_REF)
     if records_oid is None:
         return 0
-    proofs_oid = resolve_ref(repo, f"{records_oid}:proofs")
+    proofs_oid = repo.resolve_ref(f"{records_oid}:proofs")
     if proofs_oid is None:
         return 0
     proof_dirs = {
         (parts[1], parts[2])
-        for entry in ls_tree_recursive(repo, proofs_oid)
+        for entry in repo.ls_tree_recursive(proofs_oid)
         if len(parts := entry.path.split(b"/")) >= 4 and parts[0] == b"h1"
     }
     return len(proof_dirs)
 
 
 def _compute_sync_state(repo: Repo, local_ref: str, remote_ref: str) -> SyncState:
-    local_oid = resolve_ref(repo, local_ref)
-    remote_oid = resolve_ref(repo, remote_ref)
+    local_oid = repo.resolve_ref(local_ref)
+    remote_oid = repo.resolve_ref(remote_ref)
     if remote_oid is None:
         return SyncState(state="not_synced")
     if local_oid is None:
@@ -137,7 +126,7 @@ def _compute_sync_state(repo: Repo, local_ref: str, remote_ref: str) -> SyncStat
     if local_oid == remote_oid:
         return SyncState(state="synced")
 
-    ahead, behind = ahead_behind(repo, local_oid, remote_oid)
+    ahead, behind = repo.ahead_behind(local_oid, remote_oid)
     if ahead == 0 and behind == 0:
         state = "synced"
     elif ahead > 0 and behind == 0:
@@ -152,11 +141,11 @@ def _compute_sync_state(repo: Repo, local_ref: str, remote_ref: str) -> SyncStat
 def collect_status(cwd: Path | None = None) -> StatusReport:
     """Collect a read-only, offline status report for the current directory."""
     try:
-        repo = find_repo(cwd=cwd)
+        repo = Repo.open(cwd=cwd)
     except ConfigError:
         return StatusReport(in_repo=False, tools=_probe_tools())
 
-    config = load_config(repo)
+    config = Config.from_repo(repo)
     tools = _probe_tools(age_bin=config.age_bin, ots_bin=config.ots_bin)
     ssh_ok = any(t.name == "ssh-keygen" and t.available for t in tools)
 

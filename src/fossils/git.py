@@ -1,4 +1,4 @@
-"""Git plumbing wrappers, local `fossils.*` config loader, and Fossils error types."""
+"""Git repository capability hierarchy (`Repo` / `WorkRepo`), config loader, and errors."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ import fcntl
 import hashlib
 import os
 import re
+import shutil
 import subprocess
-from collections.abc import Callable, Iterator, Sequence
+import tempfile
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
@@ -25,6 +27,7 @@ _ISOLATED_GIT_ENV_KEYS = (
     "GIT_COMMON_DIR",
     "GIT_NAMESPACE",
 )
+_PUSH_CONFLICT_TOKENS = ("rejected", "non-fast-forward", "fetch first")
 
 
 class FossilsError(Exception):
@@ -49,14 +52,6 @@ class ConflictError(FossilsError):
     """Divergence, concurrent ref/remote update, or dirty worktree conflict."""
 
     exit_code: int = 4
-
-
-@dataclass(frozen=True)
-class Repo:
-    """Resolved Git repository paths."""
-
-    toplevel: Path
-    common_dir: Path
 
 
 @dataclass(frozen=True)
@@ -86,6 +81,69 @@ class Config:
     ots_bin: str = "ots"
     age_bin: str = "age"
 
+    @classmethod
+    def from_repo(cls, repo: WorkRepo) -> Config:
+        """Load and validate all `fossils.*` settings from `repo`'s local Git config."""
+        work_branch = "main"
+        signing_key: str | None = None
+        trusted_fingerprints: list[str] = []
+        remote: str | None = None
+        remote_branch = "main"
+        age_recipients: list[str] = []
+        age_identities: list[str] = []
+        chunk_size_mib = 32
+        publish_remote: str | None = None
+        publish_branch = "proofs"
+        ots_bin = "ots"
+        age_bin = "age"
+
+        for key, value in repo.local_config_items():
+            if not key.startswith("fossils."):
+                continue
+            match key:
+                case "fossils.workbranch":
+                    work_branch = repo.validate_branch_name(value, "fossils.workBranch")
+                case "fossils.signingkey":
+                    signing_key = value or None
+                case "fossils.trustedfingerprint":
+                    if value:
+                        trusted_fingerprints.append(value)
+                case "fossils.remote":
+                    remote = value or None
+                case "fossils.remotebranch":
+                    remote_branch = repo.validate_branch_name(value, "fossils.remoteBranch")
+                case "fossils.agerecipient":
+                    if value:
+                        age_recipients.append(value)
+                case "fossils.ageidentity":
+                    if value:
+                        age_identities.append(value)
+                case "fossils.chunksizemib":
+                    chunk_size_mib = _parse_positive_int(value, "fossils.chunkSizeMiB")
+                case "fossils.publishremote":
+                    publish_remote = value or None
+                case "fossils.publishbranch":
+                    publish_branch = repo.validate_branch_name(value, "fossils.publishBranch")
+                case "fossils.otsbin":
+                    ots_bin = _require_non_empty(value, "fossils.otsBin")
+                case "fossils.agebin":
+                    age_bin = _require_non_empty(value, "fossils.ageBin")
+
+        return cls(
+            work_branch=work_branch,
+            signing_key=signing_key,
+            trusted_fingerprints=tuple(trusted_fingerprints),
+            remote=remote,
+            remote_branch=remote_branch,
+            age_recipients=tuple(age_recipients),
+            age_identities=tuple(age_identities),
+            chunk_size_mib=chunk_size_mib,
+            publish_remote=publish_remote,
+            publish_branch=publish_branch,
+            ots_bin=ots_bin,
+            age_bin=age_bin,
+        )
+
 
 def redact_url(text: str) -> str:
     """Mask embedded credentials (`scheme://userinfo@`) in URLs or error messages."""
@@ -101,7 +159,7 @@ def _git_env(env: dict[str, str] | None) -> dict[str, str]:
     return child_env
 
 
-def run_git(
+def _run_git(
     args: Sequence[str],
     *,
     cwd: Path | None = None,
@@ -109,7 +167,7 @@ def run_git(
     env: dict[str, str] | None = None,
     check: bool = True,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Execute a git command with list arguments, non-interactive stdin, and raw byte output."""
+    """Execute a git command with isolated env, non-interactive stdin, and raw byte output."""
     try:
         proc = subprocess.run(
             ["git", *args],
@@ -131,243 +189,16 @@ def run_git(
     return proc
 
 
-def init_isolated_repo(
-    path: Path,
-    *,
-    bare: bool = True,
-    object_format: str | None = None,
-) -> Repo:
-    """Initialize an isolated Git repo immune to host templates and `GIT_*` overrides."""
-    path.mkdir(parents=True, exist_ok=True)
-    cmd = ["init", "--template="]
-    if bare:
-        cmd.append("--bare")
-    if object_format is not None:
-        cmd.append(f"--object-format={object_format}")
-    run_git(cmd, cwd=path)
-    common_dir = path if bare else path / ".git"
-    return Repo(toplevel=path, common_dir=common_dir)
-
-
-def find_repo(cwd: Path | None = None) -> Repo:
-    """Locate the enclosing Git working tree and absolute common dir."""
-    top_proc = run_git(["rev-parse", "--show-toplevel"], cwd=cwd, check=False)
-    if top_proc.returncode != 0:
-        raise ConfigError("not inside a Git repository")
-
-    common_proc = run_git(
-        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        cwd=cwd,
-        check=False,
-    )
-    if common_proc.returncode != 0:
-        raise ConfigError("failed to resolve Git common directory")
-
-    return Repo(
-        toplevel=Path(os.fsdecode(top_proc.stdout.rstrip(b"\r\n"))),
-        common_dir=Path(os.fsdecode(common_proc.stdout.rstrip(b"\r\n"))),
-    )
-
-
-@contextlib.contextmanager
-def repo_lock(repo: Repo, filename: str) -> Iterator[None]:
-    """Acquire an exclusive advisory lock file under `<common_dir>/fossils/<filename>`."""
-    lock_path = repo.common_dir / "fossils" / filename
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
-def _parse_positive_int(raw: str, key: str) -> int:
-    text = raw.strip()
-    if not text or not (text.isascii() and text.isdigit()) or int(text) <= 0:
-        raise ConfigError(f"{key} must be a positive integer, got {raw!r}")
-    return int(text)
-
-
-def _require_non_empty(raw: str, key: str) -> str:
-    if not raw.strip():
-        raise ConfigError(f"{key} must not be empty")
-    return raw
-
-
-def _validate_branch_name(repo: Repo, branch: str, key: str) -> str:
-    _require_non_empty(branch, key)
-    if branch.startswith("-") or any(c in branch for c in ("\x00", "\n", "\r", ":")):
-        raise ConfigError(f"invalid branch name for {key}: {branch!r}")
-    chk = run_git(
-        ["check-ref-format", "--branch", branch],
-        cwd=repo.toplevel,
-        check=False,
-    )
-    if chk.returncode != 0:
-        raise ConfigError(f"invalid branch name for {key}: {branch!r}")
-    return branch
-
-
-def load_config(repo: Repo) -> Config:
-    """Load and validate all `fossils.*` settings from local Git config."""
-    proc = run_git(["config", "--local", "--list", "-z"], cwd=repo.toplevel)
-
-    work_branch = "main"
-    signing_key: str | None = None
-    trusted_fingerprints: list[str] = []
-    remote: str | None = None
-    remote_branch = "main"
-    age_recipients: list[str] = []
-    age_identities: list[str] = []
-    chunk_size_mib = 32
-    publish_remote: str | None = None
-    publish_branch = "proofs"
-    ots_bin = "ots"
-    age_bin = "age"
-
-    for record in proc.stdout.split(b"\x00"):
-        if not record:
-            continue
-        raw_key, _, raw_val = record.partition(b"\n")
-        key = raw_key.decode("utf-8", errors="surrogateescape").lower()
-        if not key.startswith("fossils."):
-            continue
-        value = raw_val.decode("utf-8", errors="surrogateescape")
-
-        match key:
-            case "fossils.workbranch":
-                work_branch = _validate_branch_name(repo, value, "fossils.workBranch")
-            case "fossils.signingkey":
-                signing_key = value or None
-            case "fossils.trustedfingerprint":
-                if value:
-                    trusted_fingerprints.append(value)
-            case "fossils.remote":
-                remote = value or None
-            case "fossils.remotebranch":
-                remote_branch = _validate_branch_name(repo, value, "fossils.remoteBranch")
-            case "fossils.agerecipient":
-                if value:
-                    age_recipients.append(value)
-            case "fossils.ageidentity":
-                if value:
-                    age_identities.append(value)
-            case "fossils.chunksizemib":
-                chunk_size_mib = _parse_positive_int(value, "fossils.chunkSizeMiB")
-            case "fossils.publishremote":
-                publish_remote = value or None
-            case "fossils.publishbranch":
-                publish_branch = _validate_branch_name(repo, value, "fossils.publishBranch")
-            case "fossils.otsbin":
-                ots_bin = _require_non_empty(value, "fossils.otsBin")
-            case "fossils.agebin":
-                age_bin = _require_non_empty(value, "fossils.ageBin")
-
-    return Config(
-        work_branch=work_branch,
-        signing_key=signing_key,
-        trusted_fingerprints=tuple(trusted_fingerprints),
-        remote=remote,
-        remote_branch=remote_branch,
-        age_recipients=tuple(age_recipients),
-        age_identities=tuple(age_identities),
-        chunk_size_mib=chunk_size_mib,
-        publish_remote=publish_remote,
-        publish_branch=publish_branch,
-        ots_bin=ots_bin,
-        age_bin=age_bin,
-    )
-
-
-def resolve_ref(repo: Repo, ref: str) -> str | None:
-    """Resolve a ref or revision to its full OID, or return None if absent."""
-    proc = run_git(
-        ["rev-parse", "--verify", "--quiet", "--end-of-options", ref],
-        cwd=repo.toplevel,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return None
-    return proc.stdout.strip().decode("ascii") or None
-
-
-def resolve_commit(repo: Repo, rev: str) -> str | None:
-    """Resolve a revision to a commit OID, or return None if absent or not a commit."""
-    if not rev or any(ch in rev for ch in ("\x00", "\n", "\r")):
-        return None
-    return resolve_ref(repo, f"{rev}^{{commit}}")
-
-
-def is_ancestor(repo: Repo, ancestor: str, descendant: str) -> bool:
-    """Return True if `ancestor` is an ancestor of `descendant`."""
-    for label, val in (("ancestor", ancestor), ("descendant", descendant)):
-        if not val or val.startswith("-") or any(ch in val for ch in ("\x00", "\n", "\r")):
-            raise FossilsError(f"invalid {label} revision: {val!r}")
-    proc = run_git(
-        ["merge-base", "--is-ancestor", ancestor, descendant],
-        cwd=repo.toplevel,
-        check=False,
-    )
-    if proc.returncode == 0:
-        return True
-    if proc.returncode == 1:
-        return False
-    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-    raise FossilsError(f"git merge-base --is-ancestor failed (exit {proc.returncode}): {stderr}")
-
-
-def ahead_behind(repo: Repo, local_ref: str, remote_ref: str) -> tuple[int, int]:
-    """Return `(ahead, behind)` commit counts comparing `local_ref` vs `remote_ref`."""
-    proc = run_git(
-        ["rev-list", "--left-right", "--count", f"{local_ref}...{remote_ref}"],
-        cwd=repo.toplevel,
-    )
-    parts = proc.stdout.strip().decode("ascii").split()
-    if len(parts) != 2:
-        raise FossilsError(f"unexpected rev-list output: {proc.stdout!r}")
-    return int(parts[0]), int(parts[1])
-
-
 def _validate_oid(oid: str, label: str) -> bytes:
     if not _OID_RE.fullmatch(oid):
         raise FossilsError(f"invalid {label} OID: {oid!r}")
     return oid.encode("ascii")
 
 
-def update_refs_atomic(
-    repo: Repo,
-    updates: Sequence[tuple[str, str | None, str | None]],
-) -> None:
-    """Atomically create, update, or delete refs using `git update-ref --stdin -z`."""
-    if not updates:
-        return
-
-    chunks: list[bytes] = []
-    for ref, new_oid, old_oid in updates:
-        if not ref or any(ch in ref for ch in ("\x00", "\n", "\r")):
-            raise FossilsError(f"invalid ref name: {ref!r}")
-        ref_b = ref.encode("utf-8")
-        if new_oid is None:
-            old_b = b"" if not old_oid else _validate_oid(old_oid, "old")
-            chunks.append(b"delete " + ref_b + b"\x00" + old_b + b"\x00")
-        elif old_oid is None:
-            new_b = _validate_oid(new_oid, "new")
-            chunks.append(b"create " + ref_b + b"\x00" + new_b + b"\x00")
-        else:
-            new_b = _validate_oid(new_oid, "new")
-            old_b = b"" if old_oid == "" else _validate_oid(old_oid, "old")
-            chunks.append(b"update " + ref_b + b"\x00" + new_b + b"\x00" + old_b + b"\x00")
-
-    proc = run_git(
-        ["update-ref", "--stdin", "-z"],
-        cwd=repo.toplevel,
-        input_bytes=b"".join(chunks),
-        check=False,
-    )
-    if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise ConflictError(f"atomic ref update rejected: {stderr}")
+def _validate_remote_url(url: str) -> str:
+    if not url or url.startswith("-") or any(ch in url for ch in ("\x00", "\n", "\r")):
+        raise ConfigError(f"invalid remote URL: {redact_url(url)!r}")
+    return url
 
 
 def _parse_ls_tree_output(data: bytes) -> list[TreeEntry]:
@@ -388,141 +219,17 @@ def _parse_ls_tree_output(data: bytes) -> list[TreeEntry]:
     return entries
 
 
-def ls_tree(repo: Repo, treeish: str) -> list[TreeEntry]:
-    """List direct (non-recursive) entries of a Git tree with raw byte paths."""
-    proc = run_git(["ls-tree", "-z", "--", treeish], cwd=repo.toplevel)
-    return _parse_ls_tree_output(proc.stdout)
+def _parse_positive_int(raw: str, key: str) -> int:
+    text = raw.strip()
+    if not text or not (text.isascii() and text.isdigit()) or int(text) <= 0:
+        raise ConfigError(f"{key} must be a positive integer, got {raw!r}")
+    return int(text)
 
 
-def ls_tree_recursive(repo: Repo, treeish: str) -> list[TreeEntry]:
-    """List all leaf entries in a Git tree recursively with raw byte paths."""
-    proc = run_git(["ls-tree", "-r", "-z", "--", treeish], cwd=repo.toplevel)
-    return _parse_ls_tree_output(proc.stdout)
-
-
-def ls_tree_recursive_with_trees(repo: Repo, treeish: str) -> list[TreeEntry]:
-    """List all tree and leaf entries in a Git tree in one subprocess (`ls-tree -r -t -z`)."""
-    proc = run_git(["ls-tree", "-r", "-t", "-z", "--", treeish], cwd=repo.toplevel)
-    return _parse_ls_tree_output(proc.stdout)
-
-
-def mktree(repo: Repo, entries: Sequence[TreeEntry]) -> str:
-    """Create a Git tree object from direct entries via `git mktree -z`."""
-    chunks: list[bytes] = []
-    for entry in entries:
-        _validate_oid(entry.oid, "tree entry")
-        if not entry.path or any(b in entry.path for b in (b"\x00", b"\n", b"/")):
-            raise FossilsError(f"invalid tree entry name: {entry.path!r}")
-        header = f"{entry.mode} {entry.obj_type} {entry.oid}\t".encode("ascii")
-        chunks.append(header + entry.path + b"\x00")
-    proc = run_git(["mktree", "-z"], cwd=repo.toplevel, input_bytes=b"".join(chunks))
-    return proc.stdout.strip().decode("ascii")
-
-
-def empty_tree_oid(repo: Repo) -> str:
-    """Return the canonical empty tree OID for `repo` (SHA-1 and SHA-256 compatible)."""
-    return mktree(repo, [])
-
-
-def hash_object_write(repo: Repo, data: bytes) -> str:
-    """Store raw bytes as a Git blob object and return its OID."""
-    proc = run_git(["hash-object", "-w", "--stdin"], cwd=repo.toplevel, input_bytes=data)
-    return proc.stdout.strip().decode("ascii")
-
-
-def hash_file_write(repo: Repo, file_path: Path) -> str:
-    """Stream a raw file directly into Git's object store (`--no-filters`) and return its OID."""
-    proc = run_git(
-        ["hash-object", "-w", "--no-filters", "--", str(file_path)],
-        cwd=repo.toplevel,
-    )
-    return proc.stdout.strip().decode("ascii")
-
-
-def commit_tree(
-    repo: Repo,
-    tree_oid: str,
-    parents: Sequence[str],
-    message: str,
-    *,
-    author_name: str = "Fossils",
-    author_email: str = "fossils@local",
-) -> str:
-    """Create a Git commit object pointing to `tree_oid` with dedicated non-PII identity."""
-    _validate_oid(tree_oid, "tree")
-    args = ["commit-tree", tree_oid]
-    for parent in parents:
-        _validate_oid(parent, "parent")
-        args.extend(["-p", parent])
-    env = os.environ.copy()
-    env["GIT_AUTHOR_NAME"] = author_name
-    env["GIT_AUTHOR_EMAIL"] = author_email
-    env["GIT_COMMITTER_NAME"] = author_name
-    env["GIT_COMMITTER_EMAIL"] = author_email
-    proc = run_git(args, cwd=repo.toplevel, input_bytes=message.encode("utf-8"), env=env)
-    return proc.stdout.strip().decode("ascii")
-
-
-def stream_blobs_batch(
-    repo: Repo,
-    oids: Sequence[str],
-    on_blob: Callable[[int, str, int, IO[bytes]], None],
-) -> None:
-    """Single-process `git cat-file --batch` reader shared by hashing, export, proof read & age."""
-    if not oids:
-        return
-    for oid in oids:
-        _validate_oid(oid, "blob")
-
-    try:
-        proc = subprocess.Popen(
-            ["git", "cat-file", "--batch"],
-            cwd=repo.toplevel,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=_git_env(None),
-        )
-    except FileNotFoundError as exc:
-        raise FossilsError("git executable not found in PATH") from exc
-
-    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-    try:
-        for idx, oid in enumerate(oids):
-            proc.stdin.write(oid.encode("ascii") + b"\n")
-            proc.stdin.flush()
-
-            header = proc.stdout.readline()
-            if not header:
-                raise FossilsError(f"unexpected EOF from git cat-file --batch for {oid}")
-            parts = header.rstrip(b"\r\n").split(b" ")
-            if len(parts) < 2 or parts[1] == b"missing":
-                raise FossilsError(f"missing Git object: {oid}")
-            if len(parts) != 3 or parts[1] != b"blob":
-                raise FossilsError(f"expected blob object for {oid}, got header: {header!r}")
-
-            on_blob(idx, oid, int(parts[2]), proc.stdout)
-
-            trailing = proc.stdout.read(1)
-            if trailing != b"\n":
-                raise FossilsError(f"malformed trailing delimiter after blob {oid}: {trailing!r}")
-
-        proc.stdin.close()
-        stderr_bytes = proc.stderr.read()
-        rc = proc.wait()
-        if rc != 0:
-            stderr = redact_url(stderr_bytes.decode("utf-8", errors="replace").strip())
-            raise FossilsError(f"git cat-file --batch failed (exit {rc}): {stderr}")
-    except BaseException:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        raise
-    finally:
-        if not proc.stdin.closed:
-            proc.stdin.close()
-        proc.stdout.close()
-        proc.stderr.close()
+def _require_non_empty(raw: str, key: str) -> str:
+    if not raw.strip():
+        raise ConfigError(f"{key} must not be empty")
+    return raw
 
 
 def iter_blob_chunks(stream: IO[bytes], size: int, oid: str) -> Iterator[bytes]:
@@ -536,199 +243,13 @@ def iter_blob_chunks(stream: IO[bytes], size: int, oid: str) -> Iterator[bytes]:
         yield chunk
 
 
-def read_blobs_batch(
-    repo: Repo,
-    oids: Sequence[str],
-    *,
-    max_sizes: dict[str, int] | None = None,
-) -> dict[str, bytes]:
-    """Read raw bytes of multiple Git blobs via one `git cat-file --batch`, enforcing size caps."""
-    unique_oids = list(dict.fromkeys(oids))
-    blobs: dict[str, bytes] = {}
-
-    def _read_one(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
-        if max_sizes is not None and oid in max_sizes and size > max_sizes[oid]:
-            raise VerificationError(
-                f"Git blob {oid} size {size} exceeds maximum allowed {max_sizes[oid]} bytes"
-            )
-        blobs[oid] = b"".join(iter_blob_chunks(stream, size, oid))
-
-    stream_blobs_batch(repo, unique_oids, _read_one)
-    return blobs
-
-
-def hash_blobs_batch(repo: Repo, oids: Sequence[str]) -> dict[str, str]:
-    """Stream raw blobs via one `git cat-file --batch` and return SHA-256 hex digests."""
-    unique_oids = list(dict.fromkeys(oids))
-    digests: dict[str, str] = {}
-
-    def _hash_one(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
-        hasher = hashlib.sha256()
-        for chunk in iter_blob_chunks(stream, size, oid):
-            hasher.update(chunk)
-        digests[oid] = hasher.hexdigest()
-
-    stream_blobs_batch(repo, unique_oids, _hash_one)
-    return digests
-
-
-def extract_blobs_batch(repo: Repo, items: Sequence[tuple[str, Path]]) -> None:
-    """Stream multiple Git blobs to regular files (respecting umask) via `git cat-file --batch`."""
-    if not items:
-        return
-    written: list[Path] = []
-
-    def _write_one(idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
-        dest = items[idx][1]
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        written.append(dest)
-        with dest.open("wb") as handle:
-            for chunk in iter_blob_chunks(stream, size, oid):
-                handle.write(chunk)
-
-    try:
-        stream_blobs_batch(repo, [oid for oid, _ in items], _write_one)
-    except BaseException:
-        for path in written:
-            path.unlink(missing_ok=True)
-        raise
-
-
-def bundle_verify(repo: Repo, bundle_path: Path) -> None:
-    """Verify a Git bundle's format and prerequisites against `repo`."""
-    proc = run_git(
-        ["bundle", "verify", str(bundle_path.resolve())],
-        cwd=repo.toplevel,
-        check=False,
-    )
-    if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise VerificationError(f"git bundle verify failed: {stderr}")
-
-
-def bundle_list_heads(repo: Repo, bundle_path: Path) -> list[tuple[str, str]]:
-    """Return `(oid, refname)` pairs advertised by a Git bundle."""
-    proc = run_git(
-        ["bundle", "list-heads", str(bundle_path.resolve())],
-        cwd=repo.toplevel,
-    )
-    heads: list[tuple[str, str]] = []
-    for line in proc.stdout.splitlines():
-        if not line:
-            continue
-        try:
-            raw_oid, raw_ref = line.split(b" ", 1)
-        except ValueError as exc:
-            raise VerificationError(f"malformed bundle head line: {line!r}") from exc
-        try:
-            oid = raw_oid.decode("ascii")
-            refname = raw_ref.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise VerificationError(f"non-UTF-8 bundle head line: {line!r}") from exc
-        if not _OID_RE.fullmatch(oid):
-            raise VerificationError(f"invalid bundle head OID: {oid!r}")
-        if not refname:
-            raise VerificationError(f"empty bundle head refname in line: {line!r}")
-        heads.append((oid, refname))
-    return heads
-
-
-def bundle_fetch(repo: Repo, bundle_path: Path, refspecs: Sequence[str]) -> None:
-    """Fetch selected refspecs from a Git bundle without importing tags."""
-    if refspecs:
-        run_git(
-            ["fetch", "--no-tags", "--", str(bundle_path.resolve()), *refspecs],
-            cwd=repo.toplevel,
-        )
-
-
-def is_worktree_clean(repo: Repo) -> bool:
-    """Return True if the working tree and index have no uncommitted changes."""
-    return run_git(["status", "--porcelain", "-z"], cwd=repo.toplevel).stdout == b""
-
-
-def merge_ff_only(repo: Repo, target_oid: str) -> None:
-    """Fast-forward the current checked-out branch without overwriting ignored files."""
-    _validate_oid(target_oid, "merge target")
-    proc = run_git(
-        ["merge", "--ff-only", "--no-overwrite-ignore", target_oid],
-        cwd=repo.toplevel,
-        check=False,
-    )
-    if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise ConflictError(f"fast-forward merge failed: {redact_url(stderr)}")
-
-
-def _validate_remote_url(url: str) -> str:
-    if not url or url.startswith("-") or any(ch in url for ch in ("\x00", "\n", "\r")):
-        raise ConfigError(f"invalid remote URL: {redact_url(url)!r}")
-    return url
-
-
-def _normalize_local_target(repo: Repo, target: str) -> str:
-    _validate_remote_url(target)
-    if "://" not in target and ":" not in target.split("/", 1)[0]:
-        candidate = Path(target).expanduser()
-        if not candidate.is_absolute():
-            candidate = (repo.toplevel / candidate).resolve()
-        return _validate_remote_url(str(candidate))
-    return target
-
-
-def resolve_remote_url(repo: Repo, remote_or_url: str, *, push: bool = False) -> str:
-    """Resolve a Git remote alias (fetch or push URL) or raw URL into a validated target."""
-    if not remote_or_url or any(ch in remote_or_url for ch in ("\x00", "\n", "\r")):
-        raise ConfigError(f"invalid remote target: {redact_url(remote_or_url)!r}")
-    cmd = (
-        ["remote", "get-url", "--push", "--", remote_or_url]
-        if push
-        else ["remote", "get-url", "--", remote_or_url]
-    )
-    proc = run_git(cmd, cwd=repo.toplevel, check=False)
-    target = (
-        proc.stdout.decode("utf-8", errors="surrogateescape").strip()
-        if proc.returncode == 0
-        else remote_or_url
-    )
-    return _normalize_local_target(repo, target)
-
-
-def resolve_sync_remote_url(repo: Repo, remote_or_url: str) -> str:
-    """Resolve a sync remote URL, rejecting remotes with split fetch/push URLs."""
-    if not remote_or_url or any(ch in remote_or_url for ch in ("\x00", "\n", "\r")):
-        raise ConfigError(f"invalid remote target: {redact_url(remote_or_url)!r}")
-    fetch_proc = run_git(["remote", "get-url", "--", remote_or_url], cwd=repo.toplevel, check=False)
-    if fetch_proc.returncode != 0:
-        return _normalize_local_target(repo, remote_or_url)
-
-    fetch_url = _normalize_local_target(
-        repo, fetch_proc.stdout.decode("utf-8", errors="surrogateescape").strip()
-    )
-    push_proc = run_git(
-        ["remote", "get-url", "--push", "--", remote_or_url],
-        cwd=repo.toplevel,
-        check=False,
-    )
-    if push_proc.returncode == 0:
-        push_url = _normalize_local_target(
-            repo, push_proc.stdout.decode("utf-8", errors="surrogateescape").strip()
-        )
-        if push_url != fetch_url:
-            raise ConfigError(
-                f"encrypted sync remote {remote_or_url!r} has separate fetch and push URLs; "
-                "use a single URL for both"
-            )
-    return fetch_url
-
-
 def ls_remote_head(remote_url: str, branch: str) -> str | None:
     """Query `refs/heads/<branch>` OID on `remote_url`, or return None if absent."""
     _validate_remote_url(remote_url)
     if not branch or branch.startswith("-") or any(ch in branch for ch in ("\x00", "\n", "\r")):
         raise FossilsError(f"invalid remote branch name: {branch!r}")
     ref = f"refs/heads/{branch}"
-    proc = run_git(["ls-remote", "--heads", "--", remote_url, ref])
+    proc = _run_git(["ls-remote", "--heads", "--", remote_url, ref])
     for line in proc.stdout.splitlines():
         if not line:
             continue
@@ -743,16 +264,565 @@ def detect_remote_object_format(remote_url: str, known_oid: str | None = None) -
     if known_oid is not None:
         return "sha256" if len(known_oid) == 64 else "sha1"
     _validate_remote_url(remote_url)
-    proc = run_git(["ls-remote", "--", remote_url])
+    proc = _run_git(["ls-remote", "--", remote_url])
     for line in proc.stdout.splitlines():
         if line and b"\t" in line:
             oid_b = line.split(b"\t", 1)[0]
             return "sha256" if len(oid_b) == 64 else "sha1"
     # Completely empty remote (0 objects): bare clone negotiates object-format with zero payload.
-    import tempfile
-
     with tempfile.TemporaryDirectory(prefix="fossils-probe-") as tmpdir:
         probe_dir = Path(tmpdir) / "probe.git"
-        run_git(["clone", "--bare", "--template=", "--", remote_url, str(probe_dir)])
-        fmt = run_git(["rev-parse", "--show-object-format"], cwd=probe_dir)
+        _run_git(["clone", "--bare", "--template=", "--", remote_url, str(probe_dir)])
+        fmt = _run_git(["rev-parse", "--show-object-format"], cwd=probe_dir)
         return fmt.stdout.decode("ascii", errors="replace").strip() or "sha1"
+
+
+@dataclass(frozen=True)
+class Repo:
+    """Base Git repository capability: isolated object store, refs/graph, and remote transport."""
+
+    toplevel: Path
+    common_dir: Path
+
+    @classmethod
+    def open(cls, cwd: Path | None = None) -> WorkRepo:
+        """Open the enclosing user working repository (replacing legacy `find_repo`)."""
+        top_proc = _run_git(["rev-parse", "--show-toplevel"], cwd=cwd, check=False)
+        if top_proc.returncode != 0:
+            raise ConfigError("not inside a Git repository")
+
+        common_proc = _run_git(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=cwd,
+            check=False,
+        )
+        if common_proc.returncode != 0:
+            raise ConfigError("failed to resolve Git common directory")
+
+        return WorkRepo(
+            toplevel=Path(os.fsdecode(top_proc.stdout.rstrip(b"\r\n"))),
+            common_dir=Path(os.fsdecode(common_proc.stdout.rstrip(b"\r\n"))),
+        )
+
+    @classmethod
+    def open_bare(
+        cls,
+        path: Path,
+        *,
+        object_format: str | None = None,
+        git_config: Mapping[str, str] | None = None,
+        rebuild: bool = False,
+    ) -> Repo:
+        """Open a valid bare repo at `path`, or initialize/rebuild an isolated one."""
+        if not rebuild and (path / "HEAD").is_file():
+            probe = _run_git(["rev-parse", "--is-bare-repository"], cwd=path, check=False)
+            if probe.returncode == 0 and probe.stdout.strip() == b"true":
+                if object_format is None:
+                    return cls(toplevel=path, common_dir=path)
+                fmt_proc = _run_git(["rev-parse", "--show-object-format"], cwd=path, check=False)
+                actual_fmt = fmt_proc.stdout.decode("ascii", errors="replace").strip()
+                if fmt_proc.returncode == 0 and actual_fmt == object_format:
+                    return cls(toplevel=path, common_dir=path)
+
+        shutil.rmtree(path, ignore_errors=True)
+        path.mkdir(parents=True, exist_ok=True)
+        cmd = ["init", "--template=", "--bare"]
+        if object_format is not None:
+            cmd.append(f"--object-format={object_format}")
+        _run_git(cmd, cwd=path)
+        if git_config:
+            for key, val in git_config.items():
+                _run_git(["config", "--local", key, val], cwd=path)
+        return cls(toplevel=path, common_dir=path)
+
+    @classmethod
+    @contextlib.contextmanager
+    def temporary(
+        cls,
+        *,
+        object_format: str | None = None,
+        git_config: Mapping[str, str] | None = None,
+    ) -> Iterator[Repo]:
+        """Yield an ephemeral isolated bare `Repo` that is cleaned up automatically on exit."""
+        with tempfile.TemporaryDirectory(prefix="fossils-repo-") as tmpdir:
+            yield cls.open_bare(
+                Path(tmpdir) / "repo.git",
+                object_format=object_format,
+                git_config=git_config,
+                rebuild=True,
+            )
+
+    def _git(
+        self,
+        args: Sequence[str],
+        *,
+        input_bytes: bytes | None = None,
+        env: dict[str, str] | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[bytes]:
+        return _run_git(args, cwd=self.toplevel, input_bytes=input_bytes, env=env, check=check)
+
+    # -- Refs & history graph --
+
+    def resolve_ref(self, ref: str) -> str | None:
+        """Resolve a ref or revision to its full OID, or return None if absent."""
+        proc = self._git(
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", ref],
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.strip().decode("ascii") or None
+
+    def resolve_commit(self, rev: str) -> str | None:
+        """Resolve a revision to a commit OID, or return None if absent or not a commit."""
+        if not rev or any(ch in rev for ch in ("\x00", "\n", "\r")):
+            return None
+        return self.resolve_ref(f"{rev}^{{commit}}")
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        """Return True if `ancestor` is an ancestor of `descendant`."""
+        for label, val in (("ancestor", ancestor), ("descendant", descendant)):
+            if not val or val.startswith("-") or any(ch in val for ch in ("\x00", "\n", "\r")):
+                raise FossilsError(f"invalid {label} revision: {val!r}")
+        proc = self._git(["merge-base", "--is-ancestor", ancestor, descendant], check=False)
+        if proc.returncode == 0:
+            return True
+        if proc.returncode == 1:
+            return False
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise FossilsError(
+            f"git merge-base --is-ancestor failed (exit {proc.returncode}): {stderr}"
+        )
+
+    def ahead_behind(self, local_ref: str, remote_ref: str) -> tuple[int, int]:
+        """Return `(ahead, behind)` commit counts comparing `local_ref` vs `remote_ref`."""
+        proc = self._git(["rev-list", "--left-right", "--count", f"{local_ref}...{remote_ref}"])
+        parts = proc.stdout.strip().decode("ascii").split()
+        if len(parts) != 2:
+            raise FossilsError(f"unexpected rev-list output: {proc.stdout!r}")
+        return int(parts[0]), int(parts[1])
+
+    def update_refs_atomic(
+        self,
+        updates: Sequence[tuple[str, str | None, str | None]],
+    ) -> None:
+        """Atomically create, update, or delete refs using `git update-ref --stdin -z`."""
+        if not updates:
+            return
+
+        chunks: list[bytes] = []
+        for ref, new_oid, old_oid in updates:
+            if not ref or any(ch in ref for ch in ("\x00", "\n", "\r")):
+                raise FossilsError(f"invalid ref name: {ref!r}")
+            ref_b = ref.encode("utf-8")
+            if new_oid is None:
+                old_b = b"" if not old_oid else _validate_oid(old_oid, "old")
+                chunks.append(b"delete " + ref_b + b"\x00" + old_b + b"\x00")
+            elif old_oid is None:
+                new_b = _validate_oid(new_oid, "new")
+                chunks.append(b"create " + ref_b + b"\x00" + new_b + b"\x00")
+            else:
+                new_b = _validate_oid(new_oid, "new")
+                old_b = b"" if old_oid == "" else _validate_oid(old_oid, "old")
+                chunks.append(b"update " + ref_b + b"\x00" + new_b + b"\x00" + old_b + b"\x00")
+
+        proc = self._git(["update-ref", "--stdin", "-z"], input_bytes=b"".join(chunks), check=False)
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise ConflictError(f"atomic ref update rejected: {stderr}")
+
+    def validate_branch_name(self, branch: str, label: str) -> str:
+        """Validate a Git branch name via `git check-ref-format --branch`."""
+        _require_non_empty(branch, label)
+        if branch.startswith("-") or any(c in branch for c in ("\x00", "\n", "\r", ":")):
+            raise ConfigError(f"invalid branch name for {label}: {branch!r}")
+        chk = self._git(["check-ref-format", "--branch", branch], check=False)
+        if chk.returncode != 0:
+            raise ConfigError(f"invalid branch name for {label}: {branch!r}")
+        return branch
+
+    # -- Object store plumbing --
+
+    def ls_tree(self, treeish: str) -> list[TreeEntry]:
+        """List direct (non-recursive) entries of a Git tree with raw byte paths."""
+        proc = self._git(["ls-tree", "-z", "--", treeish])
+        return _parse_ls_tree_output(proc.stdout)
+
+    def ls_tree_recursive(self, treeish: str) -> list[TreeEntry]:
+        """List all leaf entries in a Git tree recursively with raw byte paths."""
+        proc = self._git(["ls-tree", "-r", "-z", "--", treeish])
+        return _parse_ls_tree_output(proc.stdout)
+
+    def ls_tree_recursive_with_trees(self, treeish: str) -> list[TreeEntry]:
+        """List all tree and leaf entries in a Git tree in one subprocess (`ls-tree -r -t -z`)."""
+        proc = self._git(["ls-tree", "-r", "-t", "-z", "--", treeish])
+        return _parse_ls_tree_output(proc.stdout)
+
+    def mktree(self, entries: Sequence[TreeEntry]) -> str:
+        """Create a Git tree object from direct entries via `git mktree -z`."""
+        chunks: list[bytes] = []
+        for entry in entries:
+            _validate_oid(entry.oid, "tree entry")
+            if not entry.path or any(b in entry.path for b in (b"\x00", b"\n", b"/")):
+                raise FossilsError(f"invalid tree entry name: {entry.path!r}")
+            header = f"{entry.mode} {entry.obj_type} {entry.oid}\t".encode("ascii")
+            chunks.append(header + entry.path + b"\x00")
+        proc = self._git(["mktree", "-z"], input_bytes=b"".join(chunks))
+        return proc.stdout.strip().decode("ascii")
+
+    def empty_tree_oid(self) -> str:
+        """Return the canonical empty tree OID for this repo (SHA-1 and SHA-256 compatible)."""
+        return self.mktree([])
+
+    def hash_object_write(self, data: bytes) -> str:
+        """Store raw bytes as a Git blob object and return its OID."""
+        proc = self._git(["hash-object", "-w", "--stdin"], input_bytes=data)
+        return proc.stdout.strip().decode("ascii")
+
+    def hash_file_write(self, file_path: Path) -> str:
+        """Stream a raw file directly into Git's object store (`--no-filters`) and return its OID."""
+        proc = self._git(["hash-object", "-w", "--no-filters", "--", str(file_path)])
+        return proc.stdout.strip().decode("ascii")
+
+    def commit_tree(
+        self,
+        tree_oid: str,
+        parents: Sequence[str],
+        message: str,
+        *,
+        author_name: str = "Fossils",
+        author_email: str = "fossils@local",
+    ) -> str:
+        """Create a Git commit object pointing to `tree_oid` with dedicated non-PII identity."""
+        _validate_oid(tree_oid, "tree")
+        args = ["commit-tree", tree_oid]
+        for parent in parents:
+            _validate_oid(parent, "parent")
+            args.extend(["-p", parent])
+        env = os.environ.copy()
+        env["GIT_AUTHOR_NAME"] = author_name
+        env["GIT_AUTHOR_EMAIL"] = author_email
+        env["GIT_COMMITTER_NAME"] = author_name
+        env["GIT_COMMITTER_EMAIL"] = author_email
+        proc = self._git(args, input_bytes=message.encode("utf-8"), env=env)
+        return proc.stdout.strip().decode("ascii")
+
+    def objects_exist(self, oids: Sequence[str]) -> bool:
+        """Return True iff every OID in `oids` exists in this repository's object database."""
+        if not oids:
+            return True
+        unique = list(dict.fromkeys(oids))
+        for oid in unique:
+            _validate_oid(oid, "object")
+        payload = ("\n".join(unique) + "\n").encode("ascii")
+        proc = self._git(["cat-file", "--batch-check"], input_bytes=payload, check=False)
+        return proc.returncode == 0 and not any(
+            line.endswith(b" missing") for line in proc.stdout.splitlines()
+        )
+
+    def stream_blobs_batch(
+        self,
+        oids: Sequence[str],
+        on_blob: Callable[[int, str, int, IO[bytes]], None],
+    ) -> None:
+        """Single-process `git cat-file --batch` reader shared by hashing, export, proof & age."""
+        if not oids:
+            return
+        for oid in oids:
+            _validate_oid(oid, "blob")
+
+        try:
+            proc = subprocess.Popen(
+                ["git", "cat-file", "--batch"],
+                cwd=self.toplevel,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=_git_env(None),
+            )
+        except FileNotFoundError as exc:
+            raise FossilsError("git executable not found in PATH") from exc
+
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        try:
+            for idx, oid in enumerate(oids):
+                proc.stdin.write(oid.encode("ascii") + b"\n")
+                proc.stdin.flush()
+
+                header = proc.stdout.readline()
+                if not header:
+                    raise FossilsError(f"unexpected EOF from git cat-file --batch for {oid}")
+                parts = header.rstrip(b"\r\n").split(b" ")
+                if len(parts) < 2 or parts[1] == b"missing":
+                    raise FossilsError(f"missing Git object: {oid}")
+                if len(parts) != 3 or parts[1] != b"blob":
+                    raise FossilsError(f"expected blob object for {oid}, got header: {header!r}")
+
+                on_blob(idx, oid, int(parts[2]), proc.stdout)
+
+                trailing = proc.stdout.read(1)
+                if trailing != b"\n":
+                    raise FossilsError(
+                        f"malformed trailing delimiter after blob {oid}: {trailing!r}"
+                    )
+
+            proc.stdin.close()
+            stderr_bytes = proc.stderr.read()
+            rc = proc.wait()
+            if rc != 0:
+                stderr = redact_url(stderr_bytes.decode("utf-8", errors="replace").strip())
+                raise FossilsError(f"git cat-file --batch failed (exit {rc}): {stderr}")
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            raise
+        finally:
+            if not proc.stdin.closed:
+                proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+
+    def read_blobs_batch(
+        self,
+        oids: Sequence[str],
+        *,
+        max_sizes: dict[str, int] | None = None,
+    ) -> dict[str, bytes]:
+        """Read raw bytes of multiple Git blobs via one `git cat-file --batch`, enforcing caps."""
+        unique_oids = list(dict.fromkeys(oids))
+        blobs: dict[str, bytes] = {}
+
+        def _read_one(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
+            if max_sizes is not None and oid in max_sizes and size > max_sizes[oid]:
+                raise VerificationError(
+                    f"Git blob {oid} size {size} exceeds maximum allowed {max_sizes[oid]} bytes"
+                )
+            blobs[oid] = b"".join(iter_blob_chunks(stream, size, oid))
+
+        self.stream_blobs_batch(unique_oids, _read_one)
+        return blobs
+
+    def hash_blobs_batch(self, oids: Sequence[str]) -> dict[str, str]:
+        """Stream raw blobs via one `git cat-file --batch` and return SHA-256 hex digests."""
+        unique_oids = list(dict.fromkeys(oids))
+        digests: dict[str, str] = {}
+
+        def _hash_one(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
+            hasher = hashlib.sha256()
+            for chunk in iter_blob_chunks(stream, size, oid):
+                hasher.update(chunk)
+            digests[oid] = hasher.hexdigest()
+
+        self.stream_blobs_batch(unique_oids, _hash_one)
+        return digests
+
+    def extract_blobs_batch(self, items: Sequence[tuple[str, Path]]) -> None:
+        """Stream multiple Git blobs to regular files (respecting umask) in one batch process."""
+        if not items:
+            return
+        written: list[Path] = []
+
+        def _write_one(idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
+            dest = items[idx][1]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            written.append(dest)
+            with dest.open("wb") as handle:
+                for chunk in iter_blob_chunks(stream, size, oid):
+                    handle.write(chunk)
+
+        try:
+            self.stream_blobs_batch([oid for oid, _ in items], _write_one)
+        except BaseException:
+            for path in written:
+                path.unlink(missing_ok=True)
+            raise
+
+    # -- Remote transport & maintenance --
+
+    def fetch_ref(
+        self,
+        remote_url: str,
+        refspec: str,
+        *,
+        depth: int | None = None,
+        check: bool = True,
+    ) -> bool:
+        """Fetch a single refspec from `remote_url` without importing tags."""
+        _validate_remote_url(remote_url)
+        args = ["fetch"]
+        if depth is not None:
+            args.append(f"--depth={depth}")
+        args.extend(["--no-tags", "--", remote_url, refspec])
+        proc = self._git(args, check=check)
+        return proc.returncode == 0
+
+    def push_ref(self, remote_url: str, refspec: str, *, context: str = "remote") -> None:
+        """Push a single refspec to `remote_url` with `--no-verify`, mapping rejection to Conflict."""
+        _validate_remote_url(remote_url)
+        proc = self._git(["push", "--no-verify", "--", remote_url, refspec], check=False)
+        if proc.returncode == 0:
+            return
+        stderr = redact_url(proc.stderr.decode("utf-8", errors="replace").strip())
+        if any(tok in stderr.lower() for tok in _PUSH_CONFLICT_TOKENS):
+            raise ConflictError(f"{context} push rejected (concurrent update): {stderr}")
+        raise FossilsError(f"git push to {context} failed: {stderr}")
+
+    def prune_now(self) -> None:
+        """Best-effort immediate prune of unreachable loose objects (for rebuildable caches)."""
+        self._git(["prune", "--expire=now"], check=False)
+
+
+@dataclass(frozen=True)
+class WorkRepo(Repo):
+    """User working Git repository: adds worktree ops, local config, locks, bundles & remotes."""
+
+    @contextlib.contextmanager
+    def lock(self, filename: str) -> Iterator[None]:
+        """Acquire an exclusive advisory lock file under `<common_dir>/fossils/<filename>`."""
+        lock_path = self.common_dir / "fossils" / filename
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def local_config_items(self) -> list[tuple[str, str]]:
+        """Return raw `(lowercase_key, value)` pairs from `git config --local --list -z`."""
+        proc = self._git(["config", "--local", "--list", "-z"])
+        items: list[tuple[str, str]] = []
+        for record in proc.stdout.split(b"\x00"):
+            if not record:
+                continue
+            raw_key, _, raw_val = record.partition(b"\n")
+            key = raw_key.decode("utf-8", errors="surrogateescape").lower()
+            value = raw_val.decode("utf-8", errors="surrogateescape")
+            items.append((key, value))
+        return items
+
+    # -- Worktree operations --
+
+    def is_worktree_clean(self) -> bool:
+        """Return True if the working tree and index have no uncommitted changes."""
+        return self._git(["status", "--porcelain", "-z"]).stdout == b""
+
+    def current_branch_ref(self) -> str | None:
+        """Return the full symbolic ref of `HEAD` (e.g. `refs/heads/main`), or None if detached."""
+        proc = self._git(["symbolic-ref", "--quiet", "HEAD"], check=False)
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.decode("utf-8", errors="replace").strip() or None
+
+    def checkout_branch(self, branch: str, target_oid: str) -> None:
+        """Create/reset `branch` to `target_oid` and check it out without overwriting ignored."""
+        _validate_oid(target_oid, "checkout target")
+        proc = self._git(
+            ["checkout", "--no-overwrite-ignore", "-B", branch, target_oid],
+            check=False,
+        )
+        if proc.returncode != 0:
+            stderr = redact_url(proc.stderr.decode("utf-8", errors="replace").strip())
+            raise ConflictError(f"failed to check out {branch!r}: {stderr}")
+
+    def merge_ff_only(self, target_oid: str) -> None:
+        """Fast-forward the current checked-out branch without overwriting ignored files."""
+        _validate_oid(target_oid, "merge target")
+        proc = self._git(["merge", "--ff-only", "--no-overwrite-ignore", target_oid], check=False)
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise ConflictError(f"fast-forward merge failed: {redact_url(stderr)}")
+
+    # -- Bundle operations --
+
+    def bundle_create(self, bundle_path: Path, args: Sequence[str]) -> None:
+        """Create a Git bundle at `bundle_path` from revision/ref arguments."""
+        self._git(["bundle", "create", str(bundle_path), *args])
+
+    def bundle_verify(self, bundle_path: Path) -> None:
+        """Verify a Git bundle's format and prerequisites against this repo."""
+        proc = self._git(["bundle", "verify", str(bundle_path.resolve())], check=False)
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise VerificationError(f"git bundle verify failed: {stderr}")
+
+    def bundle_list_heads(self, bundle_path: Path) -> list[tuple[str, str]]:
+        """Return `(oid, refname)` pairs advertised by a Git bundle."""
+        proc = self._git(["bundle", "list-heads", str(bundle_path.resolve())])
+        heads: list[tuple[str, str]] = []
+        for line in proc.stdout.splitlines():
+            if not line:
+                continue
+            try:
+                raw_oid, raw_ref = line.split(b" ", 1)
+            except ValueError as exc:
+                raise VerificationError(f"malformed bundle head line: {line!r}") from exc
+            try:
+                oid = raw_oid.decode("ascii")
+                refname = raw_ref.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise VerificationError(f"non-UTF-8 bundle head line: {line!r}") from exc
+            if not _OID_RE.fullmatch(oid):
+                raise VerificationError(f"invalid bundle head OID: {oid!r}")
+            if not refname:
+                raise VerificationError(f"empty bundle head refname in line: {line!r}")
+            heads.append((oid, refname))
+        return heads
+
+    def bundle_fetch(self, bundle_path: Path, refspecs: Sequence[str]) -> None:
+        """Fetch selected refspecs from a Git bundle without importing tags."""
+        if refspecs:
+            self._git(["fetch", "--no-tags", "--", str(bundle_path.resolve()), *refspecs])
+
+    # -- Remote alias resolution --
+
+    def _normalize_local_target(self, target: str) -> str:
+        _validate_remote_url(target)
+        if "://" not in target and ":" not in target.split("/", 1)[0]:
+            candidate = Path(target).expanduser()
+            if not candidate.is_absolute():
+                candidate = (self.toplevel / candidate).resolve()
+            return _validate_remote_url(str(candidate))
+        return target
+
+    def resolve_remote_url(self, remote_or_url: str, *, push: bool = False) -> str:
+        """Resolve a Git remote alias (fetch or push URL) or raw URL into a validated target."""
+        if not remote_or_url or any(ch in remote_or_url for ch in ("\x00", "\n", "\r")):
+            raise ConfigError(f"invalid remote target: {redact_url(remote_or_url)!r}")
+        cmd = (
+            ["remote", "get-url", "--push", "--", remote_or_url]
+            if push
+            else ["remote", "get-url", "--", remote_or_url]
+        )
+        proc = self._git(cmd, check=False)
+        target = (
+            proc.stdout.decode("utf-8", errors="surrogateescape").strip()
+            if proc.returncode == 0
+            else remote_or_url
+        )
+        return self._normalize_local_target(target)
+
+    def resolve_sync_remote_url(self, remote_or_url: str) -> str:
+        """Resolve a sync remote URL, rejecting remotes with split fetch/push URLs."""
+        if not remote_or_url or any(ch in remote_or_url for ch in ("\x00", "\n", "\r")):
+            raise ConfigError(f"invalid remote target: {redact_url(remote_or_url)!r}")
+        fetch_proc = self._git(["remote", "get-url", "--", remote_or_url], check=False)
+        if fetch_proc.returncode != 0:
+            return self._normalize_local_target(remote_or_url)
+
+        fetch_url = self._normalize_local_target(
+            fetch_proc.stdout.decode("utf-8", errors="surrogateescape").strip()
+        )
+        push_proc = self._git(["remote", "get-url", "--push", "--", remote_or_url], check=False)
+        if push_proc.returncode == 0:
+            push_url = self._normalize_local_target(
+                push_proc.stdout.decode("utf-8", errors="surrogateescape").strip()
+            )
+            if push_url != fetch_url:
+                raise ConfigError(
+                    f"encrypted sync remote {remote_or_url!r} has separate fetch and push URLs; "
+                    "use a single URL for both"
+                )
+        return fetch_url

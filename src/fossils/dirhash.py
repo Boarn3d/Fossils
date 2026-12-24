@@ -8,7 +8,7 @@ import os
 import stat
 from pathlib import Path
 
-from fossils.git import Repo, VerificationError, hash_blobs_batch, ls_tree_recursive
+from fossils.git import Repo, VerificationError
 
 _CHUNK_SIZE = 65536
 _ALLOWED_BLOB_MODES = frozenset({"100644", "100755"})
@@ -110,7 +110,7 @@ def hash_tree(
     allowed_modes: frozenset[str] = _ALLOWED_BLOB_MODES,
 ) -> bytes:
     """Compute the 32-byte Go dirhash.Hash1 raw digest directly from a Git tree."""
-    entries = ls_tree_recursive(repo, treeish)
+    entries = repo.ls_tree_recursive(treeish)
     seen_casefold: set[str] = set()
     validated: list[tuple[bytes, str]] = []
 
@@ -129,7 +129,7 @@ def hash_tree(
     # Re-sort explicitly by full relative path UTF-8 bytes rather than trusting Git tree order.
     validated.sort(key=lambda item: item[0])
 
-    blob_hashes = hash_blobs_batch(repo, [oid for _, oid in validated])
+    blob_hashes = repo.hash_blobs_batch([oid for _, oid in validated])
 
     summary = hashlib.sha256()
     for rel_bytes, oid in validated:

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from fossils.dirhash import format_h1, hash_tree
-from fossils.git import FossilsError, Repo, VerificationError, find_repo
+from fossils.git import FossilsError, Repo, VerificationError
 from fossils.ots import OtsBackend, OtsResult, PendingOtsError
 from fossils.records import ProofMaterials, commit_admitted_proof, verify_proof_materials
 from fossils.signing import derive_public_key, public_key_fingerprint, sign_digest
@@ -314,7 +314,7 @@ def admit_commit_for_test(
     block_height: int,
 ) -> tuple[str, str]:
     """Sign, fake-OTS-anchor, and admit `commit_oid` into `refs/fossils/records`."""
-    repo = find_repo(repo_dir)
+    repo = Repo.open(repo_dir)
     d = format_h1(hash_tree(repo, commit_oid))
     pub = derive_public_key(signing_key)
     sig = sign_digest(d, signing_key)

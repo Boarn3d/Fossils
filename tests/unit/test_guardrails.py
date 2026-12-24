@@ -28,7 +28,7 @@ def test_zero_third_party_runtime_dependencies_and_no_shell_true() -> None:
     for mod_name, (py_file, text, tree) in _parse_src_modules().items():
         assert "shell=True" not in text, f"forbidden shell=True in {py_file}"
         assert _SHA1_EMPTY_TREE not in text, (
-            f"hardcoded SHA-1 empty tree OID in {py_file}; use empty_tree_oid(repo)"
+            f"hardcoded SHA-1 empty tree OID in {py_file}; use repo.empty_tree_oid()"
         )
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -119,3 +119,24 @@ def test_no_orphan_public_production_functions() -> None:
             orphans.append(f"{py_file.name}:{func_name}")
 
     assert not orphans, f"orphan public functions with no production caller: {orphans}"
+
+
+def test_no_raw_run_git_outside_git_module() -> None:
+    """Production modules outside `git.py` must go through `Repo` / `WorkRepo`, never `run_git`."""
+    for mod_name, (py_file, _text, tree) in _parse_src_modules().items():
+        if mod_name == "git":
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "fossils.git":
+                for alias in node.names:
+                    assert alias.name not in ("run_git", "_run_git"), (
+                        f"forbidden raw git import {alias.name!r} in {py_file}"
+                    )
+            elif isinstance(node, ast.Name):
+                assert node.id not in ("run_git", "_run_git"), (
+                    f"forbidden raw git call {node.id!r} in {py_file}"
+                )
+            elif isinstance(node, ast.Attribute):
+                assert node.attr not in ("run_git", "_run_git"), (
+                    f"forbidden raw git attribute {node.attr!r} in {py_file}"
+                )

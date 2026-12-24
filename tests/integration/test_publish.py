@@ -17,14 +17,13 @@ from conftest import (
 from fossils.cli import main
 from fossils.dirhash import format_h1, hash_tree
 from fossils.git import (
+    Config,
     ConfigError,
     ConflictError,
     FossilsError,
     Repo,
+    TreeEntry,
     VerificationError,
-    find_repo,
-    load_config,
-    ls_tree_recursive,
 )
 from fossils.publish import PublishResult, publish_proofs
 from fossils.records import RECORDS_REF
@@ -43,7 +42,7 @@ def _audit_public_branch_zero_leakage(
     assert commits, "expected at least one commit on public branch"
     for commit in commits:
         assert commit not in private_commits, f"private commit leaked into public history: {commit}"
-        entries = ls_tree_recursive(bare_repo, commit)
+        entries = bare_repo.ls_tree_recursive(commit)
         for entry in entries:
             path_str = entry.path.decode("utf-8")
             assert "snapshots" not in path_str, f"snapshots leaked: {path_str}"
@@ -79,24 +78,23 @@ def test_publish_same_repo_branch_and_independent_archive_with_zero_leakage(
     _, pid1_early = _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=850005)
     h2, pid2 = _admit_commit(dev, c2, ssh_ed25519_key, backend, block_height=850020)
 
-    repo = find_repo(dev)
-    cfg = load_config(repo)
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
     # Push encrypted backup onto vault's `main` branch first.
     epush(repo, cfg)
 
     # 1. Single-proof publish by `h1:<base64>` onto vault's `proofs` branch:
     #    must select ONLY earliest proof for h1 (not pid1_later, not h2) and NEVER touch snapshots/.
     h1_b64 = format_h1(hash_tree(repo, c1)).decode("ascii").strip()
-    from fossils import publish as pub_mod
 
-    orig_resolve = pub_mod.resolve_ref
+    orig_resolve = Repo.resolve_ref
     touched_specs: list[str] = []
 
-    def _spy_resolve(r: Repo, ref: str) -> str | None:
+    def _spy_resolve(self: Repo, ref: str) -> str | None:
         touched_specs.append(ref)
-        return orig_resolve(r, ref)
+        return orig_resolve(self, ref)
 
-    monkeypatch.setattr(pub_mod, "resolve_ref", _spy_resolve)
+    monkeypatch.setattr(Repo, "resolve_ref", _spy_resolve)
     res1 = publish_proofs(
         repo,
         cfg,
@@ -105,14 +103,14 @@ def test_publish_same_repo_branch_and_independent_archive_with_zero_leakage(
         branch="proofs",
         ots_backend=backend,
     )
-    monkeypatch.setattr(pub_mod, "resolve_ref", orig_resolve)
+    monkeypatch.setattr(Repo, "resolve_ref", orig_resolve)
 
     assert res1.nothing_to_publish is False
     assert res1.published_paths == (f"proofs/h1/{h1}/{pid1_early}/",)
     assert not any("snapshots" in spec for spec in touched_specs)
 
     vault_repo = Repo(toplevel=bare_git_repo, common_dir=bare_git_repo)
-    vault_paths = {e.path.decode() for e in ls_tree_recursive(vault_repo, res1.commit_oid)}
+    vault_paths = {e.path.decode() for e in vault_repo.ls_tree_recursive(res1.commit_oid)}
     assert f"proofs/h1/{h1}/{pid1_early}/digest.h1" in vault_paths
     assert not any(pid1_later in p for p in vault_paths)
     assert not any(h2 in p for p in vault_paths)
@@ -159,7 +157,7 @@ def test_publish_same_repo_branch_and_independent_archive_with_zero_leakage(
         _git(dev, "rev-list", RECORDS_REF).splitlines()
     )
     work_blobs = {
-        e.oid for c in (c1, c2) for e in ls_tree_recursive(repo, c) if e.obj_type == "blob"
+        e.oid for c in (c1, c2) for e in repo.ls_tree_recursive(c) if e.obj_type == "blob"
     }
     _audit_public_branch_zero_leakage(bare_git_repo, "proofs", private_commits, work_blobs)
     _audit_public_branch_zero_leakage(archive_bare, "main", private_commits, work_blobs)
@@ -178,10 +176,10 @@ def test_publish_all_preserves_remote_proofs_and_template_updates_and_immutabili
     _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     c1 = _commit_file(dev_a, "a.md", b"work A\n", "a")
     h1, pid1 = _admit_commit(dev_a, c1, ssh_ed25519_key, backend, block_height=860001)
-    repo_a = find_repo(dev_a)
+    repo_a = Repo.open(dev_a)
     res_a = publish_proofs(
         repo_a,
-        load_config(repo_a),
+        Config.from_repo(repo_a),
         version=c1,
         remote=str(bare_git_repo),
         branch="proofs",
@@ -192,7 +190,7 @@ def test_publish_all_preserves_remote_proofs_and_template_updates_and_immutabili
     _git(dev_b, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     c2 = _commit_file(dev_b, "b.md", b"work B\n", "b")
     h2, pid2 = _admit_commit(dev_b, c2, ssh_ed25519_key, backend, block_height=860002)
-    repo_b = find_repo(dev_b)
+    repo_b = Repo.open(dev_b)
 
     # Simulate an older template on remote by overriding PUBLISH_README_MD for Device B.
     from fossils import publish as pub_mod
@@ -200,7 +198,7 @@ def test_publish_all_preserves_remote_proofs_and_template_updates_and_immutabili
     monkeypatch.setattr(pub_mod, "PUBLISH_README_MD", "# Updated Fossils README v2\n")
     res_b = publish_proofs(
         repo_b,
-        load_config(repo_b),
+        Config.from_repo(repo_b),
         publish_all=True,
         remote=str(bare_git_repo),
         branch="proofs",
@@ -211,7 +209,7 @@ def test_publish_all_preserves_remote_proofs_and_template_updates_and_immutabili
 
     # Both Device A's proof and Device B's proof coexist, and root README.md was updated.
     bare_repo = Repo(toplevel=bare_git_repo, common_dir=bare_git_repo)
-    paths = {e.path.decode() for e in ls_tree_recursive(bare_repo, res_b.commit_oid)}
+    paths = {e.path.decode() for e in bare_repo.ls_tree_recursive(res_b.commit_oid)}
     assert f"proofs/h1/{h1}/{pid1}/digest.h1" in paths
     assert f"proofs/h1/{h2}/{pid2}/digest.h1" in paths
     readme = subprocess.run(
@@ -238,7 +236,7 @@ def test_publish_all_preserves_remote_proofs_and_template_updates_and_immutabili
     ):
         publish_proofs(
             repo_a,
-            load_config(repo_a),
+            Config.from_repo(repo_a),
             version=c1,
             remote=str(bare_git_repo),
             branch="proofs",
@@ -258,18 +256,18 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
     _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     c1 = _commit_file(dev_a, "c1.md", b"first\n", "c1")
     h1, pid1 = _admit_commit(dev_a, c1, ssh_ed25519_key, backend, block_height=870001)
-    repo_a = find_repo(dev_a)
+    repo_a = Repo.open(dev_a)
 
     dev_b = _init_repo(tmp_path / "dev_b")
     _git(dev_b, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     c2 = _commit_file(dev_b, "c2.md", b"second\n", "c2")
     h2, pid2 = _admit_commit(dev_b, c2, ssh_ed25519_key, backend, block_height=870002)
-    repo_b = find_repo(dev_b)
+    repo_b = Repo.open(dev_b)
 
     # Seed public branch with c1 first.
     publish_proofs(
         repo_a,
-        load_config(repo_a),
+        Config.from_repo(repo_a),
         version=c1,
         remote=str(bare_git_repo),
         branch="proofs",
@@ -280,35 +278,32 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
     c3 = _commit_file(dev_a, "c3.md", b"third\n", "c3")
     h3, pid3 = _admit_commit(dev_a, c3, ssh_ed25519_key, backend, block_height=870003)
 
-    from fossils import publish as pub_mod
-
-    real_run_git = pub_mod.run_git
+    real_push_ref = Repo.push_ref
     raced = {"done": False}
     push_attempts = {"count": 0}
 
-    def _racy_run_git(args, **kwargs):
-        if args and args[0] == "push":
-            push_attempts["count"] += 1
-            if not raced["done"]:
-                raced["done"] = True
-                # Device B pushes c2 to the same branch right before Device A's first push lands!
-                monkeypatch.setattr(pub_mod, "run_git", real_run_git)
-                publish_proofs(
-                    repo_b,
-                    load_config(repo_b),
-                    version=c2,
-                    remote=str(bare_git_repo),
-                    branch="proofs",
-                    ots_backend=backend,
-                )
-                monkeypatch.setattr(pub_mod, "run_git", _racy_run_git)
-        return real_run_git(args, **kwargs)
+    def _racy_push_ref(self: Repo, remote_url: str, refspec: str, *, context: str = "remote"):
+        push_attempts["count"] += 1
+        if not raced["done"]:
+            raced["done"] = True
+            # Device B pushes c2 to the same branch right before Device A's first push lands!
+            monkeypatch.setattr(Repo, "push_ref", real_push_ref)
+            publish_proofs(
+                repo_b,
+                Config.from_repo(repo_b),
+                version=c2,
+                remote=str(bare_git_repo),
+                branch="proofs",
+                ots_backend=backend,
+            )
+            monkeypatch.setattr(Repo, "push_ref", _racy_push_ref)
+        return real_push_ref(self, remote_url, refspec, context=context)
 
-    monkeypatch.setattr(pub_mod, "run_git", _racy_run_git)
+    monkeypatch.setattr(Repo, "push_ref", _racy_push_ref)
     with pytest.raises(ConflictError) as exc_conflict:
         publish_proofs(
             repo_a,
-            load_config(repo_a),
+            Config.from_repo(repo_a),
             version=c3,
             remote=str(bare_git_repo),
             branch="proofs",
@@ -318,10 +313,10 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
     assert push_attempts["count"] == 1
 
     # Rerunning publish cleanly merges all three proofs without force-pushing.
-    monkeypatch.setattr(pub_mod, "run_git", real_run_git)
+    monkeypatch.setattr(Repo, "push_ref", real_push_ref)
     res_a = publish_proofs(
         repo_a,
-        load_config(repo_a),
+        Config.from_repo(repo_a),
         version=c3,
         remote=str(bare_git_repo),
         branch="proofs",
@@ -330,7 +325,7 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
     assert res_a.published_paths == (f"proofs/h1/{h3}/{pid3}/",)
 
     bare_repo = Repo(toplevel=bare_git_repo, common_dir=bare_git_repo)
-    paths = {e.path.decode() for e in ls_tree_recursive(bare_repo, res_a.commit_oid)}
+    paths = {e.path.decode() for e in bare_repo.ls_tree_recursive(res_a.commit_oid)}
     assert f"proofs/h1/{h1}/{pid1}/digest.h1" in paths
     assert f"proofs/h1/{h2}/{pid2}/digest.h1" in paths
     assert f"proofs/h1/{h3}/{pid3}/digest.h1" in paths
@@ -358,8 +353,8 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
 
     c1 = _commit_file(dev, "work.md", b"work\n", "c1")
     h1, _pid1 = _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=880001)
-    repo = find_repo(dev)
-    cfg = load_config(repo)
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
     epush(repo, cfg)
 
     # 1. Alias pointing to same encrypted repo + remoteBranch must be blocked with ConfigError(2).
@@ -393,17 +388,17 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
         "git@example.com:org/repo.git",
     ):
         with pytest.raises(ConfigError, match="encrypted sync branch"):
-            _guard_publish_target(repo, load_config(repo), alt_url, "main")
+            _guard_publish_target(repo, Config.from_repo(repo), alt_url, "main")
 
     # IPv6 cross-protocol guard + malformed IPv6 URL error handling.
     _git(dev, "config", "--local", "fossils.remote", "https://[2001:db8::1]/org/vault.git")
     with pytest.raises(ConfigError, match="encrypted sync branch"):
         _guard_publish_target(
-            repo, load_config(repo), "ssh://git@[2001:db8::1]/org/vault.git", "main"
+            repo, Config.from_repo(repo), "ssh://git@[2001:db8::1]/org/vault.git", "main"
         )
     # Different custom ports on the same host must NOT false-positive.
     _git(dev, "config", "--local", "fossils.remote", "https://example.com:8443/org/vault.git")
-    _guard_publish_target(repo, load_config(repo), "https://example.com:9443/org/vault.git", "main")
+    _guard_publish_target(repo, Config.from_repo(repo), "https://example.com:9443/org/vault.git", "main")
 
     for malformed in ("https://example.com:abc/org/repo.git", "https://[::1/org/repo.git"):
         with pytest.raises(ConfigError, match="invalid URL"):
@@ -507,8 +502,8 @@ def test_publish_merges_when_remote_advances_between_ls_remote_and_fetch(
     c3 = _commit_file(dev1, "v.md", b"v3\n", "v3")
     h3, pid3 = _admit_commit(dev1, c3, ssh_ed25519_key, backend, block_height=890003)
 
-    repo1 = find_repo(dev1)
-    cfg1 = load_config(repo1)
+    repo1 = Repo.open(dev1)
+    cfg1 = Config.from_repo(repo1)
 
     # Initial publish of c1.
     publish_proofs(
@@ -520,17 +515,15 @@ def test_publish_merges_when_remote_advances_between_ls_remote_and_fetch(
         ots_backend=backend,
     )
 
-    # Intercept `fetch` once: right after `ls_remote_head` returned c1's commit,
+    # Intercept `fetch_ref` once: right after `ls_remote_head` returned c1's commit,
     # another device publishes c2 so the shallow fetch retrieves c2's commit instead!
-    from fossils import publish as pub_mod
-
-    orig_run_git = pub_mod.run_git
+    orig_fetch_ref = Repo.fetch_ref
     raced = {"done": False}
 
-    def _racy_run_git(args, **kwargs):
-        if args and args[0] == "fetch" and not raced["done"]:
+    def _racy_fetch_ref(self: Repo, remote_url: str, refspec: str, **kwargs):
+        if not raced["done"]:
             raced["done"] = True
-            monkeypatch.setattr(pub_mod, "run_git", orig_run_git)
+            monkeypatch.setattr(Repo, "fetch_ref", orig_fetch_ref)
             publish_proofs(
                 repo1,
                 cfg1,
@@ -539,10 +532,10 @@ def test_publish_merges_when_remote_advances_between_ls_remote_and_fetch(
                 branch="proofs",
                 ots_backend=backend,
             )
-            monkeypatch.setattr(pub_mod, "run_git", _racy_run_git)
-        return orig_run_git(args, **kwargs)
+            monkeypatch.setattr(Repo, "fetch_ref", _racy_fetch_ref)
+        return orig_fetch_ref(self, remote_url, refspec, **kwargs)
 
-    monkeypatch.setattr(pub_mod, "run_git", _racy_run_git)
+    monkeypatch.setattr(Repo, "fetch_ref", _racy_fetch_ref)
 
     res = publish_proofs(
         repo1,
@@ -592,51 +585,40 @@ def test_single_version_publish_rejects_stray_file_under_proofs_hash_dir(
     ssh_ed25519_key: Path,
 ) -> None:
     """Stray non-directory entry under local `proofs/h1/<H>/` must fail single-version publish."""
-    from fossils.git import (
-        TreeEntry,
-        commit_tree,
-        hash_object_write,
-        ls_tree,
-        mktree,
-        resolve_ref,
-        update_refs_atomic,
-    )
-
     backend = FakeOtsBackend(confirmed=True)
     dev = _init_repo(tmp_path / "dev")
     _git(dev, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
     c1 = _commit_file(dev, "doc.md", b"hello\n", "c1")
     h1, _pid1 = _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=895000)
 
-    repo = find_repo(dev)
-    rec_oid = resolve_ref(repo, RECORDS_REF)
+    repo = Repo.open(dev)
+    rec_oid = repo.resolve_ref(RECORDS_REF)
     assert rec_oid is not None
-    h_tree = resolve_ref(repo, f"{rec_oid}:proofs/h1/{h1}")
+    h_tree = repo.resolve_ref(f"{rec_oid}:proofs/h1/{h1}")
     assert h_tree is not None
 
     # Inject a stray blob next to the valid proof directory under proofs/h1/<h1>/.
-    stray_blob = hash_object_write(repo, b"junk")
-    bad_h_tree = mktree(
-        repo, [*ls_tree(repo, h_tree), TreeEntry("100644", "blob", stray_blob, b"stray.txt")]
+    stray_blob = repo.hash_object_write(b"junk")
+    bad_h_tree = repo.mktree(
+        [*repo.ls_tree(h_tree), TreeEntry("100644", "blob", stray_blob, b"stray.txt")]
     )
-    bad_h1_tree = mktree(repo, [TreeEntry("040000", "tree", bad_h_tree, h1.encode("ascii"))])
-    bad_proofs_tree = mktree(repo, [TreeEntry("040000", "tree", bad_h1_tree, b"h1")])
-    snaps_tree = resolve_ref(repo, f"{rec_oid}:snapshots")
+    bad_h1_tree = repo.mktree([TreeEntry("040000", "tree", bad_h_tree, h1.encode("ascii"))])
+    bad_proofs_tree = repo.mktree([TreeEntry("040000", "tree", bad_h1_tree, b"h1")])
+    snaps_tree = repo.resolve_ref(f"{rec_oid}:snapshots")
     assert snaps_tree is not None
-    bad_root = mktree(
-        repo,
+    bad_root = repo.mktree(
         [
             TreeEntry("040000", "tree", bad_proofs_tree, b"proofs"),
             TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
         ],
     )
-    bad_commit = commit_tree(repo, bad_root, [rec_oid], "corrupt local proofs dir")
-    update_refs_atomic(repo, [(RECORDS_REF, bad_commit, rec_oid)])
+    bad_commit = repo.commit_tree(bad_root, [rec_oid], "corrupt local proofs dir")
+    repo.update_refs_atomic([(RECORDS_REF, bad_commit, rec_oid)])
 
     with pytest.raises(VerificationError, match="expected proof directory"):
         publish_proofs(
             repo,
-            load_config(repo),
+            Config.from_repo(repo),
             version=c1,
             remote=str(bare_git_repo),
             branch="proofs",

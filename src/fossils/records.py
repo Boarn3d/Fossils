@@ -9,26 +9,21 @@ from dataclasses import dataclass
 
 from fossils.dirhash import digest_hex, hash_tree
 from fossils.git import (
+    Config,
     ConfigError,
     ConflictError,
+    FossilsError,
     Repo,
     TreeEntry,
     VerificationError,
-    commit_tree,
-    empty_tree_oid,
-    hash_object_write,
-    is_ancestor,
-    ls_tree,
-    ls_tree_recursive,
-    ls_tree_recursive_with_trees,
-    mktree,
-    read_blobs_batch,
-    resolve_commit,
-    resolve_ref,
-    update_refs_atomic,
 )
 from fossils.ots import CliOtsBackend, OtsBackend
-from fossils.signing import normalize_public_key, public_key_fingerprint, verify_signature
+from fossils.signing import (
+    normalize_public_key,
+    public_key_fingerprint,
+    trusted_fingerprint_set,
+    verify_signature,
+)
 
 RECORDS_REF = "refs/fossils/records"
 PROOF_FILENAMES = ("digest.h1", "author.pub", "work.sig", "signed.ots")
@@ -110,7 +105,7 @@ def parse_version_selector(repo: Repo, selector: str) -> str:
             raise ConfigError(f"invalid h1 version selector: {selector!r}") from exc
         return h_hex
 
-    commit_oid = resolve_commit(repo, selector)
+    commit_oid = repo.resolve_commit(selector)
     if commit_oid is None:
         raise ConfigError(f"cannot resolve Git commit for version selector: {selector!r}")
     return digest_hex(hash_tree(repo, commit_oid))
@@ -120,7 +115,7 @@ def _normalize_tree_recursive(repo: Repo, tree_oid: str, empty_oid: str) -> str:
     changed = False
     normalized: list[TreeEntry] = []
 
-    for entry in ls_tree(repo, tree_oid):
+    for entry in repo.ls_tree(tree_oid):
         if entry.mode == "040000" and entry.obj_type == "tree":
             sub_oid = _normalize_tree_recursive(repo, entry.oid, empty_oid)
             if sub_oid == empty_oid:
@@ -144,16 +139,16 @@ def _normalize_tree_recursive(repo: Repo, tree_oid: str, empty_oid: str) -> str:
                 f"{entry.path!r}"
             )
 
-    return tree_oid if not changed else mktree(repo, normalized)
+    return tree_oid if not changed else repo.mktree(normalized)
 
 
 def normalize_snapshot_tree(repo: Repo, tree_oid: str) -> str:
     """Normalize a commit/tree into a canonical all-`100644` Git tree, reusing unchanged trees."""
-    resolved_tree = resolve_ref(repo, f"{tree_oid}^{{tree}}")
+    resolved_tree = repo.resolve_ref(f"{tree_oid}^{{tree}}")
     if resolved_tree is None:
         raise VerificationError(f"cannot resolve tree object: {tree_oid!r}")
     try:
-        return _normalize_tree_recursive(repo, resolved_tree, empty_tree_oid(repo))
+        return _normalize_tree_recursive(repo, resolved_tree, repo.empty_tree_oid())
     except RecursionError as exc:
         raise VerificationError("snapshot tree is too deep") from exc
 
@@ -214,7 +209,7 @@ def decode_hex64(raw_name: bytes, context: str) -> str:
 def load_hash_proofs(repo: Repo, h_tree_oid: str, h_hex: str) -> dict[str, str]:
     """Parse `proofs/h1/<H>/` strictly, rejecting any non-directory or invalid entry."""
     pid_map: dict[str, str] = {}
-    for pid_entry in ls_tree(repo, h_tree_oid):
+    for pid_entry in repo.ls_tree(h_tree_oid):
         if pid_entry.mode != "040000" or pid_entry.obj_type != "tree":
             raise VerificationError(
                 f"expected proof directory under proofs/h1/{h_hex}/: {pid_entry.path!r}"
@@ -230,7 +225,7 @@ def _scan_proofs_subtree(
     proofs_tree_oid: str,
 ) -> tuple[dict[str, dict[str, str]], dict[tuple[str, str], dict[bytes, str]]]:
     """Parse an entire `proofs/` tree in ONE `git ls-tree -r -t -z` subprocess."""
-    entries = ls_tree_recursive_with_trees(repo, proofs_tree_oid)
+    entries = repo.ls_tree_recursive_with_trees(proofs_tree_oid)
     seen_h1 = False
     proofs: dict[str, dict[str, str]] = {}
     blob_oids: dict[tuple[str, str], dict[bytes, str]] = {}
@@ -240,7 +235,9 @@ def _scan_proofs_subtree(
         depth = len(parts)
         if depth == 1:
             if parts[0] != b"h1" or entry.mode != "040000" or entry.obj_type != "tree":
-                raise VerificationError(f"expected single directory b'h1' under proofs/: {entry.path!r}")
+                raise VerificationError(
+                    f"expected single directory b'h1' under proofs/: {entry.path!r}"
+                )
             seen_h1 = True
         elif depth == 2:
             if parts[0] != b"h1" or entry.mode != "040000" or entry.obj_type != "tree":
@@ -249,7 +246,9 @@ def _scan_proofs_subtree(
             proofs.setdefault(h_hex, {})
         elif depth == 3:
             if parts[0] != b"h1" or entry.mode != "040000" or entry.obj_type != "tree":
-                raise VerificationError(f"expected proof directory under proofs/h1/: {entry.path!r}")
+                raise VerificationError(
+                    f"expected proof directory under proofs/h1/: {entry.path!r}"
+                )
             h_hex = decode_hex64(parts[1], "proofs/h1/")
             pid = decode_hex64(parts[2], f"proofs/h1/{h_hex}/")
             proofs.setdefault(h_hex, {})[pid] = entry.oid
@@ -262,7 +261,8 @@ def _scan_proofs_subtree(
                 or parts[3] not in _PROOF_FILENAMES_BYTES
             ):
                 raise VerificationError(
-                    f"invalid entry in proof directory ({entry.mode} {entry.obj_type}): {entry.path!r}"
+                    f"invalid entry in proof directory ({entry.mode} {entry.obj_type}): "
+                    f"{entry.path!r}"
                 )
             h_hex = decode_hex64(parts[1], "proofs/h1/")
             pid = decode_hex64(parts[2], f"proofs/h1/{h_hex}/")
@@ -304,7 +304,7 @@ def read_proofs_subtree_batch(
             prev = max_sizes.get(oid)
             max_sizes[oid] = cap if prev is None else min(prev, cap)
 
-    raw_blobs = read_blobs_batch(repo, all_oids, max_sizes=max_sizes)
+    raw_blobs = repo.read_blobs_batch(all_oids, max_sizes=max_sizes)
     tree_oids: dict[tuple[str, str], str] = {}
     materials: dict[tuple[str, str], ProofMaterials] = {}
     for h_hex, pid_map in proofs.items():
@@ -332,15 +332,15 @@ def build_proofs_subtree(repo: Repo, proofs_by_hash: dict[str, dict[str, str]]) 
             for pid in sorted(pid_map)
         ]
         h_entries.append(
-            TreeEntry("040000", "tree", mktree(repo, pid_entries), h_hex.encode("ascii"))
+            TreeEntry("040000", "tree", repo.mktree(pid_entries), h_hex.encode("ascii"))
         )
-    h1_tree = mktree(repo, h_entries)
-    return mktree(repo, [TreeEntry("040000", "tree", h1_tree, b"h1")])
+    h1_tree = repo.mktree(h_entries)
+    return repo.mktree([TreeEntry("040000", "tree", h1_tree, b"h1")])
 
 
 def load_records_map(repo: Repo, treeish: str) -> RecordsMap:
     """Parse and structurally validate top-level `proofs/h1/*/*` and `snapshots/h1/*` trees."""
-    root_entries = ls_tree(repo, treeish)
+    root_entries = repo.ls_tree(treeish)
     if not root_entries:
         return RecordsMap(snapshots={}, proofs={})
 
@@ -356,10 +356,12 @@ def load_records_map(repo: Repo, treeish: str) -> RecordsMap:
         )
 
     proofs = load_proofs_subtree(repo, by_name[b"proofs"].oid)
-    snaps_h1_oid = _expect_single_dir(ls_tree(repo, by_name[b"snapshots"].oid), b"h1", "snapshots/")
+    snaps_h1_oid = _expect_single_dir(
+        repo.ls_tree(by_name[b"snapshots"].oid), b"h1", "snapshots/"
+    )
 
     snapshots: dict[str, str] = {}
-    for entry in ls_tree(repo, snaps_h1_oid):
+    for entry in repo.ls_tree(snaps_h1_oid):
         if entry.mode != "040000" or entry.obj_type != "tree":
             raise VerificationError(f"expected snapshot tree under snapshots/h1/: {entry.path!r}")
         snapshots[decode_hex64(entry.path, "snapshots/h1/")] = entry.oid
@@ -372,7 +374,7 @@ def load_records_map(repo: Repo, treeish: str) -> RecordsMap:
 def read_proof_tree(repo: Repo, proof_tree_oid: str) -> ProofMaterials:
     """Read the 4 canonical `100644` proof blobs from a proof directory tree with size caps."""
     by_name: dict[bytes, TreeEntry] = {}
-    for entry in ls_tree(repo, proof_tree_oid):
+    for entry in repo.ls_tree(proof_tree_oid):
         if entry.mode != "100644" or entry.obj_type != "blob":
             raise VerificationError(
                 f"invalid entry in proof directory ({entry.mode} {entry.obj_type}): {entry.path!r}"
@@ -384,7 +386,7 @@ def read_proof_tree(repo: Repo, proof_tree_oid: str) -> ProofMaterials:
             f"proof directory must contain exact 4 proof files, got {sorted(by_name)!r}"
         )
     max_sizes = {by_name[name].oid: _PROOF_MAX_SIZES_BYTES[name] for name in _PROOF_FILENAMES_BYTES}
-    blobs = read_blobs_batch(repo, list(max_sizes), max_sizes=max_sizes)
+    blobs = repo.read_blobs_batch(list(max_sizes), max_sizes=max_sizes)
     return ProofMaterials(
         digest_h1=blobs[by_name[b"digest.h1"].oid],
         author_pub=blobs[by_name[b"author.pub"].oid],
@@ -402,20 +404,20 @@ def write_proof_tree(repo: Repo, materials: ProofMaterials) -> str:
         b"work.sig": materials.work_sig,
     }
     entries = [
-        TreeEntry("100644", "blob", hash_object_write(repo, data), name)
+        TreeEntry("100644", "blob", repo.hash_object_write(data), name)
         for name, data in blobs.items()
     ]
-    return mktree(repo, entries)
+    return repo.mktree(entries)
 
 
 def collect_records_fingerprints(repo: Repo, treeish: str) -> tuple[str, ...]:
     """Collect deduplicated author public key fingerprints present in a records tree (batched)."""
-    proofs_oid = resolve_ref(repo, f"{treeish}:proofs")
+    proofs_oid = repo.resolve_ref(f"{treeish}:proofs")
     if proofs_oid is None:
         return ()
     pub_oids = [
         entry.oid
-        for entry in ls_tree_recursive(repo, proofs_oid)
+        for entry in repo.ls_tree_recursive(proofs_oid)
         if entry.mode == "100644"
         and entry.obj_type == "blob"
         and entry.path.endswith(b"/author.pub")
@@ -423,7 +425,7 @@ def collect_records_fingerprints(repo: Repo, treeish: str) -> tuple[str, ...]:
     if not pub_oids:
         return ()
     cap = PROOF_MAX_SIZES["author.pub"]
-    blobs = read_blobs_batch(repo, pub_oids, max_sizes={oid: cap for oid in pub_oids})
+    blobs = repo.read_blobs_batch(pub_oids, max_sizes={oid: cap for oid in pub_oids})
     fps: list[str] = []
     for oid in pub_oids:
         fp = public_key_fingerprint(blobs[oid])
@@ -517,7 +519,7 @@ def _merge_rmaps(base: RecordsMap, extra: RecordsMap) -> tuple[RecordsMap, bool]
 
 def _build_records_tree(repo: Repo, rmap: RecordsMap) -> str:
     if not rmap.snapshots and not rmap.proofs:
-        return empty_tree_oid(repo)
+        return repo.empty_tree_oid()
     if set(rmap.snapshots) != set(rmap.proofs):
         raise VerificationError("cannot build records tree with mismatched snapshot/proof keys")
 
@@ -526,13 +528,14 @@ def _build_records_tree(repo: Repo, rmap: RecordsMap) -> str:
         TreeEntry("040000", "tree", rmap.snapshots[h_hex], h_hex.encode("ascii"))
         for h_hex in sorted(rmap.snapshots)
     ]
-    snaps_tree = mktree(repo, [TreeEntry("040000", "tree", mktree(repo, snap_h_entries), b"h1")])
-    return mktree(
-        repo,
+    snaps_tree = repo.mktree(
+        [TreeEntry("040000", "tree", repo.mktree(snap_h_entries), b"h1")]
+    )
+    return repo.mktree(
         [
             TreeEntry("040000", "tree", proofs_tree, b"proofs"),
             TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
-        ],
+        ]
     )
 
 
@@ -586,16 +589,16 @@ def validate_records_tree(
 
 def ensure_records_root(repo: Repo) -> str:
     """Return current `refs/fossils/records` OID, initializing an empty root commit if absent."""
-    existing = resolve_ref(repo, RECORDS_REF)
+    existing = repo.resolve_ref(RECORDS_REF)
     if existing is not None:
         return existing
 
-    root_commit = commit_tree(repo, empty_tree_oid(repo), [], "fossils: initialize records")
+    root_commit = repo.commit_tree(repo.empty_tree_oid(), [], "fossils: initialize records")
     try:
-        update_refs_atomic(repo, [(RECORDS_REF, root_commit, None)])
+        repo.update_refs_atomic([(RECORDS_REF, root_commit, None)])
         return root_commit
     except ConflictError:
-        concurrent = resolve_ref(repo, RECORDS_REF)
+        concurrent = repo.resolve_ref(RECORDS_REF)
         if concurrent is None:
             raise
         return concurrent
@@ -623,13 +626,12 @@ def commit_admitted_proof(
     if not changed:
         return h_hex, proof_id, block_height
 
-    new_commit = commit_tree(
-        repo,
+    new_commit = repo.commit_tree(
         _build_records_tree(repo, merged),
         [old_oid],
         f"fossils: admit proof h1/{h_hex}/{proof_id[:12]}",
     )
-    update_refs_atomic(repo, [(RECORDS_REF, new_commit, old_oid)])
+    repo.update_refs_atomic([(RECORDS_REF, new_commit, old_oid)])
     return h_hex, proof_id, block_height
 
 
@@ -646,8 +648,8 @@ def merge_records_commits(
     remote_map: RecordsMap | None = None,
 ) -> str:
     """Validate and G-Set merge two `records` commits, enforcing monotonicity and 2-parent merge."""
-    local_commit = resolve_commit(repo, local_oid)
-    remote_commit = resolve_commit(repo, remote_oid)
+    local_commit = repo.resolve_commit(local_oid)
+    remote_commit = repo.resolve_commit(remote_oid)
     if local_commit is None or remote_commit is None:
         raise VerificationError("cannot resolve records commits for merge")
 
@@ -658,7 +660,7 @@ def merge_records_commits(
     r_map = remote_map if remote_map is not None else load_records_map(repo, remote_commit)
     merged, _ = _merge_rmaps(l_map, r_map)
 
-    if is_ancestor(repo, remote_commit, local_commit):
+    if repo.is_ancestor(remote_commit, local_commit):
         if merged != l_map:
             raise VerificationError(
                 "local records commit is missing proofs from ancestor remote records "
@@ -667,7 +669,7 @@ def merge_records_commits(
         return local_commit
 
     # Fail fast before expensive OTS verification if a fast-forward remote dropped old proofs.
-    remote_is_ff = is_ancestor(repo, local_commit, remote_commit)
+    remote_is_ff = repo.is_ancestor(local_commit, remote_commit)
     if remote_is_ff and merged != r_map:
         raise VerificationError(
             "remote records commit dropped existing proofs (G-Set violation)"
@@ -704,4 +706,76 @@ def merge_records_commits(
         return remote_commit
 
     merged_tree = _build_records_tree(repo, merged)
-    return commit_tree(repo, merged_tree, [local_commit, remote_commit], "fossils: merge records")
+    return repo.commit_tree(merged_tree, [local_commit, remote_commit], "fossils: merge records")
+
+
+def sync_pulled_records(
+    repo: Repo,
+    config: Config,
+    remote_records: str,
+    *,
+    ots_backend: OtsBackend | None = None,
+) -> tuple[str, tuple[str, ...], str | None]:
+    """Verify and merge pulled `remote_records` into local `refs/fossils/records`."""
+    local_records = repo.resolve_ref(RECORDS_REF)
+
+    try:
+        remote_rmap = load_records_map(repo, remote_records)
+        local_rmap = load_records_map(repo, local_records) if local_records is not None else None
+    except FossilsError as exc:
+        return "deferred", (), str(exc)
+
+    if local_records is None and not remote_rmap.proofs:
+        repo.update_refs_atomic([(RECORDS_REF, remote_records, None)])
+        return "initialized", (), None
+
+    has_new_proofs = any(
+        pid not in (local_rmap.proofs.get(h, {}) if local_rmap is not None else {})
+        for h, pid_map in remote_rmap.proofs.items()
+        for pid in pid_map
+    )
+
+    trusted_fps: frozenset[str] = frozenset()
+    if has_new_proofs:
+        try:
+            trusted_fps = trusted_fingerprint_set(repo, config)
+        except FossilsError as exc:
+            return "deferred", (), str(exc)
+        if not trusted_fps:
+            try:
+                return "untrusted_pending", collect_records_fingerprints(repo, remote_records), None
+            except FossilsError as exc:
+                return "deferred", (), str(exc)
+
+    try:
+        if local_records is None:
+            validate_records_tree(
+                repo,
+                remote_records,
+                trusted_fps=trusted_fps,
+                ots_backend=ots_backend,
+                ots_bin=config.ots_bin,
+                strict_ots=True,
+            )
+            repo.update_refs_atomic([(RECORDS_REF, remote_records, None)])
+            return "initialized", (), None
+
+        merged_oid = merge_records_commits(
+            repo,
+            local_records,
+            remote_records,
+            trusted_fps=trusted_fps,
+            ots_backend=ots_backend,
+            ots_bin=config.ots_bin,
+            strict_ots=True,
+            local_map=local_rmap,
+            remote_map=remote_rmap,
+        )
+        if merged_oid == local_records:
+            return ("synced" if local_records == remote_records else "ahead"), (), None
+        repo.update_refs_atomic([(RECORDS_REF, merged_oid, local_records)])
+        return ("fast_forwarded" if merged_oid == remote_records else "merged"), (), None
+    except ConflictError:
+        raise
+    except FossilsError as exc:
+        return "deferred", (), str(exc)

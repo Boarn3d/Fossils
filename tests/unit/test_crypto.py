@@ -14,22 +14,14 @@ from fossils.age import (
     encrypt_stream_to_tree,
     ordered_part_items,
 )
-from fossils.git import (
-    ConfigError,
-    FossilsError,
-    Repo,
-    VerificationError,
-    find_repo,
-    hash_file_write,
-    hash_object_write,
-)
+from fossils.git import ConfigError, FossilsError, Repo, VerificationError
 
 
 def _store_output_blobs(repo: Repo, enc_path: Path) -> list[str]:
     if enc_path.is_file():
-        return [hash_file_write(repo, enc_path)]
+        return [repo.hash_file_write(enc_path)]
     parts = ordered_part_items(((p.name, p) for p in enc_path.iterdir()), str(enc_path))
-    return [hash_file_write(repo, part) for part in parts]
+    return [repo.hash_file_write(part) for part in parts]
 
 
 def test_single_file_encrypt_decrypt_roundtrip(
@@ -38,7 +30,7 @@ def test_single_file_encrypt_decrypt_roundtrip(
     age_keypair: tuple[str, Path],
 ) -> None:
     recipient, identity = age_keypair
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     plaintext = b"Fossils encrypted bundle test payload\n" * 100
 
     out_dir = tmp_path / "outer"
@@ -65,7 +57,7 @@ def test_chunked_multipart_roundtrip_and_multi_recipient(
 ) -> None:
     rec1, id1 = age_keypair
     rec2, id2 = make_age_keypair(tmp_path, "age2.key")
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
 
     # 200 KiB incompressible random payload split at 64 KiB -> at least 4 parts.
     plaintext = os.urandom(200 * 1024)
@@ -98,7 +90,7 @@ def test_ordered_parts_validation_and_tampered_blob_decryption(
     age_keypair: tuple[str, Path],
 ) -> None:
     recipient, identity = age_keypair
-    repo = find_repo(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
     plaintext = os.urandom(150 * 1024)
 
     out_dir = tmp_path / "outer"
@@ -129,10 +121,10 @@ def test_ordered_parts_validation_and_tampered_blob_decryption(
         ordered_part_items([], "base.age")
 
     # 5. Tampered ciphertext blob fails decryption and cleans up dest file.
-    blob_oids = [hash_file_write(repo, p) for p in part_paths]
+    blob_oids = [repo.hash_file_write(p) for p in part_paths]
     tampered = bytearray(part_paths[1].read_bytes())
     tampered[len(tampered) // 2] ^= 0xFF
-    blob_oids[1] = hash_object_write(repo, bytes(tampered))
+    blob_oids[1] = repo.hash_object_write(bytes(tampered))
 
     dec_path = tmp_path / "out.bin"
     with pytest.raises(VerificationError, match="decryption failed"):
@@ -146,8 +138,8 @@ def test_crypto_config_validation_errors(
     age_keypair: tuple[str, Path],
 ) -> None:
     recipient, identity = age_keypair
-    repo = find_repo(tmp_git_repo)
-    dummy_oid = hash_object_write(repo, b"not-real")
+    repo = Repo.open(tmp_git_repo)
+    dummy_oid = repo.hash_object_write(b"not-real")
 
     with pytest.raises(ConfigError):
         encrypt_stream_to_tree(
@@ -188,8 +180,8 @@ def test_missing_age_binary_and_failed_encrypt_cleanup(
     age_keypair: tuple[str, Path],
 ) -> None:
     recipient, identity = age_keypair
-    repo = find_repo(tmp_git_repo)
-    dummy_oid = hash_object_write(repo, b"not-real")
+    repo = Repo.open(tmp_git_repo)
+    dummy_oid = repo.hash_object_write(b"not-real")
 
     out_dir = tmp_path / "outer"
     with pytest.raises(FossilsError, match="age executable not found"):
