@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import os
 import re
 import shutil
 import tempfile
@@ -60,6 +61,7 @@ REMOTE_RECORDS_REF = "refs/fossils/remote/records"
 SYNCED_HEAD_REF = "refs/fossils/synced/head"
 _TMP_WORK_REF = "refs/fossils/tmp/work"
 _TMP_RECORDS_REF = "refs/fossils/tmp/records"
+_TMP_OUTER_CACHE_PREFIX = ".tmp-outer-cache-"
 _DELTA_NAME_RE = re.compile(r"\A(\d{6})\.age\Z")
 _VALID_BLOB_MODES = frozenset({"100644", "100755"})
 
@@ -101,6 +103,22 @@ def _outer_cache_dir(repo: Repo) -> Path:
     return repo.common_dir / "fossils" / "outer_cache.git"
 
 
+def _remove_path(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _cleanup_stale_outer_cache_temps(repo: Repo) -> None:
+    fossils_dir = repo.common_dir / "fossils"
+    if not fossils_dir.is_dir():
+        return
+    for child in fossils_dir.iterdir():
+        if child.name.startswith(_TMP_OUTER_CACHE_PREFIX):
+            _remove_path(child)
+
+
 @contextlib.contextmanager
 def _sync_lock(repo: Repo) -> Iterator[None]:
     """Serialize concurrent `epush`/`epull` processes sharing one repository's outer cache."""
@@ -109,6 +127,7 @@ def _sync_lock(repo: Repo) -> Iterator[None]:
     with lock_path.open("a+", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
+            _cleanup_stale_outer_cache_temps(repo)
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -120,10 +139,8 @@ def _oid_object_format(oid: str | None) -> str | None:
     return "sha256" if len(oid) == 64 else "sha1"
 
 
-def _rebuild_outer_cache(repo: Repo, *, object_format: str | None = None) -> Repo:
-    cache_dir = _outer_cache_dir(repo)
-    shutil.rmtree(cache_dir, ignore_errors=True)
-    outer = init_isolated_repo(cache_dir, bare=True, object_format=object_format)
+def _init_outer_cache_repo(path: Path, *, object_format: str | None = None) -> Repo:
+    outer = init_isolated_repo(path, bare=True, object_format=object_format)
     # High-entropy `age` ciphertext is incompressible; skip pointless zlib deflate & delta search.
     for key, val in (
         ("core.compression", "0"),
@@ -133,6 +150,42 @@ def _rebuild_outer_cache(repo: Repo, *, object_format: str | None = None) -> Rep
     ):
         run_git(["config", "--local", key, val], cwd=outer.toplevel)
     return outer
+
+
+@contextlib.contextmanager
+def _stage_outer_cache(repo: Repo, *, object_format: str | None = None) -> Iterator[Repo]:
+    fossils_dir = _outer_cache_dir(repo).parent
+    fossils_dir.mkdir(parents=True, exist_ok=True)
+    staged_dir = Path(tempfile.mkdtemp(prefix=_TMP_OUTER_CACHE_PREFIX, dir=fossils_dir))
+    try:
+        yield _init_outer_cache_repo(staged_dir, object_format=object_format)
+    finally:
+        if staged_dir.exists() or staged_dir.is_symlink():
+            _remove_path(staged_dir)
+
+
+def _swap_outer_cache(staged_dir: Path, cache_dir: Path) -> Repo:
+    """Atomically replace `cache_dir` with `staged_dir` on the same filesystem."""
+    backup_dir: Path | None = None
+    if cache_dir.exists() or cache_dir.is_symlink():
+        backup_dir = cache_dir.parent / f"{staged_dir.name}.old"
+        os.rename(cache_dir, backup_dir)
+    try:
+        os.rename(staged_dir, cache_dir)
+    except BaseException:
+        if backup_dir is not None and (backup_dir.exists() or backup_dir.is_symlink()):
+            with contextlib.suppress(OSError):
+                os.rename(backup_dir, cache_dir)
+        raise
+    if backup_dir is not None:
+        _remove_path(backup_dir)
+    return Repo(toplevel=cache_dir, common_dir=cache_dir)
+
+
+def _rebuild_outer_cache(repo: Repo, *, object_format: str | None = None) -> Repo:
+    cache_dir = _outer_cache_dir(repo)
+    with _stage_outer_cache(repo, object_format=object_format) as staged:
+        return _swap_outer_cache(staged.toplevel, cache_dir)
 
 
 def _open_outer_cache(
@@ -207,15 +260,22 @@ def _fetch_outer_head(
         if _has_readable_head(outer_repo, outer_head):
             return outer_repo
 
-    rebuilt = _rebuild_outer_cache(repo, object_format=_oid_object_format(outer_head))
-    run_git(fetch_args, cwd=rebuilt.toplevel)
-    if resolve_ref(rebuilt, outer_ref) != outer_head:
-        raise ConflictError("remote encrypted branch moved during fetch; retry sync")
-    if not _has_readable_head(rebuilt, outer_head):
-        raise VerificationError(
-            "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
-        )
-    return rebuilt
+    cache_dir = _outer_cache_dir(repo)
+    prior_synced: str | None = None
+    if outer_repo.toplevel.is_dir():
+        prior_synced = resolve_ref(outer_repo, SYNCED_HEAD_REF)
+
+    with _stage_outer_cache(repo, object_format=_oid_object_format(outer_head)) as staged:
+        run_git(fetch_args, cwd=staged.toplevel)
+        if resolve_ref(staged, outer_ref) != outer_head:
+            raise ConflictError("remote encrypted branch moved during fetch; retry sync")
+        if not _has_readable_head(staged, outer_head):
+            raise VerificationError(
+                "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
+            )
+        if prior_synced is not None and resolve_commit(staged, prior_synced) == prior_synced:
+            update_refs_atomic(staged, [(SYNCED_HEAD_REF, prior_synced, None)])
+        return _swap_outer_cache(staged.toplevel, cache_dir)
 
 
 def _is_valid_pkg_entry(entry: TreeEntry) -> bool:
