@@ -60,11 +60,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git openssh-client age
 
-      - name: Install Fossils, pytest, and opentimestamps-client
-        run: pip install -e ".[dev]" opentimestamps-client
+      - name: Install Fossils, pytest, pytest-xdist, and opentimestamps-client
+        run: pip install -e ".[dev]" pytest-xdist opentimestamps-client
 
       - name: Run unit, guardrail, and integration tests (offline)
-        run: pytest -v
+        run: pytest -n auto -v
 
       - name: Run CLI smoke check
         run: |
