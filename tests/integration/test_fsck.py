@@ -16,6 +16,7 @@ from conftest import (
     write_config,
 )
 
+from fossils.age import encrypt_stream_to_tree
 from fossils.cli import main
 from fossils.config import Config
 from fossils.fsck import format_fsck, run_fsck
@@ -23,7 +24,7 @@ from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, Verification
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF
 from fossils.stamp import stamp
-from fossils.sync import epush
+from fossils.sync import epull, epush
 
 
 def test_fsck_full_drill_local_remote_publish_offline_and_strict_ots(
@@ -249,3 +250,61 @@ def test_fsck_remote_drill_supports_sha256_inner_work_repo(
     assert rep.remote.replay.inner_object_format == "sha256"
     assert rep.remote.work_relation == "synced"
     assert rep.remote.records_relation == "synced"
+
+
+def test_replay_rejects_unexpected_ref_in_epull_and_fsck(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    """Both epull and fsck --remote reject encrypted bundles containing an unexpected ref."""
+    recipient, identity = age_keypair
+    dev = _init_repo(tmp_path / "dev")
+    _commit(dev, "note.md", b"v1\n", "c1")
+    write_config(
+        dev,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+    epush(repo, cfg)
+
+    # Craft a valid Git bundle carrying an unexpected ref and inject it as delta/000001.age.
+    _git(dev, "branch", "rogue")
+    rogue_bundle = tmp_path / "rogue.bundle"
+    _git(dev, "bundle", "create", str(rogue_bundle), "refs/heads/rogue")
+    enc_dir = tmp_path / "enc"
+    enc_dir.mkdir()
+    with rogue_bundle.open("rb") as src:
+        encrypt_stream_to_tree(
+            src,
+            enc_dir,
+            "000001.age",
+            recipients=[recipient],
+            chunk_size_bytes=1024 * 1024,
+        )
+
+    outer_bare = Repo.open_bare(bare_git_repo)
+    old_outer = outer_bare.resolve_ref("refs/heads/main")
+    assert old_outer is not None
+    root_entries = {e.path: e for e in outer_bare.ls_tree(old_outer)}
+    delta_blob = outer_bare.hash_object_write((enc_dir / "000001.age").read_bytes())
+    delta_tree = outer_bare.mktree([TreeEntry("100644", "blob", delta_blob, b"000001.age")])
+    bad_outer_tree = outer_bare.mktree(
+        [
+            root_entries[b"base.age"],
+            TreeEntry("040000", "tree", delta_tree, b"delta"),
+        ]
+    )
+    bad_outer_commit = outer_bare.commit_tree(bad_outer_tree, [old_outer], "inject rogue ref")
+    outer_bare.update_refs_atomic([("refs/heads/main", bad_outer_commit, old_outer)])
+
+    expected = r"unexpected or duplicate ref in bundle delta/000001\.age: 'refs/heads/rogue'"
+    with pytest.raises(VerificationError, match=expected):
+        epull(repo, cfg)
+    with pytest.raises(VerificationError, match=expected):
+        run_fsck(repo, cfg, check_remote=True)
+
