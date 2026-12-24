@@ -388,6 +388,7 @@ def _epush_locked(
     synced_oid = resolve_ref(cached_repo, SYNCED_HEAD_REF) if cached_repo is not None else None
 
     records_untouched = False
+    local_records: str | None
     if outer_head is None:
         if delta:
             raise ConfigError("cannot run --delta on an empty remote branch; run epush --full")
