@@ -57,7 +57,6 @@ class PublishResult:
     commit_oid: str
     published_paths: tuple[str, ...]
     nothing_to_publish: bool = False
-    remote_display: str = ""
 
 
 def _strip_git_suffix(path: str) -> str:
@@ -273,7 +272,6 @@ def publish_proofs(
         raise ConfigError("no publish remote specified and fossils.publishRemote is not configured")
     target_branch = branch if branch is not None else config.publish_branch
     target_url = resolve_remote_url(repo, target_remote, push=True)
-    remote_display = redact_url(target_remote)
     _guard_publish_target(repo, config, target_url, target_branch)
 
     trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
@@ -344,7 +342,6 @@ def publish_proofs(
                 commit_oid=remote_head,
                 published_paths=(),
                 nothing_to_publish=True,
-                remote_display=remote_display,
             )
 
         parents = [remote_head] if remote_head is not None else []
@@ -361,7 +358,6 @@ def publish_proofs(
                 commit_oid=new_commit,
                 published_paths=tuple(newly_added),
                 nothing_to_publish=False,
-                remote_display=remote_display,
             )
 
         stderr = redact_url(push_proc.stderr.decode("utf-8", errors="replace").strip())
