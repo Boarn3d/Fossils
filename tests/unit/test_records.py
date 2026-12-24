@@ -25,6 +25,7 @@ from fossils.records import (
     parse_version_selector,
     read_proofs_subtree_batch,
     validate_digest_h1,
+    validate_normalized_snapshot,
     validate_records_tree,
     write_proof_tree,
 )
@@ -131,6 +132,45 @@ def test_normalize_snapshot_tree_reuses_unchanged_and_rebuilds_only_affected(
         normalize_snapshot_tree(repo, sym_tree)
     with pytest.raises(VerificationError):
         normalize_snapshot_tree(repo, sub_tree)
+
+
+def test_validate_normalized_snapshot_rejects_empty_subtrees(tmp_git_repo: Path) -> None:
+    repo = Repo.open(tmp_git_repo)
+    empty_oid = repo.empty_tree_oid()
+    blob_oid = repo.hash_object_write(b"hello\n")
+
+    # Valid empty root snapshot tree (0 files) is accepted.
+    empty_hex = digest_hex(hash_tree(repo, empty_oid))
+    validate_normalized_snapshot(repo, empty_oid, empty_hex)
+
+    # Valid canonical snapshot tree with non-empty subtree is accepted.
+    sub_tree = repo.mktree([TreeEntry("100644", "blob", blob_oid, b"doc.md")])
+    canon_root = repo.mktree([TreeEntry("040000", "tree", sub_tree, b"docs")])
+    canon_hex = digest_hex(hash_tree(repo, canon_root))
+    validate_normalized_snapshot(repo, canon_root, canon_hex)
+
+    # Direct empty subtree is rejected even though dirhash matches.
+    direct_empty = repo.mktree(
+        [
+            TreeEntry("040000", "tree", sub_tree, b"docs"),
+            TreeEntry("040000", "tree", empty_oid, b"empty_dir"),
+        ]
+    )
+    assert digest_hex(hash_tree(repo, direct_empty)) == canon_hex
+    with pytest.raises(VerificationError, match="empty subtree"):
+        validate_normalized_snapshot(repo, direct_empty, canon_hex)
+
+    # Nested chain of empty subtrees (a/b where b is empty) is also rejected.
+    nested_a = repo.mktree([TreeEntry("040000", "tree", empty_oid, b"b")])
+    nested_empty = repo.mktree(
+        [
+            TreeEntry("040000", "tree", sub_tree, b"docs"),
+            TreeEntry("040000", "tree", nested_a, b"a"),
+        ]
+    )
+    assert digest_hex(hash_tree(repo, nested_empty)) == canon_hex
+    with pytest.raises(VerificationError, match="empty subtree"):
+        validate_normalized_snapshot(repo, nested_empty, canon_hex)
 
 
 def test_admission_four_rules_and_trust_enforcement(
