@@ -69,8 +69,8 @@ def _strip_git_suffix(path: str) -> str:
     return path
 
 
-def _parse_network_url(url: str) -> tuple[str, str, int | None, str]:
-    """Parse network URL (`scheme://...` or SCP `host:path`) into `(scheme, host, port, path)`."""
+def _parse_network_url(url: str) -> tuple[str, int | None, str]:
+    """Parse network URL (`scheme://...` or SCP `host:path`) into `(host, port, path)`."""
     text = url.strip()
     if "://" in text:
         try:
@@ -83,8 +83,8 @@ def _parse_network_url(url: str) -> tuple[str, str, int | None, str]:
         if not host:
             raise ConfigError(f"missing host in URL: {redact_url(url)!r}")
         port = None if raw_port == _DEFAULT_PORTS.get(scheme) else raw_port
-        path = _strip_git_suffix(unquote(parsed.path))
-        return scheme, host, port, path
+        path = _strip_git_suffix(unquote(parsed.path)).lstrip("/")
+        return host, port, path
 
     host_part, path_part = text.split(":", 1)
     host = host_part.rsplit("@", 1)[-1].lower().rstrip(".")
@@ -92,12 +92,12 @@ def _parse_network_url(url: str) -> tuple[str, str, int | None, str]:
         host = host[1:-1].rstrip(".")
     if not host:
         raise ConfigError(f"missing host in URL: {redact_url(url)!r}")
-    path = "/" + _strip_git_suffix(unquote(path_part)).lstrip("/")
-    return "ssh", host, None, path
+    path = _strip_git_suffix(unquote(path_part)).lstrip("/")
+    return host, None, path
 
 
 def _normalize_url_key(url: str) -> str:
-    """Normalize local, `file://`, HTTP(S), and SSH URLs (dropping userinfo/default port)."""
+    """Normalize local, `file://`, HTTP(S), and SSH URLs into a scheme-independent key."""
     text = url.strip()
     if text.startswith("file://"):
         try:
@@ -106,20 +106,11 @@ def _normalize_url_key(url: str) -> str:
             raise ConfigError(f"invalid URL: {redact_url(url)!r}") from exc
         return _strip_git_suffix(str(Path(unquote(parsed.path)).resolve()))
     if "://" in text or ":" in text.split("/", 1)[0]:
-        scheme, host, port, path = _parse_network_url(text)
+        host, port, path = _parse_network_url(text)
         host_fmt = f"[{host}]" if ":" in host else host
         netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
-        return f"{scheme}://{netloc}{path}"
+        return f"net://{netloc}/{path}"
     return _strip_git_suffix(str(Path(text).expanduser().resolve()))
-
-
-def _url_host_path(url: str) -> tuple[str, int | None, str] | None:
-    """Extract scheme-independent `(host, custom_port, normalized_path)` for network URLs."""
-    text = url.strip()
-    if text.startswith("file://") or ("://" not in text and ":" not in text.split("/", 1)[0]):
-        return None
-    _scheme, host, port, path = _parse_network_url(text)
-    return host, port, path.lstrip("/")
 
 
 def _guard_publish_target(repo: Repo, config: Config, target_url: str, branch: str) -> None:
@@ -129,7 +120,6 @@ def _guard_publish_target(repo: Repo, config: Config, target_url: str, branch: s
         raise ConfigError(f"invalid publish branch name: {branch!r}")
 
     target_key = _normalize_url_key(target_url)
-    target_hp = _url_host_path(target_url)
 
     if config.remote is not None:
         enc_urls = (
@@ -137,9 +127,7 @@ def _guard_publish_target(repo: Repo, config: Config, target_url: str, branch: s
             resolve_remote_url(repo, config.remote, push=True),
         )
         enc_keys = {_normalize_url_key(u) for u in enc_urls}
-        enc_hps = {hp for u in enc_urls if (hp := _url_host_path(u)) is not None}
-        same_remote = (target_key in enc_keys) or (target_hp is not None and target_hp in enc_hps)
-        if same_remote and branch == config.remote_branch:
+        if target_key in enc_keys and branch == config.remote_branch:
             raise ConfigError(
                 f"refusing to publish onto encrypted sync branch {branch!r} of "
                 f"{redact_url(target_url)}"
