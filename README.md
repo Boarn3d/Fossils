@@ -104,6 +104,7 @@ git config --local fossils.publishBranch proofs
 ```sh
 pip install -e ".[dev]"
 ruff check src tests
+mypy src
 pytest -m "not live_ots"
 ```
 

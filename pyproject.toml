@@ -12,7 +12,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff"]
+dev = ["pytest", "ruff", "mypy"]
 
 [project.scripts]
 fossils = "fossils.cli:main"
@@ -33,3 +33,6 @@ target-version = "py312"
 [tool.ruff.lint]
 # Only catch real bugs and dead code (Pyflakes + Bugbear), never force stylistic contortions.
 select = ["F", "B"]
+
+[tool.mypy]
+python_version = "3.12"
