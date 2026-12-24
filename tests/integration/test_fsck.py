@@ -360,3 +360,65 @@ def test_fsck_local_and_remote_reject_gset_history_proof_stripping(
     with pytest.raises(VerificationError, match="G-Set violation"):
         run_fsck(repo_a, cfg_a, check_remote=True, offline=True, ots_backend=backend)
 
+
+def test_fsck_publish_rejects_tampered_or_executable_root_docs_while_publish_upgrades(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """fsck --publish enforces canonical README.md/VERIFY.md content and mode 100644; publish refreshes them."""
+    backend = FakeOtsBackend(block_height=876000, confirmed=True)
+    dev = _init_repo(tmp_path / "dev")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        publish_remote=bare_git_repo,
+        publish_branch="proofs",
+    )
+    c1 = _commit(dev, "doc.md", b"v1\n", "c1")
+    _admit(dev, c1, ssh_ed25519_key, backend, block_height=876001)
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+    publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
+
+    pub_repo = Repo.open_bare(bare_git_repo)
+    clean_head = pub_repo.resolve_ref("refs/heads/proofs")
+    assert clean_head is not None
+    clean_entries = {e.path: e for e in pub_repo.ls_tree(clean_head)}
+
+    def _replace_doc(name: bytes, *, mode: str = "100644", content: bytes | None = None) -> None:
+        cur = pub_repo.resolve_ref("refs/heads/proofs")
+        assert cur is not None
+        entries = dict(clean_entries)
+        oid = pub_repo.hash_object_write(content) if content is not None else entries[name].oid
+        entries[name] = TreeEntry(mode, "blob", oid, name)
+        commit = pub_repo.commit_tree(pub_repo.mktree(list(entries.values())), [cur], "tamper doc")
+        pub_repo.update_refs_atomic([("refs/heads/proofs", commit, cur)])
+
+    # 1. Tampered content on README.md or VERIFY.md fails fsck --publish.
+    for doc_name in (b"README.md", b"VERIFY.md"):
+        _replace_doc(doc_name, content=b"tampered content\n")
+        with pytest.raises(
+            VerificationError, match=f"unexpected content in public branch {doc_name.decode()}"
+        ):
+            run_fsck(repo, cfg, check_publish=True, offline=True, ots_backend=backend)
+
+    # 2. Mode 100755 on README.md or VERIFY.md (even with canonical content) fails fsck --publish.
+    for doc_name in (b"README.md", b"VERIFY.md"):
+        _replace_doc(doc_name, mode="100755")
+        with pytest.raises(
+            VerificationError,
+            match=rf"expected regular file {doc_name.decode()} \(mode 100644\)",
+        ):
+            run_fsck(repo, cfg, check_publish=True, offline=True, ots_backend=backend)
+
+    # 3. publish_proofs still tolerates outdated/executable templates and restores canonical 100644 docs.
+    _replace_doc(b"README.md", mode="100755", content=b"# Older template\n")
+    res = publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
+    assert res.nothing_to_publish is False
+    report = run_fsck(repo, cfg, check_publish=True, ots_backend=backend)
+    assert report.publish is not None
+    assert report.publish.proof_count == 1
+
+

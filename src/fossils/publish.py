@@ -194,6 +194,8 @@ def _select_and_verify_proofs(
 def _parse_public_tip(
     pub_repo: Repo,
     commit_oid: str,
+    *,
+    verify_docs: bool = False,
 ) -> tuple[str, dict[tuple[str, str], str], dict[tuple[str, str], ProofMaterials]]:
     """Validate ONLY the tip tree of a public proof branch in batched Git calls."""
     root_tree = pub_repo.resolve_ref(f"{commit_oid}^{{tree}}")
@@ -206,10 +208,25 @@ def _parse_public_tip(
             "target branch tip does not match Fossils public branch layout "
             f"(expected README.md, VERIFY.md, proofs/; got {sorted(root)!r})"
         )
-    for doc_name in (b"README.md", b"VERIFY.md"):
+    allowed_modes = {"100644"} if verify_docs else {"100644", "100755"}
+    for doc_name, expected_text in (
+        (b"README.md", PUBLISH_README_MD),
+        (b"VERIFY.md", VERIFY_MD),
+    ):
         doc = root[doc_name]
-        if doc.obj_type != "blob" or doc.mode not in {"100644", "100755"}:
-            raise VerificationError(f"expected regular file {doc_name!r} in public branch root")
+        if doc.obj_type != "blob" or doc.mode not in allowed_modes:
+            raise VerificationError(
+                f"expected regular file {doc_name.decode()} (mode 100644) in public branch root"
+                if verify_docs
+                else f"expected regular file {doc_name!r} in public branch root"
+            )
+        if verify_docs:
+            expected_oid = pub_repo.hash_object_write(expected_text.encode("utf-8"))
+            if doc.oid != expected_oid:
+                raise VerificationError(
+                    f"unexpected content in public branch {doc_name.decode()} "
+                    "(run `fossils publish --all` to refresh templates)"
+                )
     if root[b"proofs"].mode != "040000" or root[b"proofs"].obj_type != "tree":
         raise VerificationError("expected proofs/ directory in public branch root")
 
@@ -396,7 +413,7 @@ def audit_public_branch(
         if fetched_head is None:
             raise ConflictError(f"remote public branch {target_branch!r} vanished during fetch")
         pub_repo.fsck_full()
-        _, _, remote_proofs = _parse_public_tip(pub_repo, fetched_head)
+        _, _, remote_proofs = _parse_public_tip(pub_repo, fetched_head, verify_docs=True)
         if remote_proofs:
             trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
             for (m_hex, pid), materials in sorted(remote_proofs.items()):
