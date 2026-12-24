@@ -544,7 +544,18 @@ def validate_normalized_snapshot(
     snap_tree_oid: str,
     expected_hex: str,
 ) -> None:
-    """Validate that a snapshot tree contains only `100644` blobs matching `expected_hex`."""
+    """Validate that a snapshot tree contains only canonical `100644` blobs and non-empty `040000` subtrees matching `expected_hex`."""
+    empty_oid = repo.empty_tree_oid()
+    for entry in repo.ls_tree_recursive_with_trees(snap_tree_oid):
+        if entry.obj_type == "tree":
+            if entry.mode != "040000":
+                raise VerificationError(
+                    f"unsupported tree mode in snapshot ({entry.mode}): {entry.path!r}"
+                )
+            if entry.oid == empty_oid:
+                raise VerificationError(
+                    f"empty subtree not allowed in normalized snapshot: {entry.path!r}"
+                )
     raw_digest = hash_tree(
         repo,
         snap_tree_oid,
