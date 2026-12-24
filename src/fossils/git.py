@@ -709,7 +709,9 @@ class WorkRepo(Repo):
 
     def is_worktree_clean(self) -> bool:
         """Return True if the working tree and index have no uncommitted changes."""
-        return self._git(["status", "--porcelain", "-z"]).stdout == b""
+        return (
+            self._git(["status", "--porcelain", "-z", "--untracked-files=normal"]).stdout == b""
+        )
 
     def current_branch_ref(self) -> str | None:
         """Return the full symbolic ref of `HEAD` (e.g. `refs/heads/main`), or None if detached."""
@@ -728,14 +730,44 @@ class WorkRepo(Repo):
         if proc.returncode != 0:
             stderr = redact_url(proc.stderr.decode("utf-8", errors="replace").strip())
             raise ConflictError(f"failed to check out {branch!r}: {stderr}")
+        expected_ref = f"refs/heads/{branch}"
+        if (
+            self.current_branch_ref() != expected_ref
+            or self.resolve_commit("HEAD") != target_oid
+            or self.resolve_commit(expected_ref) != target_oid
+        ):
+            raise ConflictError(
+                f"checkout of {branch!r} did not land cleanly on target commit {target_oid}"
+            )
 
     def merge_ff_only(self, target_oid: str) -> None:
         """Fast-forward the current checked-out branch without overwriting ignored files."""
         _validate_oid(target_oid, "merge target")
-        proc = self._git(["merge", "--ff-only", "--no-overwrite-ignore", target_oid], check=False)
+        proc = self._git(
+            [
+                "-c",
+                "merge.ff=only",
+                "merge",
+                "--ff-only",
+                "--no-squash",
+                "--commit",
+                "--no-overwrite-ignore",
+                target_oid,
+            ],
+            check=False,
+        )
         if proc.returncode != 0:
             stderr = proc.stderr.decode("utf-8", errors="replace").strip()
             raise ConflictError(f"fast-forward merge failed: {redact_url(stderr)}")
+        head_ref = self.current_branch_ref()
+        if (
+            self.resolve_commit("HEAD") != target_oid
+            or (head_ref is not None and self.resolve_commit(head_ref) != target_oid)
+            or not self.is_worktree_clean()
+        ):
+            raise ConflictError(
+                f"fast-forward merge did not cleanly advance HEAD to {target_oid}"
+            )
 
     # -- Bundle operations --
 

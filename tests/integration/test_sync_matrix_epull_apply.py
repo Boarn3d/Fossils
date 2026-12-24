@@ -302,3 +302,74 @@ def test_e12_e13_e14_e15_e16_e17_e18_e19_records_degradation_strict_precedence_a
         epull(Repo.open(b_corrupt), Config.from_repo(Repo.open(b_corrupt)), strict=True, ots_backend=backend_ok)
     assert exc_e16.value.exit_code == 3
     assert c1 is not None
+
+
+@pytest.mark.parametrize(
+    ("config_key", "config_val"),
+    [
+        ("branch.main.mergeOptions", "--squash"),
+        ("branch.main.mergeOptions", "--no-commit"),
+        ("merge.ff", "false"),
+    ],
+    ids=["host_mergeOptions_squash", "host_mergeOptions_no_commit", "host_merge_ff_false"],
+)
+def test_epull_fast_forward_resists_host_git_merge_config_and_verifies_head(
+    config_key: str,
+    config_val: str,
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    """Host Git merge config (e.g. branch.main.mergeOptions=--squash) must not cause false fast_forwarded."""
+    _, identity = age_keypair
+    dev_a = init_repo(tmp_path / "a")
+    write_config(dev_a, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[identity])
+    commit_file(dev_a, "doc.md", b"v1\n", "v1")
+    ra = Repo.open(dev_a)
+    epush(ra, Config.from_repo(ra))
+
+    dev_b = init_repo(tmp_path / "b")
+    write_config(dev_b, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[identity])
+    rb = Repo.open(dev_b)
+    epull(rb, Config.from_repo(rb), strict=True)
+
+    # Poison B's repo-local Git config and push v2 from A
+    git(dev_b, "config", config_key, config_val)
+    c2 = commit_file(dev_a, "doc.md", b"v2\n", "v2")
+    epush(ra, Config.from_repo(ra))
+
+    res = epull(rb, Config.from_repo(rb), strict=True)
+    assert res.work_status == "fast_forwarded"
+    assert rb.resolve_commit("HEAD") == c2
+    assert rb.resolve_commit("refs/heads/main") == c2
+    assert rb.is_worktree_clean()
+    assert (dev_b / "doc.md").read_bytes() == b"v2\n"
+
+    # Follow-up strict pull and push both succeed cleanly
+    assert epull(rb, Config.from_repo(rb), strict=True).work_status == "synced"
+    commit_file(dev_b, "doc.md", b"v3-from-b\n", "v3")
+    assert epush(rb, Config.from_repo(rb)).mode == "delta"
+
+
+def test_epull_dirty_check_resists_host_show_untracked_files_no(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    """Host `status.showUntrackedFiles=no` must not hide untracked files from dirty-worktree protection."""
+    _, identity = age_keypair
+    dev_a = init_repo(tmp_path / "a")
+    write_config(dev_a, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[identity])
+    commit_file(dev_a, "doc.md", b"v1\n", "v1")
+    epush(Repo.open(dev_a), Config.from_repo(Repo.open(dev_a)))
+
+    dev_b = init_repo(tmp_path / "b")
+    git(dev_b, "config", "status.showUntrackedFiles", "no")
+    (dev_b / "unsaved.txt").write_bytes(b"keep\n")
+    write_config(dev_b, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[identity])
+    rb = Repo.open(dev_b)
+    with pytest.raises(ConflictError, match="dirty_skipped") as exc:
+        epull(rb, Config.from_repo(rb), strict=True)
+    assert exc.value.exit_code == 4
+    assert rb.resolve_ref("refs/heads/main") is None
+    assert (dev_b / "unsaved.txt").read_bytes() == b"keep\n"
