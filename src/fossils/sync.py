@@ -488,11 +488,12 @@ def _epush_locked(
 
     records_untouched = False
     local_records: str | None
+    created_records_root: str | None = None
     prev_layout: _OuterLayout | None = None
     if outer_head is None:
         if delta:
             raise ConfigError("cannot run --delta on an empty remote branch; run epush --full")
-        local_records = ensure_records_root(repo)
+        local_records = repo.resolve_ref(RECORDS_REF)
         mode = "full"
         outer_repo = cache.open(object_format=remote_fmt)
     else:
@@ -583,71 +584,79 @@ def _epush_locked(
 
     stage_parent = repo.common_dir / "fossils"
     stage_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".tmp-epush-", dir=stage_parent) as tmpdir:
+    try:
+        with tempfile.TemporaryDirectory(prefix=".tmp-epush-", dir=stage_parent) as tmpdir:
+            if mode == "full":
+                pkg_name = "base.age"
+                pkg_display = "base.age"
+                reject_git_lfs_pointers(repo, [work_ref])
+                if local_records is None:
+                    local_records = ensure_records_root(repo)
+                    created_records_root = local_records
+                validate_records_history(repo, local_records)
+                bundle_args = [work_ref, RECORDS_REF]
+                expected_heads = {(local_work, work_ref), (local_records, RECORDS_REF)}
+            else:
+                assert prev_layout is not None and remote_work is not None and remote_records is not None
+                pkg_name = f"{len(prev_layout.deltas) + 1:06d}.age"
+                pkg_display = f"delta/{pkg_name}"
+                bundle_args = []
+                expected_heads = set()
+                if push_work:
+                    reject_git_lfs_pointers(repo, [work_ref, f"^{remote_work}"])
+                    bundle_args.extend([work_ref, f"^{remote_work}"])
+                    expected_heads.add((local_work, work_ref))
+                if push_records:
+                    assert local_records is not None
+                    validate_records_history(repo, local_records, since_commit=remote_records)
+                    bundle_args.extend([RECORDS_REF, f"^{remote_records}"])
+                    expected_heads.add((local_records, RECORDS_REF))
+
+            pkg_path = _create_verified_encrypted_bundle(
+                repo,
+                bundle_args,
+                expected_heads,
+                Path(tmpdir),
+                pkg_name,
+                recipients=config.age_recipients,
+                identities=identity_paths,
+                chunk_size_bytes=eff_chunk_bytes,
+                age_bin=config.age_bin,
+                verify_standalone=(mode == "full"),
+            )
+            new_entry = _store_encrypted_entry(outer_repo, pkg_path)
+
         if mode == "full":
-            assert local_records is not None
-            pkg_name = "base.age"
-            pkg_display = "base.age"
-            reject_git_lfs_pointers(repo, [work_ref])
-            validate_records_history(repo, local_records)
-            bundle_args = [work_ref, RECORDS_REF]
-            expected_heads = {(local_work, work_ref), (local_records, RECORDS_REF)}
+            new_outer_tree = outer_repo.mktree([new_entry])
         else:
-            assert prev_layout is not None and remote_work is not None and remote_records is not None
-            pkg_name = f"{len(prev_layout.deltas) + 1:06d}.age"
-            pkg_display = f"delta/{pkg_name}"
-            bundle_args = []
-            expected_heads = set()
-            if push_work:
-                reject_git_lfs_pointers(repo, [work_ref, f"^{remote_work}"])
-                bundle_args.extend([work_ref, f"^{remote_work}"])
-                expected_heads.add((local_work, work_ref))
-            if push_records:
-                assert local_records is not None
-                validate_records_history(repo, local_records, since_commit=remote_records)
-                bundle_args.extend([RECORDS_REF, f"^{remote_records}"])
-                expected_heads.add((local_records, RECORDS_REF))
+            assert prev_layout is not None
+            new_delta_tree = outer_repo.mktree([*prev_layout.deltas, new_entry])
+            new_outer_tree = outer_repo.mktree(
+                [prev_layout.base, TreeEntry("040000", "tree", new_delta_tree, b"delta")]
+            )
 
-        pkg_path = _create_verified_encrypted_bundle(
-            repo,
-            bundle_args,
-            expected_heads,
-            Path(tmpdir),
-            pkg_name,
-            recipients=config.age_recipients,
-            identities=identity_paths,
-            chunk_size_bytes=eff_chunk_bytes,
-            age_bin=config.age_bin,
-            verify_standalone=(mode == "full"),
+        checked = _parse_outer_layout(outer_repo, new_outer_tree)
+        if mode == "full":
+            if checked.base.oid != new_entry.oid:
+                raise FossilsError("generated outer tree missing expected base.age object")
+        elif not checked.deltas or checked.deltas[-1] != new_entry:
+            raise FossilsError(f"generated outer tree missing expected {pkg_display} object")
+
+        parents = [outer_head] if outer_head is not None else []
+        new_outer_oid = outer_repo.commit_tree(
+            new_outer_tree, parents, f"fossils: sync ({mode}) {pkg_display}"
         )
-        new_entry = _store_encrypted_entry(outer_repo, pkg_path)
-
-    if mode == "full":
-        new_outer_tree = outer_repo.mktree([new_entry])
-    else:
-        assert prev_layout is not None
-        new_delta_tree = outer_repo.mktree([*prev_layout.deltas, new_entry])
-        new_outer_tree = outer_repo.mktree(
-            [prev_layout.base, TreeEntry("040000", "tree", new_delta_tree, b"delta")]
+        outer_repo.push_ref(
+            remote_url,
+            f"{new_outer_oid}:refs/heads/{remote_branch}",
+            lease=(f"refs/heads/{remote_branch}", outer_head),
+            context="encrypted remote",
         )
-
-    checked = _parse_outer_layout(outer_repo, new_outer_tree)
-    if mode == "full":
-        if checked.base.oid != new_entry.oid:
-            raise FossilsError("generated outer tree missing expected base.age object")
-    elif not checked.deltas or checked.deltas[-1] != new_entry:
-        raise FossilsError(f"generated outer tree missing expected {pkg_display} object")
-
-    parents = [outer_head] if outer_head is not None else []
-    new_outer_oid = outer_repo.commit_tree(
-        new_outer_tree, parents, f"fossils: sync ({mode}) {pkg_display}"
-    )
-    outer_repo.push_ref(
-        remote_url,
-        f"{new_outer_oid}:refs/heads/{remote_branch}",
-        lease=(f"refs/heads/{remote_branch}", outer_head),
-        context="encrypted remote",
-    )
+    except BaseException:
+        if created_records_root is not None:
+            with contextlib.suppress(FossilsError):
+                repo.update_refs_atomic([(RECORDS_REF, None, created_records_root)])
+        raise
 
     new_remote_records = local_records if push_records else remote_records
     assert new_remote_records is not None

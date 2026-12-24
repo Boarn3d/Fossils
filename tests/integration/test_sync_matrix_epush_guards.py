@@ -346,7 +346,7 @@ def test_a15_lfs_pointer_rejected_on_full_and_delta(
     age_keypair: tuple[str, Path],
 ) -> None:
     _, identity = age_keypair
-    # Full push with LFS pointer
+    # Full push with LFS pointer on empty remote must NOT create local refs/fossils/records!
     dev_full = init_repo(tmp_path / "dev_full")
     commit_file(dev_full, "big.bin", _LFS_POINTER, "lfs")
     write_config(
@@ -356,10 +356,12 @@ def test_a15_lfs_pointer_rejected_on_full_and_delta(
         remote_branch="full-lfs",
         age_identities=[identity],
     )
+    repo_full = Repo.open(dev_full)
     with pytest.raises(VerificationError, match="Git LFS") as exc_f:
-        epush(Repo.open(dev_full), Config.from_repo(Repo.open(dev_full)))
+        epush(repo_full, Config.from_repo(repo_full))
     assert exc_f.value.exit_code == 3
     assert git(bare_git_repo, "for-each-ref") == ""
+    assert repo_full.resolve_ref(RECORDS_REF) is None
 
     # Delta push introducing LFS pointer
     dev_delta = init_repo(tmp_path / "dev_delta")
