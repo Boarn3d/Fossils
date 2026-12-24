@@ -22,6 +22,15 @@ _INFO_BTC_RE = re.compile(r"(?m)^[^\n']*verify BitcoinBlockHeaderAttestation\((\
 _VERIFY_BTC_RE = re.compile(r"(?m)^Success!\s+Bitcoin block (\d+) attests existence\b")
 
 
+def _validate_ots_header(ots_bytes: bytes) -> None:
+    if not ots_bytes:
+        raise VerificationError("empty OTS proof")
+    if len(ots_bytes) < len(_OTS_V1_SHA256_PREFIX) + 32 or not ots_bytes.startswith(
+        _OTS_V1_SHA256_PREFIX
+    ):
+        raise VerificationError("OTS proof must use v1 SHA-256 header")
+
+
 @dataclass(frozen=True)
 class OtsResult:
     """Verified OpenTimestamps attestation metadata."""
@@ -86,12 +95,7 @@ class CliOtsBackend:
         expected_signed_sha256: bytes | None = None,
     ) -> OtsResult:
         """Offline-parse `.ots` via official `ots info` and return earliest Bitcoin height."""
-        if not ots_bytes:
-            raise VerificationError("empty OTS proof")
-        if len(ots_bytes) < len(_OTS_V1_SHA256_PREFIX) + 32 or not ots_bytes.startswith(
-            _OTS_V1_SHA256_PREFIX
-        ):
-            raise VerificationError("OTS proof must use v1 SHA-256 header")
+        _validate_ots_header(ots_bytes)
 
         with tempfile.TemporaryDirectory(prefix="fossils-ots-info-") as tmpdir:
             tmp_path = Path(tmpdir)
@@ -150,12 +154,7 @@ class CliOtsBackend:
             return copy_path.read_bytes()
 
     def verify_strict(self, signed_bytes: bytes, ots_bytes: bytes) -> OtsResult:
-        if not ots_bytes:
-            raise VerificationError("empty OTS proof")
-        if len(ots_bytes) < len(_OTS_V1_SHA256_PREFIX) + 32 or not ots_bytes.startswith(
-            _OTS_V1_SHA256_PREFIX
-        ):
-            raise VerificationError("OTS proof must use v1 SHA-256 header")
+        _validate_ots_header(ots_bytes)
 
         with tempfile.TemporaryDirectory(prefix="fossils-ots-verify-") as tmpdir:
             tmp_path = Path(tmpdir)

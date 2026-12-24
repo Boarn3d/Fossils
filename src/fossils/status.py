@@ -22,7 +22,6 @@ class ToolStatus:
     """Availability and version summary for an external CLI dependency."""
 
     name: str
-    binary: str
     available: bool
     version: str | None = None
     error: str | None = None
@@ -65,7 +64,7 @@ def _first_line(*streams: bytes) -> str | None:
 def _probe_tool(name: str, binary: str, version_args: tuple[str, ...]) -> ToolStatus:
     resolved = shutil.which(binary)
     if resolved is None:
-        return ToolStatus(name=name, binary=binary, available=False, error="not found")
+        return ToolStatus(name=name, available=False, error="not found")
     # OpenSSH reports its version through `ssh -V` rather than `ssh-keygen -V`.
     probe_bin = resolved
     if name == "ssh-keygen":
@@ -80,16 +79,16 @@ def _probe_tool(name: str, binary: str, version_args: tuple[str, ...]) -> ToolSt
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return ToolStatus(name=name, binary=binary, available=False, error="timeout")
+        return ToolStatus(name=name, available=False, error="timeout")
     except OSError as exc:
-        return ToolStatus(name=name, binary=binary, available=False, error=str(exc))
+        return ToolStatus(name=name, available=False, error=str(exc))
 
     line = _first_line(proc.stdout, proc.stderr)
     if proc.returncode != 0:
         if name == "ssh-keygen":
-            return ToolStatus(name=name, binary=binary, available=True, version="installed")
-        return ToolStatus(name=name, binary=binary, available=False, error=line or f"exit {proc.returncode}")
-    return ToolStatus(name=name, binary=binary, available=True, version=line or "ok")
+            return ToolStatus(name=name, available=True, version="installed")
+        return ToolStatus(name=name, available=False, error=line or f"exit {proc.returncode}")
+    return ToolStatus(name=name, available=True, version=line or "ok")
 
 
 def _probe_tools(*, age_bin: str = "age", ots_bin: str = "ots") -> tuple[ToolStatus, ...]:

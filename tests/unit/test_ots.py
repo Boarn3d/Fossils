@@ -95,9 +95,22 @@ def test_cli_ots_backend_inspect_structure_via_ots_info(monkeypatch: pytest.Monk
     with pytest.raises(VerificationError, match="ots info failed"):
         backend.inspect_structure(fake_ots, expected_signed_sha256=expected_sha256)
 
-    # Empty bytes rejected without running subprocess.
+    # Empty bytes and truncated (<65-byte) receipts rejected without running subprocess.
+    def _forbid_run(*_a: object, **_k: object) -> subprocess.CompletedProcess[bytes]:
+        raise AssertionError("ots subprocess should not be invoked")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_run)
     with pytest.raises(VerificationError, match="empty OTS proof"):
         backend.inspect_structure(b"")
+    with pytest.raises(VerificationError, match="empty OTS proof"):
+        backend.verify_strict(signed, b"")
+
+    truncated_ots = OTS_HEADER_MAGIC + b"\x01" + bytes([OTS_OP_SHA256]) + (b"\x00" * 31)
+    assert len(truncated_ots) == 64
+    with pytest.raises(VerificationError, match="v1 SHA-256 header"):
+        backend.inspect_structure(truncated_ots, expected_signed_sha256=expected_sha256)
+    with pytest.raises(VerificationError, match="v1 SHA-256 header"):
+        backend.verify_strict(signed, truncated_ots)
 
 
 def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.MonkeyPatch) -> None:

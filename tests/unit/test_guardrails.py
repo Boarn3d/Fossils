@@ -72,9 +72,24 @@ def test_layer_isolation_boundaries() -> None:
     assert "age" not in _local_imports("records")
     assert "stamp" not in _local_imports("records")
 
-    _, sync_text, _ = modules["sync"]
+    _, sync_text, sync_tree = modules["sync"]
     assert "fossils/pending" not in sync_text
     assert "refs/fossils/pending" not in sync_text
+    for node in ast.walk(sync_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "ots" not in alias.name.split("."), (
+                    f"forbidden import in sync.py: {alias.name}"
+                )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert "ots" not in mod.split("."), f"forbidden from-import in sync.py: {mod}"
+            for alias in node.names:
+                assert "ots" not in alias.name.lower(), (
+                    f"forbidden OTS symbol import in sync.py: {alias.name}"
+                )
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            assert node.value != "pending"
 
 
 def test_no_orphan_public_production_functions() -> None:
