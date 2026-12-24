@@ -127,6 +127,51 @@ def _read_pending_dir(req_dir: Path) -> tuple[dict[str, str], ProofMaterials]:
     )
 
 
+def _cleanup_pending_tombstones(repo: Repo) -> None:
+    """Remove leftover dot-prefixed temporary/tombstone directories under pending root."""
+    root = _pending_root(repo)
+    if not root.is_dir():
+        return
+    for child in root.iterdir():
+        if child.name.startswith(".") and child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Atomically replace `path` with `data` via a sibling temp file, fsync, and rename."""
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{path.name}.tmp-",
+            dir=path.parent,
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+
+
+def _remove_pending_dir(req_dir: Path) -> None:
+    """Atomically hide `req_dir` under a dot-prefixed tombstone, then delete the tree."""
+    tombstone = req_dir.parent / f".removing-{req_dir.name}-{secrets.token_hex(6)}"
+    try:
+        os.rename(req_dir, tombstone)
+    except FileNotFoundError:
+        return
+    try:
+        shutil.rmtree(tombstone)
+    except FileNotFoundError:
+        return
+
+
 def _advance_pending_item(
     repo: Repo,
     req_dir: Path,
@@ -150,18 +195,29 @@ def _advance_pending_item(
         return None, pending_hex, "anchored commit missing"
 
     try:
-        upgraded_ots, _ = backend.upgrade(materials.signed_ots)
+        upgraded_ots, changed = backend.upgrade(materials.signed_ots)
         candidate = ProofMaterials(
             digest_h1=materials.digest_h1,
             author_pub=materials.author_pub,
             work_sig=materials.work_sig,
             signed_ots=upgraded_ots,
         )
-        # Offline structure precheck: pending receipts fail fast without contacting bitcoind.
-        backend.inspect_structure(
-            candidate.signed_ots,
-            expected_signed_sha256=hashlib.sha256(candidate.signed_bytes).digest(),
-        )
+        # Offline structure precheck: validate before persisting and fail fast on pending receipts.
+        pending_exc: PendingOtsError | None = None
+        try:
+            backend.inspect_structure(
+                candidate.signed_ots,
+                expected_signed_sha256=hashlib.sha256(candidate.signed_bytes).digest(),
+            )
+        except PendingOtsError as exc:
+            pending_exc = exc
+
+        if changed:
+            _write_bytes_atomic(req_dir / "signed.ots", upgraded_ots)
+
+        if pending_exc is not None:
+            raise pending_exc
+
         h_hex, proof_id, block_height = verify_proof_materials(
             candidate,
             trusted_fps=trusted_fps,
@@ -180,14 +236,15 @@ def _advance_pending_item(
         return None, pending_hex, None
     except ConflictError:
         raise
-    except (VerificationError, FossilsError) as exc:
+    except (VerificationError, FossilsError, OSError) as exc:
         return None, pending_hex, str(exc)
 
-    ref_oid = resolve_ref(repo, pending_ref)
-    if ref_oid is not None:
-        with contextlib.suppress(FossilsError):
-            update_refs_atomic(repo, [(pending_ref, None, ref_oid)])
-    shutil.rmtree(req_dir, ignore_errors=True)
+    _remove_pending_dir(req_dir)
+    if not req_dir.exists():
+        ref_oid = resolve_ref(repo, pending_ref)
+        if ref_oid is not None:
+            with contextlib.suppress(FossilsError):
+                update_refs_atomic(repo, [(pending_ref, None, ref_oid)])
     return admitted_entry, pending_hex, None
 
 
@@ -219,6 +276,8 @@ def _stamp_locked(
     ots_backend: OtsBackend | None,
 ) -> StampReport:
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(config.ots_bin)
+
+    _cleanup_pending_tombstones(repo)
 
     admitted: list[tuple[str, str, int]] = []
     pending_remaining: list[str] = []

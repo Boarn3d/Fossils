@@ -7,7 +7,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import FakeOtsBackend, admit_proof_for_test, make_fake_ots_proof
+from conftest import (
+    FakeOtsBackend,
+    admit_proof_for_test,
+    make_fake_ots_proof,
+    make_pending_ots_proof,
+)
 
 from fossils.dirhash import digest_hex, format_h1, hash_tree
 from fossils.git import (
@@ -611,3 +616,245 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     )
     with pytest.raises(VerificationError, match="too deep"):
         normalize_snapshot_tree(repo, c1)
+
+
+def test_stamp_persists_partial_ots_upgrade_on_pending_error(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Partial calendar upgrades that still raise PendingOtsError must persist to signed.ots."""
+    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    _commit_files(tmp_git_repo, {"doc.md": b"partial upgrade\n"})
+    repo = find_repo(tmp_git_repo)
+    cfg = load_config(repo)
+
+    class _PartialUpgradeBackend(FakeOtsBackend):
+        def __init__(self) -> None:
+            super().__init__(confirmed=False)
+            self.partial_bytes: bytes | None = None
+
+        def upgrade(self, ots_bytes: bytes) -> tuple[bytes, bool]:
+            signed_bytes = self._pending_to_signed.get(ots_bytes)
+            if signed_bytes is None:
+                return ots_bytes, False
+            upgraded = make_pending_ots_proof(
+                signed_bytes,
+                calendar_url="https://bob.btc.calendar.opentimestamps.org",
+            )
+            self.partial_bytes = upgraded
+            return upgraded, upgraded != ots_bytes
+
+    backend = _PartialUpgradeBackend()
+    rep1 = stamp(repo, cfg, ots_backend=backend)
+    req_id = rep1.created_request_id
+    assert req_id is not None
+    signed_ots_path = repo.common_dir / "fossils" / "pending" / req_id / "signed.ots"
+    original_bytes = signed_ots_path.read_bytes()
+
+    rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert rep2.admitted == ()
+    assert rep2.upgrade_errors == ()
+    assert rep2.pending_remaining == (req_id,)
+    assert backend.partial_bytes is not None
+    assert backend.partial_bytes != original_bytes
+    assert signed_ots_path.read_bytes() == backend.partial_bytes
+
+
+def test_stamp_persists_upgraded_ots_on_offline_bitcoind_and_conflict(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upgraded signed.ots must persist when bitcoind is offline or admission hits ConflictError."""
+    from fossils import git as git_mod
+    from fossils import stamp as stamp_mod
+
+    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    _commit_files(tmp_git_repo, {"doc.md": b"offline bitcoind\n"})
+    repo = find_repo(tmp_git_repo)
+    cfg = load_config(repo)
+
+    backend = FakeOtsBackend(block_height=808000, confirmed=False)
+    rep1 = stamp(repo, cfg, ots_backend=backend)
+    req_id = rep1.created_request_id
+    assert req_id is not None
+    signed_ots_path = repo.common_dir / "fossils" / "pending" / req_id / "signed.ots"
+    original_bytes = signed_ots_path.read_bytes()
+
+    # 1. Calendar returns confirmed receipt, but bitcoind is offline during verify_strict.
+    backend.confirmed = True
+    backend.no_bitcoin_node = True
+    rep_offline = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert rep_offline.admitted == ()
+    assert rep_offline.pending_remaining == (req_id,)
+    assert len(rep_offline.upgrade_errors) == 1
+    persisted_bytes = signed_ots_path.read_bytes()
+    assert persisted_bytes != original_bytes
+    assert backend.inspect_structure(persisted_bytes).block_height == 808000
+
+    # 2. On a later run when bitcoind is back online and upgrade is a no-op (calendar not needed),
+    # admission succeeds using the persisted receipt.
+    backend.no_bitcoin_node = False
+    monkeypatch.setattr(
+        stamp_mod,
+        "commit_admitted_proof",
+        lambda *_a, **_k: (_ for _ in ()).throw(git_mod.ConflictError("CAS conflict")),
+    )
+    with pytest.raises(git_mod.ConflictError):
+        stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert signed_ots_path.read_bytes() == persisted_bytes
+
+    monkeypatch.undo()
+    rep_admitted = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert len(rep_admitted.admitted) == 1
+    assert rep_admitted.admitted[0][2] == 808000
+    assert rep_admitted.pending_remaining == ()
+
+
+def test_stamp_rejects_corrupt_or_mismatched_ots_upgrade_without_overwriting(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Corrupt or wrong-digest bytes from backend.upgrade must never overwrite signed.ots."""
+    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    _commit_files(tmp_git_repo, {"doc.md": b"corrupt upgrade\n"})
+    repo = find_repo(tmp_git_repo)
+    cfg = load_config(repo)
+
+    class _BadUpgradeBackend(FakeOtsBackend):
+        def __init__(self) -> None:
+            super().__init__(confirmed=False)
+            self.bad_payload: bytes | None = None
+
+        def upgrade(self, ots_bytes: bytes) -> tuple[bytes, bool]:
+            if self.bad_payload is not None:
+                return self.bad_payload, True
+            return super().upgrade(ots_bytes)
+
+    backend = _BadUpgradeBackend()
+    rep1 = stamp(repo, cfg, ots_backend=backend)
+    req_id = rep1.created_request_id
+    assert req_id is not None
+    signed_ots_path = repo.common_dir / "fossils" / "pending" / req_id / "signed.ots"
+    original_bytes = signed_ots_path.read_bytes()
+
+    # Case 1: Empty / corrupt OTS bytes.
+    for bad_bytes in (b"", b"not-an-ots-file"):
+        backend.bad_payload = bad_bytes
+        rep_bad = stamp(repo, cfg, update_only=True, ots_backend=backend)
+        assert rep_bad.admitted == ()
+        assert rep_bad.pending_remaining == (req_id,)
+        assert len(rep_bad.upgrade_errors) == 1
+        assert signed_ots_path.read_bytes() == original_bytes
+
+    # Case 2: Valid OTS structure for a different payload (root digest mismatch).
+    backend.bad_payload = make_fake_ots_proof(b"wrong-signed-bytes", block_height=809000)
+    rep_mismatch = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert rep_mismatch.admitted == ()
+    assert rep_mismatch.pending_remaining == (req_id,)
+    assert len(rep_mismatch.upgrade_errors) == 1
+    assert signed_ots_path.read_bytes() == original_bytes
+
+
+def test_stamp_removes_pending_dir_before_deleting_ref_and_preserves_ref_on_oserror(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pending directory must be removed before deleting anchor ref; OSError keeps ref intact."""
+    import os
+    import shutil
+
+    from fossils import stamp as stamp_mod
+
+    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    _commit_files(tmp_git_repo, {"doc.md": b"cleanup ordering\n"})
+    repo = find_repo(tmp_git_repo)
+    cfg = load_config(repo)
+
+    backend = FakeOtsBackend(block_height=810000, confirmed=False)
+    rep1 = stamp(repo, cfg, ots_backend=backend)
+    req_id = rep1.created_request_id
+    assert req_id is not None
+    pending_ref = f"{PENDING_REF_PREFIX}{req_id}"
+    req_dir = repo.common_dir / "fossils" / "pending" / req_id
+
+    # 1. OSError during os.rename leaves both req_dir and pending_ref intact.
+    backend.confirmed = True
+    orig_rename = os.rename
+
+    def _fail_rename(src, dst):
+        if Path(src) == req_dir:
+            raise OSError("simulated rename failure")
+        return orig_rename(src, dst)
+
+    monkeypatch.setattr(stamp_mod.os, "rename", _fail_rename)
+    with pytest.raises(OSError, match="simulated rename failure"):
+        stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert req_dir.is_dir()
+    assert resolve_ref(repo, pending_ref) is not None
+    monkeypatch.undo()
+
+    # 2. OSError during shutil.rmtree leaves pending_ref intact and hides req_dir as a tombstone;
+    # the next locked stamp run cleans up the leftover tombstone directory.
+    orig_rmtree = shutil.rmtree
+
+    def _fail_tombstone_rmtree(path, *args, **kwargs):
+        if Path(path).name.startswith(".removing-"):
+            raise OSError("simulated rmtree failure")
+        return orig_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(stamp_mod.shutil, "rmtree", _fail_tombstone_rmtree)
+    with pytest.raises(OSError, match="simulated rmtree failure"):
+        stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert not req_dir.exists()
+    assert resolve_ref(repo, pending_ref) is not None
+    tombstones = [
+        p for p in (repo.common_dir / "fossils" / "pending").iterdir() if p.name.startswith(".")
+    ]
+    assert len(tombstones) == 1
+    monkeypatch.undo()
+
+    # Next locked stamp run cleans up leftover tombstones without error.
+    rep_after = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert rep_after.pending_remaining == ()
+    assert list((repo.common_dir / "fossils" / "pending").iterdir()) == []
+
+
+def test_stamp_normal_admission_deletes_dir_before_ref(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On normal admission, req_dir must already be absent when update_refs_atomic deletes ref."""
+    from fossils import stamp as stamp_mod
+
+    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    _commit_files(tmp_git_repo, {"doc.md": b"order check\n"})
+    repo = find_repo(tmp_git_repo)
+    cfg = load_config(repo)
+
+    backend = FakeOtsBackend(block_height=811000, confirmed=False)
+    rep1 = stamp(repo, cfg, ots_backend=backend)
+    req_id = rep1.created_request_id
+    assert req_id is not None
+    pending_ref = f"{PENDING_REF_PREFIX}{req_id}"
+    req_dir = repo.common_dir / "fossils" / "pending" / req_id
+
+    orig_update_refs = stamp_mod.update_refs_atomic
+    dir_existed_at_ref_delete: list[bool] = []
+
+    def _spy_update_refs(r, updates):
+        for refname, new_oid, _old_oid in updates:
+            if refname == pending_ref and new_oid is None:
+                dir_existed_at_ref_delete.append(req_dir.exists())
+        return orig_update_refs(r, updates)
+
+    monkeypatch.setattr(stamp_mod, "update_refs_atomic", _spy_update_refs)
+    backend.confirmed = True
+    rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert len(rep2.admitted) == 1
+    assert rep2.pending_remaining == ()
+    assert dir_existed_at_ref_delete == [False]
+    assert not req_dir.exists()
+    assert resolve_ref(repo, pending_ref) is None
