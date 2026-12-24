@@ -13,7 +13,7 @@ from pathlib import Path
 
 from fossils import __version__
 from fossils.config import Config, annotate_blank_config
-from fossils.export import export_proof, verify_proof_dir
+from fossils.export import export_proof, export_proof_from_dir, verify_proof_dir
 from fossils.fsck import format_fsck, run_fsck
 from fossils.git import ConfigError, FossilsError, Repo, redact_url
 from fossils.ots import CliOtsBackend
@@ -97,7 +97,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "version",
         nargs="?",
         default=None,
-        help="Git commit ref or h1:<base64> (mutually exclusive with --all)",
+        help="Git commit ref or merkle-v1:<base64> (mutually exclusive with --all)",
     )
     pub_p.add_argument("--all", dest="publish_all", action="store_true", help="Publish all proofs")
     pub_p.add_argument("--remote", default=None, help="Target Git remote name or URL")
@@ -105,18 +105,51 @@ def _build_parser() -> argparse.ArgumentParser:
 
     export_p = subparsers.add_parser(
         "export",
-        help="Offline-verify and export work/, proof/, and VERIFY.md for a version.",
+        help="Offline-verify and export full or selective work/, proof/, and VERIFY.md.",
     )
-    export_p.add_argument("version", help="Git commit ref or h1:<base64>")
-    export_p.add_argument("dir", help="Destination directory (must not exist or be empty)")
+    export_p.add_argument(
+        "args",
+        nargs="+",
+        metavar="ARG",
+        help="<version> <dir> (from Git repo) or <dir> (standalone with --work and --proof)",
+    )
+    export_p.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Selectively disclose a file or directory prefix (repeatable).",
+    )
+    export_p.add_argument(
+        "--work",
+        default=None,
+        metavar="WORK_DIR",
+        help="Standalone full work directory (no Git repo required; requires --proof).",
+    )
+    export_p.add_argument(
+        "--proof",
+        default=None,
+        metavar="PROOF_DIR",
+        help="Standalone proof directory containing the 4 core proof files (requires --work).",
+    )
 
     verify_p = subparsers.add_parser(
         "verify",
-        help="Verify a proof directory and optionally check a work directory against it.",
+        help="Verify a proof directory and optionally check full or selectively disclosed work.",
     )
     verify_p.add_argument("proof_dir", help="Directory containing the 4 proof files")
-    verify_p.add_argument("work_dir", nargs="?", default=None, help="Optional work directory")
-    verify_p.add_argument("--work", dest="work_opt", default=None, help="Optional work directory")
+    verify_p.add_argument(
+        "work_dir",
+        nargs="?",
+        default=None,
+        help="Optional work directory (or single file for 1-file selective proof)",
+    )
+    verify_p.add_argument(
+        "--work",
+        dest="work_opt",
+        default=None,
+        help="Optional work directory (or single file for 1-file selective proof)",
+    )
 
     fsck_p = subparsers.add_parser(
         "fsck",
@@ -148,14 +181,18 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _format_stamp_report(report: StampReport) -> str:
     lines: list[str] = []
-    for h_hex, proof_id, height in report.admitted:
-        lines.append(f"admitted: h1/{h_hex} proof={proof_id} (Bitcoin block {height})")
+    for m_hex, proof_id, height in report.admitted:
+        lines.append(f"admitted: merkle-v1/{m_hex} proof={proof_id} (Bitcoin block {height})")
     if report.created_request_id is not None:
-        lines.append(f"pending created: {report.created_request_id} (h1/{report.target_digest_hex})")
+        lines.append(
+            f"pending created: {report.created_request_id} (merkle-v1/{report.target_digest_hex})"
+        )
     elif report.reused_proof_hash is not None:
-        lines.append(f"already stamped: h1/{report.reused_proof_hash}")
+        lines.append(f"already stamped: merkle-v1/{report.reused_proof_hash}")
     elif report.reused_pending_id is not None:
-        lines.append(f"already pending: {report.reused_pending_id} (h1/{report.target_digest_hex})")
+        lines.append(
+            f"already pending: {report.reused_pending_id} (merkle-v1/{report.target_digest_hex})"
+        )
     for req_id, err in report.upgrade_errors:
         lines.append(f"warning: pending {req_id} upgrade deferred ({err})")
     if report.pending_remaining:
@@ -375,11 +412,51 @@ def _cmd_publish(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    repo = Repo.open()
-    result = export_proof(repo, Config.from_repo(repo), version=args.version, dest=Path(args.dir))
+    if args.work is not None or args.proof is not None:
+        if args.work is None or args.proof is None:
+            raise ConfigError("--work and --proof must be specified together")
+        if len(args.args) != 1:
+            raise ConfigError(
+                "standalone export expects exactly one destination argument: "
+                "fossils export --work <work_dir> --proof <proof_dir> <dest> [--only ...]"
+            )
+        ots_bin = "ots"
+        repo = None
+        with contextlib.suppress(ConfigError):
+            repo = Repo.open()
+        if repo is not None:
+            ots_bin = Config.from_repo(repo).ots_bin
+        result = export_proof_from_dir(
+            work_dir=Path(args.work),
+            proof_dir=Path(args.proof),
+            dest=Path(args.args[0]),
+            only=args.only,
+            ots_backend=CliOtsBackend(ots_bin),
+        )
+    else:
+        if len(args.args) != 2:
+            raise ConfigError(
+                "export expects <version> <dir> "
+                "(or use --work <work_dir> --proof <proof_dir> <dest>)"
+            )
+        version, dest_str = args.args
+        repo = Repo.open()
+        result = export_proof(
+            repo,
+            Config.from_repo(repo),
+            version=version,
+            dest=Path(dest_str),
+            only=args.only,
+        )
+
+    scope = (
+        f"selective {result.file_count} of {result.total_files} files"
+        if result.selective
+        else f"{result.file_count} files"
+    )
     print(
-        f"exported h1/{result.digest_hex} (proof {result.proof_id}, "
-        f"block {result.block_height}, {result.file_count} files) -> {result.dest}"
+        f"exported merkle-v1/{result.digest_hex} (proof {result.proof_id}, "
+        f"block {result.block_height}, {scope}) -> {result.dest}"
     )
     return 0
 
@@ -408,12 +485,28 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         trusted_fps=None,
         ots_backend=CliOtsBackend(ots_bin),
     )
+    if not result.work_verified:
+        work_line = "not checked"
+    elif result.work_mode == "selective":
+        if result.matched_path is not None:
+            work_line = (
+                f"verified (selective disclosure, 1 of {result.total_files} files: "
+                f"{result.matched_path})"
+            )
+        else:
+            work_line = (
+                f"verified (selective disclosure, {result.verified_files} of "
+                f"{result.total_files} files)"
+            )
+    else:
+        work_line = f"verified (full snapshot, {result.verified_files} files)"
+
     lines = [
-        f"digest:      h1/{result.digest_hex}",
+        f"digest:      merkle-v1/{result.digest_hex}",
         f"proof-id:    {result.proof_id}",
         f"author key:  {result.author_fingerprint}",
         f"bitcoin:     block {result.block_height}",
-        f"work:        {'verified' if result.work_verified else 'not checked'}",
+        f"work:        {work_line}",
     ]
     if local_trusted is not None:
         note = (

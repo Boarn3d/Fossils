@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from fossils.config import Config
-from fossils.dirhash import format_h1, hash_tree
+from fossils.merkle import format_merkle_v1, merkle_from_tree
 from fossils.git import FossilsError, Repo, VerificationError
 from fossils.ots import OtsBackend, OtsResult, PendingOtsError
 from fossils.records import ProofMaterials, commit_admitted_proof, verify_proof_materials
@@ -191,7 +191,7 @@ def admit_proof_for_test(
     ots_backend: OtsBackend,
 ) -> tuple[str, str, int]:
     """Test helper that verifies and commits a proof directly into `refs/fossils/records`."""
-    h_hex, proof_id, block_height = verify_proof_materials(
+    m_hex, proof_id, block_height = verify_proof_materials(
         materials,
         trusted_fps=trusted_fps,
         ots_backend=ots_backend,
@@ -201,10 +201,10 @@ def admit_proof_for_test(
         repo,
         commit_oid=commit_oid,
         materials=materials,
-        h_hex=h_hex,
+        m_hex=m_hex,
         proof_id=proof_id,
     )
-    return h_hex, proof_id, block_height
+    return m_hex, proof_id, block_height
 
 
 class FakeOtsBackend:
@@ -354,19 +354,19 @@ def admit_commit_for_test(
 ) -> tuple[str, str]:
     """Sign, fake-OTS-anchor, and admit `commit_oid` into `refs/fossils/records`."""
     repo = Repo.open(repo_dir)
-    d = format_h1(hash_tree(repo, commit_oid))
+    d = format_merkle_v1(merkle_from_tree(repo, commit_oid).root)
     pub = derive_public_key(signing_key)
     sig = sign_digest(d, signing_key)
     ots = make_fake_ots_proof(d + sig, block_height=block_height)
     fp = public_key_fingerprint(pub)
-    h_hex, pid, _ = admit_proof_for_test(
+    m_hex, pid, _ = admit_proof_for_test(
         repo,
         commit_oid=commit_oid,
         materials=ProofMaterials(d, pub, sig, ots),
         trusted_fps=frozenset({fp}),
         ots_backend=backend,
     )
-    return h_hex, pid
+    return m_hex, pid
 
 
 def push_rogue_encrypted_bundle(

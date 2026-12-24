@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from fossils.config import Config
-from fossils.dirhash import reject_git_lfs_pointers
+from fossils.merkle import reject_git_lfs_pointers
 from fossils.git import VerificationError, WorkRepo
 from fossils.ots import OtsBackend
 from fossils.publish import PublicAuditResult, audit_public_branch

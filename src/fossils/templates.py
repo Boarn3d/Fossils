@@ -3,70 +3,85 @@
 from __future__ import annotations
 
 PUBLISH_README_MD = """\
-# Fossils Public Proofs (`fossils-v1`)
+# Fossils Public Proofs (`fossils-v2`)
 
 This branch stores standalone cryptographic existence proofs generated in the
-`fossils-v1` format. It contains only public proofs and verification instructions —
-no private work snapshots, commit histories, or encryption keys.
+`fossils-v2` format. It contains only public proofs and verification instructions —
+no private work snapshots, filenames, commit histories, or encryption keys.
 
 ## Directory Layout
 
 ```text
 README.md                                 This guide
 VERIFY.md                                 Independent verification instructions
-proofs/h1/<H>/<proof-id>/
-├── digest.h1                             Go dirhash (Hash1) digest: h1:<base64>\\n
+proofs/merkle-v1/<M>/<proof-id>/
+├── digest.merkle-v1                      RFC 6962 Merkle root: merkle-v1:<base64>\\n
 ├── author.pub                            Normalized OpenSSH Ed25519 public key
-├── work.sig                              Detached OpenSSH signature (namespace fossils-v1)
+├── work.sig                              Detached OpenSSH signature (namespace fossils-v2)
 └── signed.ots                            Complete OpenTimestamps Bitcoin proof
 ```
 
 ## Locating a Proof
 
-Each proof directory is keyed by `<H>`, the 64-character lowercase hexadecimal
-encoding of the 32-byte Go `dirhash.Hash1` (`h1:`) digest of the work snapshot.
-A single `<H>` may contain one or more independent `<proof-id>` subdirectories.
+Each proof directory is keyed by `<M>`, the 64-character lowercase hexadecimal
+encoding of the 32-byte RFC 6962 Merkle Tree root (`merkle-v1:`) of the work
+snapshot. A single `<M>` may contain one or more independent `<proof-id>`
+subdirectories.
 
-See [`VERIFY.md`](./VERIFY.md) to verify a proof and match it against delivered
-work files using only standard tools (`python3`, `ssh-keygen`, and `ots`).
+See [`VERIFY.md`](./VERIFY.md) to verify a proof and match it against either a
+complete snapshot or selectively disclosed files using only standard tools
+(`python3`, `ssh-keygen`, and `ots`).
 """
 
 VERIFY_MD = """\
-# Independent Verification Guide (`fossils-v1`)
+# Independent Verification Guide (`fossils-v2`)
 
-This document specifies how to verify a Fossils proof and (optionally) a snapshot
-directory using standard tools only — without installing Fossils or accessing Git.
+This document specifies how to verify a Fossils proof and (optionally) either a
+full snapshot directory or selectively disclosed files using standard tools only
+— without installing Fossils or accessing Git.
 
-## 1. Signed Bytes & Format Specification
+## 1. Signed Bytes & Merkle Tree Specification (`merkle-v1:`)
 
-A work snapshot is hashed using the Go `dirhash` `Hash1` (`h1:`) standard
-(`golang.org/x/mod/sumdb/dirhash`):
+A work snapshot is committed with a deterministic, unsalted RFC 6962 binary
+Merkle Tree over its regular files:
 
 - Read raw bytes of every regular file (no CRLF conversion, no Unicode normalization).
 - Ignore empty directories, file permissions, and timestamps.
 - Relative paths use `/` separators (no leading `/`), sorted by UTF-8 bytes ascending.
-- Disallowed paths: newlines, control characters, symlinks, submodules, and
-  case-folding path collisions.
+- Disallowed paths: control characters, symlinks, submodules, Git LFS v1 pointers,
+  `.git` components, non-UTF-8 paths, and case-folding path collisions.
+
+Domain-separated SHA-256 hashes prevent second-preimage attacks:
 
 ```text
-line(path, b) = ASCII(lowercase_hex(SHA256(b))) || "  " || UTF8(path) || LF
-summary       = line_1 || ... || line_n
-raw_digest    = SHA256(summary)                         # 32 bytes
-H             = lowercase_hex(raw_digest)               # 64 lowercase hex chars
-D             = ASCII("h1:") || ASCII(base64(raw_digest)) || LF
-S             = OpenSSH-Sign(namespace="fossils-v1", message=D)
-signed        = D || S
+EmptyRoot         = SHA256(0x02)                                     # 0 files
+Leaf(path, bytes) = SHA256(0x00 || SHA256(bytes) || UTF8(path))      # 32-byte file hash + path
+Node(L, R)        = SHA256(0x01 || L || R)                           # 32-byte L + 32-byte R
+
+MTH(leaves[0..n]):
+  n == 0 -> EmptyRoot
+  n == 1 -> leaves[0]
+  n >= 2 -> let k = largest power of 2 strictly less than n
+            Node(MTH(leaves[0..k]), MTH(leaves[k..n]))
+
+raw_root = MTH(sorted_leaves)                                        # 32 bytes
+M        = lowercase_hex(raw_root)                                   # 64 lowercase hex chars
+D        = ASCII("merkle-v1:") || ASCII(base64(raw_root)) || LF      # 55 bytes
+S        = OpenSSH-Sign(namespace="fossils-v2", message=D)
+signed   = D || S
 ```
 
-- `proof/digest.h1` contains `D` (48 bytes).
+- `proof/digest.merkle-v1` contains `D` (55 bytes).
 - `proof/author.pub` contains normalized `ssh-ed25519 <base64>\\n` (no comments).
 - `proof/work.sig` contains the detached OpenSSH Ed25519 signature `S`.
 - `proof/signed.ots` contains the complete OpenTimestamps proof for `D || S`.
+- `proof/inclusion.json` (present only for selective disclosure) lists `tree_size`
+  and each disclosed file's `path`, `index`, and bottom-up sibling `audit_path`.
 - `proof-id`:
 
 ```text
 frame(b) = ASCII(len(b)) || NUL || b
-P        = ASCII("fossils-proof-v1") || LF || frame(D) || frame(author.pub)
+P        = ASCII("fossils-proof-v2") || LF || frame(D) || frame(author.pub)
            || frame(S) || frame(signed.ots)
 proof-id = lowercase_hex(SHA256(P))
 ```
@@ -82,11 +97,11 @@ python3 - <<'PYTHON'
 import base64, re
 from pathlib import Path
 
-d = Path("proof/digest.h1").read_bytes()
+d = Path("proof/digest.merkle-v1").read_bytes()
 k = Path("proof/author.pub").read_bytes()
-if not re.fullmatch(rb"h1:[A-Za-z0-9+/]{43}=\\n", d):
+if not re.fullmatch(rb"merkle-v1:[A-Za-z0-9+/]{43}=\\n", d):
     raise ValueError("invalid digest format")
-if len(base64.b64decode(d[3:-1], validate=True)) != 32:
+if len(base64.b64decode(d[10:-1], validate=True)) != 32:
     raise ValueError("invalid digest length")
 if not re.fullmatch(rb"ssh-ed25519 [A-Za-z0-9+/]+=*\\n", k):
     raise ValueError("invalid public key format")
@@ -95,9 +110,9 @@ PYTHON
 ssh-keygen -lf proof/author.pub
 # Verify the author public key fingerprint through an independent channel.
 printf 'writer %s\\n' "$(cat proof/author.pub)" > allowed_signers
-ssh-keygen -Y verify -f allowed_signers -I writer -n fossils-v1 \\
-  -s proof/work.sig < proof/digest.h1
-cat proof/digest.h1 proof/work.sig > signed
+ssh-keygen -Y verify -f allowed_signers -I writer -n fossils-v2 \\
+  -s proof/work.sig < proof/digest.merkle-v1
+cat proof/digest.merkle-v1 proof/work.sig > signed
 cp proof/signed.ots signed.ots
 ots verify signed.ots
 ```
@@ -107,18 +122,63 @@ ots verify signed.ots
 Place the snapshot files in `work/` alongside `proof/`. On Windows, if cloning a
 public Git repository, use `git clone -c core.autocrlf=false` to preserve line endings.
 
+The script below automatically verifies **either** a full snapshot (when
+`proof/inclusion.json` is absent) **or** selectively disclosed file(s) (when
+`proof/inclusion.json` is present):
+
 ```sh
 python3 - <<'PYTHON'
 import base64
 import hashlib
+import json
 from pathlib import Path
 
-root = Path("work")
-if not root.is_dir() or root.is_symlink():
+def file_sha256(path: Path) -> bytes:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    return h.digest()
+
+def leaf_hash(rel_bytes: bytes, content_sha256: bytes) -> bytes:
+    return hashlib.sha256(b"\\x00" + content_sha256 + rel_bytes).digest()
+
+def node_hash(left: bytes, right: bytes) -> bytes:
+    return hashlib.sha256(b"\\x01" + left + right).digest()
+
+def mth(leaves: list[bytes]) -> bytes:
+    n = len(leaves)
+    if n == 0:
+        return hashlib.sha256(b"\\x02").digest()
+    if n == 1:
+        return leaves[0]
+    k = 1 << ((n - 1).bit_length() - 1)
+    return node_hash(mth(leaves[:k]), mth(leaves[k:]))
+
+def verify_inclusion(leaf: bytes, idx: int, size: int, audit: list[bytes]) -> bytes:
+    sides = []
+    lo, hi = 0, size
+    while hi - lo > 1:
+        k = 1 << ((hi - lo - 1).bit_length() - 1)
+        if idx < lo + k:
+            sides.append("R")
+            hi = lo + k
+        else:
+            sides.append("L")
+            lo = lo + k
+    if len(audit) != len(sides):
+        raise ValueError("audit_path length mismatch")
+    acc = leaf
+    for sibling, side in zip(audit, reversed(sides)):
+        acc = node_hash(acc, sibling) if side == "R" else node_hash(sibling, acc)
+    return acc
+
+root_dir = Path("work")
+if not root_dir.is_dir() or root_dir.is_symlink():
     raise ValueError("expected work directory")
 
-files = []
-pending = [root]
+files = {}
+pending = [root_dir]
 while pending:
     for path in pending.pop().iterdir():
         if path.is_symlink():
@@ -126,25 +186,37 @@ while pending:
         if path.is_dir():
             pending.append(path)
         elif path.is_file():
-            name = path.relative_to(root).as_posix()
-            if "\\n" in name:
-                raise ValueError(f"newline in path: {name!r}")
-            files.append((name.encode("utf-8"), path))
+            rel = path.relative_to(root_dir).as_posix()
+            files[rel.encode("utf-8")] = path
         else:
             raise ValueError(path)
 
-summary = hashlib.sha256()
-for name_bytes, path in sorted(files):
-    fh = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(65536):
-            fh.update(chunk)
-    summary.update(fh.hexdigest().encode("ascii") + b"  " + name_bytes + b"\\n")
+expected_digest = Path("proof/digest.merkle-v1").read_bytes()
+expected_root = base64.b64decode(expected_digest[10:-1], validate=True)
+inc_path = Path("proof/inclusion.json")
 
-digest = b"h1:" + base64.b64encode(summary.digest()) + b"\\n"
-if digest != Path("proof/digest.h1").read_bytes():
-    raise ValueError("snapshot mismatch")
-print("Snapshot matches the signed Go dirhash (h1).")
+if inc_path.is_file():
+    inc = json.loads(inc_path.read_text(encoding="utf-8"))
+    if inc["format"] != "fossils-inclusion-v2":
+        raise ValueError("unsupported inclusion format")
+    if inc["digest"].encode("ascii") + b"\\n" != expected_digest:
+        raise ValueError("inclusion.json digest mismatch")
+    expected_paths = {item["path"].encode("utf-8") for item in inc["files"]}
+    if set(files) != expected_paths:
+        raise ValueError("work/ files do not match inclusion.json paths")
+    for item in inc["files"]:
+        rel_b = item["path"].encode("utf-8")
+        leaf = leaf_hash(rel_b, file_sha256(files[rel_b]))
+        audit = [bytes.fromhex(h) for h in item["audit_path"]]
+        got = verify_inclusion(leaf, item["index"], inc["tree_size"], audit)
+        if got != expected_root:
+            raise ValueError(f"Merkle inclusion mismatch for {item['path']}")
+    print(f"Verified {len(inc['files'])} of {inc['tree_size']} files against Merkle root (merkle-v1).")
+else:
+    leaves = [leaf_hash(rel_b, file_sha256(files[rel_b])) for rel_b in sorted(files)]
+    if mth(leaves) != expected_root:
+        raise ValueError("full snapshot Merkle root mismatch")
+    print(f"Full snapshot ({len(leaves)} files) matches signed Merkle root (merkle-v1).")
 PYTHON
 ```
 
@@ -153,7 +225,7 @@ PYTHON
 For `a.md` = hex `41 0a` and `b.md` = hex `42`:
 
 ```text
-h1:d1qlo+v86jD69+vuMm3hwQ7M7YeHOQXvrFBgf8uzytM=
-775aa5a3ebfcea30faf7ebee326de1c10ecced87873905efac50607fcbb3cad3
+merkle-v1:vUmipNhRdKHF9gLh9fGUYjyugK3rN/m52ELluN2Pdu0=
+bd49a2a4d85174a1c5f602e1f5f194623cae80adeb37f9b9d842e5b8dd8f76ed
 ```
 """

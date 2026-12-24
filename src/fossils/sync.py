@@ -16,7 +16,7 @@ from pathlib import Path
 
 from fossils.age import decrypt_git_blobs_to_file, encrypt_stream_to_tree, ordered_part_items
 from fossils.config import Config
-from fossils.dirhash import reject_git_lfs_pointers
+from fossils.merkle import reject_git_lfs_pointers
 from fossils.git import (
     ConfigError,
     ConflictError,

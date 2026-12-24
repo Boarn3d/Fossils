@@ -1,4 +1,4 @@
-# Fossils Protocol & Cryptography Specification (`fossils-v1`)
+# Fossils Protocol & Cryptography Specification (`fossils-v2`)
 
 This document specifies the exact on-disk formats, cryptographic constructions, encrypted sync layout, and manual recovery procedures used by Fossils. Everything in Fossils is built from standard, auditable tools so that proofs can be verified and encrypted backups can be recovered **without installing Fossils**.
 
@@ -6,64 +6,95 @@ This document specifies the exact on-disk formats, cryptographic constructions, 
 
 | Role | Standard / Tool | Notes |
 | --- | --- | --- |
-| Snapshot digest | Go `dirhash` `Hash1` (`h1:`) | `golang.org/x/mod/sumdb/dirhash`, SHA-256 over raw file bytes and sorted paths |
-| Author signature | OpenSSH Ed25519 (`ssh-keygen -Y`) | Detached signature under namespace `fossils-v1` |
+| Snapshot commitment | RFC 6962 binary Merkle Tree (`merkle-v1:`) | Deterministic unsalted SHA-256 Merkle tree over raw file bytes and sorted paths; enables both full and selective file-level verification |
+| Author signature | OpenSSH Ed25519 (`ssh-keygen -Y`) | Detached signature under namespace `fossils-v2` |
 | Timestamp anchor | OpenTimestamps v1 (`ots`) | SHA-256 root hash anchored to Bitcoin block headers |
 | Sync encryption | `age` v1 (`age -e` / `age -d`) | Streaming AEAD encryption of standard `git bundle` files |
 
 ---
 
-## 2. Existence Proofs (`fossils-v1`)
+## 2. Existence Proofs (`fossils-v2`)
 
-### 2.1 Work Snapshot Digest (`digest.h1`)
+### 2.1 Work Snapshot Merkle Root (`digest.merkle-v1`)
 
 Given a Git tree or exported `work/` directory:
 
 1. Walk all regular files (rejecting symlinks, submodules, Git LFS v1 pointers, FIFOs/devices, control characters, empty/`.`/`..` segments, `.git` components, non-UTF-8 paths, and case-folding path collisions).
 2. Read each file's raw bytes as-is (no CRLF conversion, no Unicode normalization). Ignore empty directories, file permissions, and timestamps.
 3. Sort relative paths (using `/` separators, no leading `/`) by UTF-8 byte order ascending.
-4. Compute:
+4. Compute the RFC 6962 binary Merkle Tree root with domain-separated SHA-256 hashes (preventing second-preimage attacks):
 
 ```text
-line(path, bytes) = ASCII(lowercase_hex(SHA256(bytes))) || "  " || UTF8(path) || "\n"
-summary           = line_1 || line_2 || ... || line_n
-raw_digest        = SHA256(summary)                            # 32 bytes
-H                 = lowercase_hex(raw_digest)                  # 64 lowercase hex chars
-digest.h1         = "h1:" || base64(raw_digest) || "\n"        # 48 bytes
+EmptyRoot         = SHA256(0x02)                                     # 0 files
+Leaf(path, bytes) = SHA256(0x00 || SHA256(bytes) || UTF8(path))      # 32-byte file hash + UTF-8 path
+Node(L, R)        = SHA256(0x01 || L || R)                           # 32-byte L + 32-byte R
+
+MTH(leaves[0..n]):
+  n == 0 -> EmptyRoot
+  n == 1 -> leaves[0]
+  n >= 2 -> let k = largest power of 2 strictly less than n
+            Node(MTH(leaves[0..k]), MTH(leaves[k..n]))
+
+raw_root         = MTH(sorted_leaves)                                # 32 bytes
+M                = lowercase_hex(raw_root)                           # 64 lowercase hex chars
+digest.merkle-v1 = "merkle-v1:" || base64(raw_root) || "\n"          # 55 bytes
 ```
 
 ### 2.2 Public Key, Signature, and OTS Receipt
 
 - **`author.pub`**: Strictly normalized single-line OpenSSH Ed25519 public key (`ssh-ed25519 <base64>\n`, no comment). Trust is checked by comparing `ssh-keygen -lf` (`SHA256:...`) against the local trust set.
-- **`work.sig`**: Detached OpenSSH signature produced over `digest.h1` using namespace `fossils-v1`:
+- **`work.sig`**: Detached OpenSSH signature produced over `digest.merkle-v1` using namespace `fossils-v2`:
   ```sh
-  ssh-keygen -Y sign -f <signing_key> -n fossils-v1 digest.h1
+  ssh-keygen -Y sign -f <signing_key> -n fossils-v2 digest.merkle-v1
   ```
 - **`signed.ots`**: OpenTimestamps v1 SHA-256 proof (33-byte fixed prefix `\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94\x01\x08`) anchoring the concatenation:
   ```text
-  signed_bytes = digest.h1 || work.sig
+  signed_bytes = digest.merkle-v1 || work.sig
   ```
-- **`proof-id`**: Content-addressed identifier for a complete proof directory:
+- **`proof-id`**: Content-addressed identifier for a complete 4-file proof directory:
   ```text
   frame(b) = ASCII(len(b)) || "\x00" || b
   proof-id = lowercase_hex(SHA256(
-      "fossils-proof-v1\n"
-      || frame(digest.h1)
+      "fossils-proof-v2\n"
+      || frame(digest.merkle-v1)
       || frame(author.pub)
       || frame(work.sig)
       || frame(signed.ots)
   ))
   ```
 
-### 2.3 Git Storage Layouts
+### 2.3 Selective File-Level Disclosure (`proof/inclusion.json`)
+
+Because the Merkle tree is deterministic and unsalted, any holder of the full snapshot (from `refs/fossils/records`, a decrypted backup, or an ordinary ZIP archive) can later carve out a selective-disclosure evidence package for any single file, subset of files, or selected directories without re-stamping:
+
+- `proof/inclusion.json` is generated on demand at `fossils export --only ...` time and is **never** stored in `refs/fossils/records` or the public `publish` branch (so public proofs remain free of filenames).
+- JSON schema (`fossils-inclusion-v2`):
+  ```json
+  {
+    "format": "fossils-inclusion-v2",
+    "digest": "merkle-v1:<base64>",
+    "tree_size": 5,
+    "files": [
+      {
+        "path": "chapters/ch01.md",
+        "index": 2,
+        "audit_path": ["<64-char hex>", "..."]
+      }
+    ]
+  }
+  ```
+- Each `audit_path` lists the bottom-up sibling hashes along the RFC 6962 path from leaf `index` to the root (`(index, tree_size)` uniquely determines every left/right concatenation order and exact path length).
+- **Disclosure boundaries**: Selective disclosure hides undisclosed filenames and contents, but reveals `tree_size` (total file count), each disclosed file's sorted `index`, and sibling hashes along the audit path (for an unsalted tree, a verifier who independently guesses an exact adjacent low-entropy file's path and contents could test that guess against a leaf-level sibling hash).
+
+### 2.4 Git Storage Layouts
 
 **Local formal records (`refs/fossils/records`, append-only G-Set):**
 
 ```text
 refs/fossils/records
-├── snapshots/h1/<H>/              Normalized all-100644 Git tree (empty subdirs stripped)
-└── proofs/h1/<H>/<proof-id>/
-    ├── digest.h1
+├── snapshots/merkle-v1/<M>/       Normalized all-100644 Git tree (empty subdirs stripped)
+└── proofs/merkle-v1/<M>/<proof-id>/
+    ├── digest.merkle-v1
     ├── author.pub
     ├── work.sig
     └── signed.ots
@@ -78,14 +109,14 @@ refs/fossils/records
 <publishBranch>
 ├── README.md
 ├── VERIFY.md
-└── proofs/h1/<H>/<proof-id>/
-    ├── digest.h1
+└── proofs/merkle-v1/<M>/<proof-id>/
+    ├── digest.merkle-v1
     ├── author.pub
     ├── work.sig
     └── signed.ots
 ```
 
-The public branch never contains `snapshots/`, work content, or private commit history.
+The public branch never contains `snapshots/`, `inclusion.json`, work content, or private commit history.
 
 ---
 
@@ -229,11 +260,11 @@ RECORDS_REF="refs/fossils/records"
 )
 ```
 
-> **Retrieving vs. verifying records**: The script above recovers your working tree (`refs/heads/<workBranch>`) and retrieves the stored formal records commit (`refs/fossils/records`) with full Git object integrity (`git fsck --full`). Retrieving `refs/fossils/records` does **not** by itself cryptographically verify the proofs inside it. To independently verify a recovered proof without Fossils, inspect `git ls-tree -r --name-only refs/fossils/records`, extract `proofs/h1/<H>/<proof-id>/` and `snapshots/h1/<H>/`, and follow §4.2 (`VERIFY.md`) to verify `digest.h1`, `author.pub` (against your trusted key fingerprint), `work.sig`, and `signed.ots`.
+> **Retrieving vs. verifying records**: The script above recovers your working tree (`refs/heads/<workBranch>`) and retrieves the stored formal records commit (`refs/fossils/records`) with full Git object integrity (`git fsck --full`). Retrieving `refs/fossils/records` does **not** by itself cryptographically verify the proofs inside it. To independently verify a recovered proof without Fossils, inspect `git ls-tree -r --name-only refs/fossils/records`, extract `proofs/merkle-v1/<M>/<proof-id>/` and `snapshots/merkle-v1/<M>/`, and follow §4.2 (`VERIFY.md`) to verify `digest.merkle-v1`, `author.pub` (against your trusted key fingerprint), `work.sig`, and `signed.ots`.
 
 ### 4.2 Verifying a Proof Manually
 
-Every exported folder (`fossils export`) and every published branch (`fossils publish`) includes a self-contained `VERIFY.md` with exact commands to verify `digest.h1`, `work.sig`, `signed.ots`, and `work/` using only `python3`, `ssh-keygen`, and `ots`.
+Every exported folder (`fossils export`) and every published branch (`fossils publish`) includes a self-contained `VERIFY.md` with exact commands to verify `digest.merkle-v1`, `work.sig`, `signed.ots`, and either a full `work/` snapshot or selectively disclosed files (`proof/inclusion.json`) using only `python3`, `ssh-keygen`, and `ots`.
 
 ### 4.3 Automated Consistency Checks & Recovery Drills (`fossils fsck`)
 

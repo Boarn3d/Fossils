@@ -23,7 +23,7 @@ from conftest import (
 )
 
 from fossils.config import Config
-from fossils.dirhash import format_h1, hash_tree
+from fossils.merkle import format_merkle_v1, merkle_from_tree
 from fossils.export import export_proof, verify_proof_dir
 from fossils.git import ConflictError, Repo
 from fossils.publish import publish_proofs
@@ -111,7 +111,7 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
 
     # 1. A writes V1, starts stamp (stays pending), and epushes without being blocked.
     v1 = commit_file(dev_a, "novel.md", b"Chapter 1 draft\n", "v1")
-    v1_h1 = format_h1(hash_tree(repo_a, v1)).decode("ascii").strip()
+    v1_h1 = format_merkle_v1(merkle_from_tree(repo_a, v1).root).decode("ascii").strip()
 
     backend_a = FakeOtsBackend(block_height=860001, confirmed=False)
     st1 = stamp(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
@@ -189,7 +189,7 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
     assert pull_a4.work_status == "fast_forwarded"
     assert len(_proof_id_set(dev_a)) == 2
 
-    # 10. Brand-new Device C recovers V3 AND both V1/V2 proofs, and exports old V1 via h1:.
+    # 10. Brand-new Device C recovers V3 AND both V1/V2 proofs, and exports old V1 via merkle-v1:.
     dev_c = init_repo(tmp_path / "dev_c")
     _configure_device(
         dev_c,
@@ -315,7 +315,7 @@ def test_scenario_12_force_rewrite_full_baseline_and_old_device_recovery(
 
     # V1 stamped and synced to both A and B; then V2 synced too.
     v1 = commit_file(dev_a, "story.md", b"original v1\n", "v1")
-    v1_h1 = format_h1(hash_tree(repo_a, v1)).decode("ascii").strip()
+    v1_h1 = format_merkle_v1(merkle_from_tree(repo_a, v1).root).decode("ascii").strip()
     admit_commit_for_test(dev_a, v1, ssh_ed25519_key, backend, block_height=880001)
     epush(repo_a, Config.from_repo(repo_a))
     epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
@@ -354,7 +354,7 @@ def test_scenario_12_force_rewrite_full_baseline_and_old_device_recovery(
     assert push_b.mode == "delta"
     assert push_b.package_name == "delta/000001.age"
 
-    # A pulls V3 and can still export V1 via h1: even after history rewrites.
+    # A pulls V3 and can still export V1 via merkle-v1: even after history rewrites.
     pull_a = epull(repo_a, Config.from_repo(repo_a), ots_backend=backend)
     assert pull_a.work_status == "fast_forwarded"
     assert (dev_a / "story.md").read_bytes() == b"v3 after force rebase\n"
@@ -636,7 +636,7 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
         elif action == "stamp":
             backend.confirmed = rng.choice([False, True])
             backend.block_height += 1
-            h1_val = format_h1(hash_tree(repo, "HEAD")).decode("ascii").strip()
+            h1_val = format_merkle_v1(merkle_from_tree(repo, "HEAD").root).decode("ascii").strip()
             rep = stamp(repo, cfg, ots_backend=backend)
             if rep.admitted or rep.created_request_id:
                 stamped_h1s.append(h1_val)
@@ -726,7 +726,7 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
     # Export and strictly verify every admitted digest (including ones whose commit was amended!).
     rmap_final = load_records_map(repos["A"], repos["A"].resolve_ref(RECORDS_REF) or "")
     for idx, h_hex in enumerate(sorted(rmap_final.proofs)):
-        h1_selector = format_h1(bytes.fromhex(h_hex)).decode("ascii").strip()
+        h1_selector = format_merkle_v1(bytes.fromhex(h_hex)).decode("ascii").strip()
         dest = tmp_path / f"final_export_{idx}"
         export_proof(
             repos["A"],

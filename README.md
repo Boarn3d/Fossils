@@ -11,10 +11,10 @@ Fossils is a Git-native CLI for writers, researchers, artists, and engineers who
 
 ## What You Can Do With It
 
-- **Timestamp private work without publishing it**: Hash a Git snapshot (`Go dirhash h1:`), sign it with your OpenSSH Ed25519 key, and anchor the signed digest to Bitcoin via OpenTimestamps—only a cryptographic commitment is sent to OTS calendars, never your work contents.
+- **Timestamp private work without publishing it**: Commit a Git snapshot into a deterministic RFC 6962 binary Merkle Tree (`merkle-v1:`), sign the root with your OpenSSH Ed25519 key, and anchor the signed root to Bitcoin via OpenTimestamps—only a cryptographic commitment is sent to OTS calendars, never your work contents.
 - **Sync encrypted work & proofs across devices**: Encrypt full and incremental (`delta`) Git bundles for your configured work branch and formal records with `age`, and push them to any ordinary Git remote (GitHub, Gitea, or a bare SSH server). The host cannot read your work contents, filenames, or private commit history without the decryption key (though it can still observe ciphertext size, sync timing, and outer repository metadata).
-- **Publish verifiable proofs without exposing work contents**: Push only proof records (`digest.h1`, `author.pub`, `work.sig`, `signed.ots`) and `VERIFY.md` to a separate public Git branch—never work contents, original filenames, or private Git history. Published proofs intentionally allow anyone with a candidate copy of the work to verify a match, and records sharing a public key can be linked.
-- **Export standalone evidence for independent verification**: Export a folder containing `work/`, `proof/`, and `VERIFY.md`. Anyone can verify the work digest and Ed25519 signature offline with standard tools (`ssh-keygen` and Go `dirhash`), and verify the Bitcoin timestamp anchor with `ots` against a Bitcoin verification environment.
+- **Publish verifiable proofs without exposing work contents**: Push only proof records (`digest.merkle-v1`, `author.pub`, `work.sig`, `signed.ots`) and `VERIFY.md` to a separate public Git branch—never work contents, original filenames, or private Git history. Published proofs intentionally allow anyone with a candidate copy of the work to verify a match, and records sharing a public key can be linked.
+- **Export full or selectively disclosed evidence for independent verification**: Export a standalone folder containing either the full `work/` snapshot or only chosen files/directories (`--only`, with Merkle sibling hashes in `proof/inclusion.json`) alongside `proof/` and `VERIFY.md`—either from a Git repo or directly from any plain unencrypted directory + proof folder. Anyone can verify the Merkle root/inclusion proof and Ed25519 signature offline with standard tools (`python3` and `ssh-keygen`), and verify the Bitcoin timestamp anchor with `ots` against a Bitcoin verification environment.
 
 ## How It Works
 
@@ -29,7 +29,7 @@ flowchart LR
     Public["Public Proofs Branch (proofs + VERIFY.md)"]
     Export["Standalone Evidence (work/ + proof/ + VERIFY.md)"]
 
-    Work -->|"stamp (dirhash + Ed25519 + OTS)"| Pending
+    Work -->|"stamp (merkle-v1 + Ed25519 + OTS)"| Pending
     Pending -->|"stamp --update (Bitcoin verify)"| Records
     Work -->|"epush / epull (age bundles)"| Vault
     Records -->|"epush / epull (age bundles)"| Vault
@@ -43,8 +43,8 @@ Your local repo
 ├── .git/fossils/config.toml   Repo-local TOML configuration (never committed or synced)
 ├── .git/fossils/pending/      In-flight OTS requests (local only; never blocks sync)
 └── refs/fossils/records       Append-only G-Set of strictly verified proofs
-    ├── snapshots/h1/<H>/      Normalized snapshot tree (survives rebase/amend)
-    └── proofs/h1/<H>/<id>/    digest.h1 + author.pub + work.sig + signed.ots
+    ├── snapshots/merkle-v1/<M>/ Normalized snapshot tree (survives rebase/amend)
+    └── proofs/merkle-v1/<M>/<id>/ digest.merkle-v1 + author.pub + work.sig + signed.ots
 
 External remotes
 ├── Encrypted sync remote      age-encrypted base.age + delta/NNNNNN.age bundles
@@ -79,9 +79,13 @@ fossils epush
 # 6. Optionally publish proofs (without work text) to a public branch
 fossils publish --all
 
-# 7. Export a standalone evidence folder for any stamped commit or h1:<base64>
+# 7. Export a full or selectively disclosed evidence folder for any stamped commit or merkle-v1:<base64>
 fossils export HEAD ./evidence-v1
 fossils verify ./evidence-v1/proof ./evidence-v1/work
+
+# Or disclose only selected file(s) / directories without revealing the rest of the repo
+fossils export HEAD ./evidence-ch1 --only chapters/ch01.md --only figures/
+fossils verify ./evidence-ch1/proof ./evidence-ch1/work
 ```
 
 ## Installation & Requirements (Linux)
@@ -166,11 +170,11 @@ For multi-device signing keys, append extra fingerprints to `[keys].trusted_fing
 | `fossils epush [--full [--force] \| --delta]` | Encrypt work + formal records Git bundles with `age` and push to the encrypted remote (fast-forward by default; `--full --force` replaces rewritten work history with lease check) |
 | `fossils epull [--strict] [<remote>]` | Fetch, decrypt, verify, and merge work + formal records from the encrypted remote (with `--strict`, exit non-zero if records remain unverified/deferred or the work branch cannot be updated) |
 | `fossils publish <version> [--remote <r>] [--branch <b>]`<br>`fossils publish --all [--remote <r>] [--branch <b>]` | Strictly verify and publish formal proofs to an independent public Git branch |
-| `fossils export <version> <dir>` | Offline-verify and export `work/`, `proof/`, and standalone `VERIFY.md` |
-| `fossils verify <proof_dir> [<work_dir> \| --work <work_dir>]` | Independently verify a proof directory (and optionally match a `work/` directory's Go `dirhash`) |
+| `fossils export <version> <dir> [--only <path>...]`<br>`fossils export --work <dir> --proof <dir> <dest> [--only <path>...]` | Offline-verify and export full or selectively disclosed `work/`, `proof/`, and standalone `VERIFY.md` (from a Git repo or any plain folder + proof directory) |
+| `fossils verify <proof_dir> [<work_path> \| --work <work_path>]` | Independently verify a proof directory and optionally verify a full `work/` snapshot, selectively disclosed `work/` subset, or single file |
 | `fossils fsck [--local] [--remote] [--publish] [--offline]` | Read-only consistency check and disaster-recovery drill (checks all configured scopes by default; strict Bitcoin OTS verification unless `--offline` is passed; `--remote` covers only the locally configured `age_identities`, not other devices' keys) |
 
-`<version>` accepts a Git commit revision or `h1:<base64>`.
+`<version>` accepts a Git commit revision or `merkle-v1:<base64>`.
 
 ## Scope, Privacy & Trust Boundaries
 
@@ -180,12 +184,12 @@ For multi-device signing keys, append extra fingerprints to `[keys].trusted_fing
 | --- | --- | --- |
 | **Encrypted sync (`epush` / `epull`)** | Configured `[sync].work_branch` Git history and admitted `refs/fossils/records` (formal proofs + normalized snapshots) | Uncommitted working-tree edits, untracked files, other Git branches, unconfirmed `.git/fossils/pending/` requests, `.git/fossils/config.toml`, signing/decryption private keys, and external Git LFS objects (Git LFS pointers are rejected fail-closed by `stamp`, `verify`, and `epush`) |
 | **Encrypted remote host** | Ciphertext sizes, `.part` chunk counts, push timestamps/frequency, outer commit history, and account/network metadata (no traffic obfuscation or anonymity) | Plaintext work contents, original filenames, private commit messages, and inner Git history (protected by `age` AEAD) |
-| **Public proofs branch (`publish`)** | `digest.h1`, `author.pub`, `work.sig`, `signed.ots`, `README.md`, and `VERIFY.md` (allows third parties to match candidate work or link records sharing a public key) | Work contents, `snapshots/`, original filenames, and private Git history |
+| **Public proofs branch (`publish`)** | `digest.merkle-v1`, `author.pub`, `work.sig`, `signed.ots`, `README.md`, and `VERIFY.md` (allows third parties to match candidate work or link records sharing a public key) | Work contents, `snapshots/`, `inclusion.json`, original filenames, and private Git history |
 
 ### Guarantees & Assumptions
 
-- **Existence & signature, not legal authorship**: Proofs establish that a specific work snapshot and an Ed25519 signature over its digest existed no later than a Bitcoin block time. Real-world identity, independent creation, originality, and legal ownership require separate evidence.
-- **Verification layers**: Checking `digest.h1` against `work/` and verifying `work.sig` against `author.pub` work completely offline. Full timestamp verification (`ots verify`) additionally requires a Bitcoin verification environment (such as a local node or trusted block header data).
+- **Existence & signature, not legal authorship**: Proofs establish that a specific work snapshot (or selectively disclosed files within it) and an Ed25519 signature over its Merkle root existed no later than a Bitcoin block time. Real-world identity, independent creation, originality, and legal ownership require separate evidence.
+- **Verification layers**: Checking `digest.merkle-v1` against `work/` (full snapshot or `proof/inclusion.json` selective disclosure) and verifying `work.sig` against `author.pub` work completely offline. Full timestamp verification (`ots verify`) additionally requires a Bitcoin verification environment (such as a local node or trusted block header data). Selective disclosure hides undisclosed contents and filenames while exposing total file count (`tree_size`), sorted leaf indices, and sibling hashes along the audit path.
 - **Tamper-evidence ≠ availability**: Content digests, signatures, timestamps, and G-Set merge rules detect tampering and prevent silent proof stripping during normal sync, but they do not guarantee durability or availability. Managing backup redundancy, key custody, and remote uptime remains your responsibility.
 - **Trust assumptions**: Security relies on a trusted local OS environment, proper custody of your SSH signing key and `age` identity, correct implementations of `git`/`openssh`/`age`/`ots`, and Bitcoin consensus / verification node assumptions. See [docs/PROTOCOL.md](./docs/PROTOCOL.md) for the full technical specification.
 
@@ -201,6 +205,7 @@ pytest
 
 - [docs/PROTOCOL.md](./docs/PROTOCOL.md) — Exact cryptographic formats, encrypted sync bundle layout, and manual recovery without Fossils.
 - [docs/SYNC_MATRIX.md](./docs/SYNC_MATRIX.md) — Formal state-transition specification and decision matrices for `epush` / `epull` mapped 1-to-1 to integration test suites.
+- [docs/ROADMAP.md](./docs/ROADMAP.md) — Upcoming engineering priorities and architectural boundaries.
 - [AGENTS.md](./AGENTS.md) — Engineering guidelines and minimalist code style rules.
 
 ## License

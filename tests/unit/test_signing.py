@@ -77,7 +77,7 @@ def test_sign_and_verify_digest_and_tamper_detection(
     tmp_path: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    digest = b"h1:d1qlo+v86jD69+vuMm3hwQ7M7YeHOQXvrFBgf8uzytM=\n"
+    digest = b"merkle-v1:vUmipNhRdKHF9gLh9fGUYjyugK3rN/m52ELluN2Pdu0=\n"
     author_pub = derive_public_key(ssh_ed25519_key)
     sig = sign_digest(digest, ssh_ed25519_key)
 
@@ -89,7 +89,7 @@ def test_sign_and_verify_digest_and_tamper_detection(
         verify_signature(digest, raw_with_comment, sig)
 
     # Tampered digest fails.
-    tampered_digest = b"h1:A" + digest[4:]
+    tampered_digest = b"merkle-v1:A" + digest[11:]
     with pytest.raises(VerificationError):
         verify_signature(tampered_digest, author_pub, sig)
 

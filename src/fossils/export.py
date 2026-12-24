@@ -2,19 +2,42 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+import stat
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from fossils.config import Config
-from fossils.dirhash import digest_hex, format_h1, hash_directory
 from fossils.git import ConfigError, Repo, VerificationError
+from fossils.merkle import (
+    DIGEST_FILENAME,
+    DIGEST_SCHEME,
+    INCLUSION_FILENAME,
+    INCLUSION_MAX_BYTES,
+    InclusionProof,
+    build_inclusion_proof,
+    build_merkle_tree,
+    digest_hex,
+    encode_inclusion_json,
+    format_merkle_v1,
+    hash_regular_file,
+    merkle_from_directory,
+    merkle_from_tree,
+    parse_inclusion_json,
+    scan_directory_files,
+    select_snapshot_indices,
+    verify_inclusion_proof,
+)
 from fossils.ots import CliOtsBackend, OtsBackend
 from fossils.records import (
     RECORDS_REF,
+    ProofMaterials,
     parse_version_selector,
+    read_bounded_regular_file,
     read_proof_dir,
     select_earliest_proof,
     validate_normalized_snapshot,
@@ -23,16 +46,20 @@ from fossils.records import (
 from fossils.signing import public_key_fingerprint, trusted_fingerprint_set
 from fossils.templates import VERIFY_MD
 
+_CANONICAL_MODES = frozenset({"100644"})
+
 
 @dataclass(frozen=True)
 class ExportResult:
-    """Summary returned by `export_proof()`."""
+    """Summary returned by `export_proof()` and `export_proof_from_dir()`."""
 
     dest: Path
     digest_hex: str
     proof_id: str
     block_height: int
     file_count: int
+    total_files: int
+    selective: bool = False
 
 
 @dataclass(frozen=True)
@@ -44,6 +71,10 @@ class VerifyResult:
     author_fingerprint: str
     block_height: int
     work_verified: bool
+    work_mode: str | None = None
+    verified_files: int = 0
+    total_files: int = 0
+    matched_path: str | None = None
 
 
 def _current_umask() -> int:
@@ -57,12 +88,51 @@ def _write_file(path: Path, data: bytes) -> None:
     path.write_bytes(data)
 
 
+def _prepare_export_stage(dest: Path) -> tuple[Path, Path]:
+    dest_resolved = dest.resolve()
+    if dest.exists() or dest.is_symlink():
+        if dest.is_symlink() or not dest.is_dir() or any(dest.iterdir()):
+            raise ConfigError(
+                f"export destination must not exist or must be an empty directory: {dest}"
+            )
+    dest_resolved.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=".fossils-export-", dir=dest_resolved.parent))
+    stage_dir.chmod(0o755 & ~_current_umask())
+    return dest_resolved, stage_dir
+
+
+def _write_proof_and_commit_stage(
+    stage_dir: Path,
+    dest: Path,
+    dest_resolved: Path,
+    materials: ProofMaterials,
+    inclusion_bytes: bytes | None,
+) -> None:
+    proof_dir = stage_dir / "proof"
+    proof_dir.mkdir()
+    _write_file(proof_dir / DIGEST_FILENAME, materials.digest_merkle_v1)
+    _write_file(proof_dir / "author.pub", materials.author_pub)
+    _write_file(proof_dir / "work.sig", materials.work_sig)
+    _write_file(proof_dir / "signed.ots", materials.signed_ots)
+    if inclusion_bytes is not None:
+        _write_file(proof_dir / INCLUSION_FILENAME, inclusion_bytes)
+    _write_file(stage_dir / "VERIFY.md", VERIFY_MD.encode("utf-8"))
+
+    try:
+        stage_dir.replace(dest_resolved)
+    except OSError as exc:
+        raise ConfigError(
+            f"export destination became non-empty or unavailable: {dest} ({exc})"
+        ) from exc
+
+
 def export_proof(
     repo: Repo,
     config: Config,
     *,
     version: str,
     dest: Path,
+    only: Sequence[str] = (),
     ots_backend: OtsBackend | None = None,
 ) -> ExportResult:
     """Offline-verify a formal record and atomically export `work/`, `proof/`, and `VERIFY.md`."""
@@ -73,65 +143,161 @@ def export_proof(
     if records_oid is None:
         raise VerificationError("no formal records found in refs/fossils/records")
 
-    h_hex = parse_version_selector(repo, version)
-    snap_oid = repo.resolve_ref(f"{records_oid}:snapshots/h1/{h_hex}")
-    h_proof_oid = repo.resolve_ref(f"{records_oid}:proofs/h1/{h_hex}")
-    if snap_oid is None or h_proof_oid is None:
-        raise VerificationError(f"no formal proof found for h1/{h_hex}")
+    m_hex = parse_version_selector(repo, version)
+    snap_oid = repo.resolve_ref(f"{records_oid}:snapshots/{DIGEST_SCHEME}/{m_hex}")
+    m_proof_oid = repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}/{m_hex}")
+    if snap_oid is None or m_proof_oid is None:
+        raise VerificationError(f"no formal proof found for {DIGEST_SCHEME}/{m_hex}")
 
-    validate_normalized_snapshot(repo, snap_oid, h_hex)
+    validate_normalized_snapshot(repo, snap_oid, m_hex)
     snap_entries = repo.ls_tree_recursive(snap_oid)
     selected_pid, selected_materials, selected_height = select_earliest_proof(
         repo,
-        h_proof_oid,
-        h_hex,
+        m_proof_oid,
+        m_hex,
         trusted_fps=trusted_fps,
         ots_backend=backend,
         strict_ots=False,
     )
 
-    dest_resolved = dest.resolve()
-    if dest.exists() or dest.is_symlink():
-        if dest.is_symlink() or not dest.is_dir() or any(dest.iterdir()):
-            raise ConfigError(
-                f"export destination must not exist or must be an empty directory: {dest}"
-            )
+    inclusion_bytes: bytes | None = None
+    total_files = len(snap_entries)
+    if only:
+        tree = merkle_from_tree(repo, snap_oid, allowed_modes=_CANONICAL_MODES)
+        indices = select_snapshot_indices([leaf.path for leaf in tree.leaves], only)
+        inclusion_bytes = encode_inclusion_json(build_inclusion_proof(tree, indices))
+        selected_paths = {tree.leaves[idx].path for idx in indices}
+        export_entries = [entry for entry in snap_entries if entry.path in selected_paths]
+    else:
+        export_entries = snap_entries
 
-    dest_resolved.parent.mkdir(parents=True, exist_ok=True)
-    stage_dir = Path(tempfile.mkdtemp(prefix=".fossils-export-", dir=dest_resolved.parent))
+    dest_resolved, stage_dir = _prepare_export_stage(dest)
     try:
-        stage_dir.chmod(0o755 & ~_current_umask())
         work_dir = stage_dir / "work"
         work_dir.mkdir()
         repo.extract_blobs_batch(
-            [(entry.oid, work_dir / entry.path.decode("utf-8")) for entry in snap_entries],
+            [(entry.oid, work_dir / entry.path.decode("utf-8")) for entry in export_entries],
         )
-
-        proof_dir = stage_dir / "proof"
-        proof_dir.mkdir()
-        _write_file(proof_dir / "digest.h1", selected_materials.digest_h1)
-        _write_file(proof_dir / "author.pub", selected_materials.author_pub)
-        _write_file(proof_dir / "work.sig", selected_materials.work_sig)
-        _write_file(proof_dir / "signed.ots", selected_materials.signed_ots)
-        _write_file(stage_dir / "VERIFY.md", VERIFY_MD.encode("utf-8"))
-
-        try:
-            stage_dir.replace(dest_resolved)
-        except OSError as exc:
-            raise ConfigError(
-                f"export destination became non-empty or unavailable: {dest} ({exc})"
-            ) from exc
+        _write_proof_and_commit_stage(
+            stage_dir, dest, dest_resolved, selected_materials, inclusion_bytes
+        )
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
 
     return ExportResult(
         dest=dest,
-        digest_hex=h_hex,
+        digest_hex=m_hex,
         proof_id=selected_pid,
         block_height=selected_height,
-        file_count=len(snap_entries),
+        file_count=len(export_entries),
+        total_files=total_files,
+        selective=bool(only),
     )
+
+
+def _copy_and_verify_file(
+    src_path: Path,
+    dst_path: Path,
+    rel_bytes: bytes,
+    expected_sha256: bytes,
+) -> None:
+    if src_path.is_symlink():
+        raise VerificationError(f"symlink not allowed: {rel_bytes!r}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(src_path, flags)
+    except OSError as exc:
+        raise VerificationError(f"cannot open source file {rel_bytes!r}: {exc}") from exc
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    with os.fdopen(fd, "rb") as src_handle, dst_path.open("wb") as dst_handle:
+        if not stat.S_ISREG(os.fstat(src_handle.fileno()).st_mode):
+            raise VerificationError(f"unsupported non-regular file: {rel_bytes!r}")
+        while chunk := src_handle.read(65536):
+            digest.update(chunk)
+            dst_handle.write(chunk)
+    if digest.digest() != expected_sha256:
+        raise VerificationError(
+            f"source file changed during export: {rel_bytes.decode('utf-8', errors='replace')!r}"
+        )
+
+
+def export_proof_from_dir(
+    *,
+    work_dir: Path,
+    proof_dir: Path,
+    dest: Path,
+    only: Sequence[str] = (),
+    ots_backend: OtsBackend | None = None,
+) -> ExportResult:
+    """Export full or selective evidence directly from an unencrypted directory + proof folder."""
+    materials = read_proof_dir(proof_dir)
+    backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend()
+    m_hex, proof_id, block_height = verify_proof_materials(
+        materials,
+        trusted_fps=None,
+        ots_backend=backend,
+        strict_ots=False,
+    )
+
+    scanned = scan_directory_files(work_dir)
+    tree = build_merkle_tree(
+        [(rel_bytes, hash_regular_file(src_path, rel_bytes)) for rel_bytes, src_path in scanned]
+    )
+    if format_merkle_v1(tree.root) != materials.digest_merkle_v1:
+        raise VerificationError(
+            f"work directory digest mismatch: expected {DIGEST_SCHEME}/{m_hex}, "
+            f"got {DIGEST_SCHEME}/{digest_hex(tree.root)}"
+        )
+
+    total_files = len(tree.leaves)
+    inclusion_bytes: bytes | None = None
+    if only:
+        indices = select_snapshot_indices([leaf.path for leaf in tree.leaves], only)
+        inclusion_bytes = encode_inclusion_json(build_inclusion_proof(tree, indices))
+        export_items = [(scanned[idx][0], scanned[idx][1], tree.leaves[idx].file_sha256) for idx in indices]
+    else:
+        export_items = [
+            (rel_bytes, src_path, leaf.file_sha256)
+            for (rel_bytes, src_path), leaf in zip(scanned, tree.leaves, strict=True)
+        ]
+
+    dest_resolved, stage_dir = _prepare_export_stage(dest)
+    try:
+        out_work = stage_dir / "work"
+        out_work.mkdir()
+        for rel_bytes, src_path, expected_sha in export_items:
+            _copy_and_verify_file(
+                src_path,
+                out_work / rel_bytes.decode("utf-8"),
+                rel_bytes,
+                expected_sha,
+            )
+        _write_proof_and_commit_stage(
+            stage_dir, dest, dest_resolved, materials, inclusion_bytes
+        )
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+    return ExportResult(
+        dest=dest,
+        digest_hex=m_hex,
+        proof_id=proof_id,
+        block_height=block_height,
+        file_count=len(export_items),
+        total_files=total_files,
+        selective=bool(only),
+    )
+
+
+def _read_optional_inclusion(proof_dir: Path, expected_digest: bytes) -> InclusionProof | None:
+    inc_path = proof_dir / INCLUSION_FILENAME
+    if not inc_path.exists() and not inc_path.is_symlink():
+        return None
+    raw = read_bounded_regular_file(inc_path, INCLUSION_MAX_BYTES)
+    return parse_inclusion_json(raw, expected_digest=expected_digest)
 
 
 def verify_proof_dir(
@@ -141,30 +307,108 @@ def verify_proof_dir(
     trusted_fps: frozenset[str] | None = None,
     ots_backend: OtsBackend | None = None,
 ) -> VerifyResult:
-    """Strictly verify a proof directory and optionally compare a work directory's dirhash."""
+    """Strictly verify a proof directory and optionally verify full or selectively disclosed work."""
     materials = read_proof_dir(proof_dir)
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend()
-    h_hex, proof_id, block_height = verify_proof_materials(
+    m_hex, proof_id, block_height = verify_proof_materials(
         materials,
         trusted_fps=trusted_fps,
         ots_backend=backend,
         strict_ots=True,
     )
+    inclusion = _read_optional_inclusion(proof_dir, materials.digest_merkle_v1)
 
-    work_verified = False
-    if work_dir is not None:
-        actual_raw = hash_directory(work_dir)
-        if format_h1(actual_raw) != materials.digest_h1:
+    if work_dir is None:
+        return VerifyResult(
+            digest_hex=m_hex,
+            proof_id=proof_id,
+            author_fingerprint=public_key_fingerprint(materials.author_pub),
+            block_height=block_height,
+            work_verified=False,
+        )
+
+    if inclusion is None:
+        tree = merkle_from_directory(work_dir)
+        if format_merkle_v1(tree.root) != materials.digest_merkle_v1:
             raise VerificationError(
-                f"work directory digest mismatch: expected h1/{h_hex}, "
-                f"got h1/{digest_hex(actual_raw)}"
+                f"work directory digest mismatch: expected {DIGEST_SCHEME}/{m_hex}, "
+                f"got {DIGEST_SCHEME}/{digest_hex(tree.root)}"
             )
-        work_verified = True
+        return VerifyResult(
+            digest_hex=m_hex,
+            proof_id=proof_id,
+            author_fingerprint=public_key_fingerprint(materials.author_pub),
+            block_height=block_height,
+            work_verified=True,
+            work_mode="full",
+            verified_files=len(tree.leaves),
+            total_files=len(tree.leaves),
+        )
 
-    return VerifyResult(
-        digest_hex=h_hex,
-        proof_id=proof_id,
-        author_fingerprint=public_key_fingerprint(materials.author_pub),
-        block_height=block_height,
-        work_verified=work_verified,
-    )
+    expected_root = bytes.fromhex(m_hex)
+    if work_dir.is_symlink():
+        raise VerificationError(f"symlink not allowed: {work_dir}")
+
+    if work_dir.is_dir():
+        disk_files = scan_directory_files(work_dir)
+        disk_map = dict(disk_files)
+        expected_paths = {entry.path for entry in inclusion.files}
+        missing = sorted(expected_paths - set(disk_map))
+        if missing:
+            names = ", ".join(p.decode("utf-8", errors="replace") for p in missing)
+            raise VerificationError(f"missing disclosed file(s) in work directory: {names}")
+        extra = sorted(set(disk_map) - expected_paths)
+        if extra:
+            names = ", ".join(p.decode("utf-8", errors="replace") for p in extra)
+            raise VerificationError(f"unexpected unverified file(s) in work directory: {names}")
+
+        for entry in inclusion.files:
+            file_sha = hash_regular_file(disk_map[entry.path], entry.path)
+            verify_inclusion_proof(
+                entry.path,
+                file_sha,
+                index=entry.index,
+                tree_size=inclusion.tree_size,
+                audit_path=entry.audit_path,
+                expected_root=expected_root,
+            )
+        return VerifyResult(
+            digest_hex=m_hex,
+            proof_id=proof_id,
+            author_fingerprint=public_key_fingerprint(materials.author_pub),
+            block_height=block_height,
+            work_verified=True,
+            work_mode="selective",
+            verified_files=len(inclusion.files),
+            total_files=inclusion.tree_size,
+        )
+
+    if work_dir.is_file():
+        if len(inclusion.files) != 1:
+            raise VerificationError(
+                f"inclusion proof covers {len(inclusion.files)} files; "
+                "pass a directory containing all disclosed files"
+            )
+        entry = inclusion.files[0]
+        file_sha = hash_regular_file(work_dir, entry.path)
+        verify_inclusion_proof(
+            entry.path,
+            file_sha,
+            index=entry.index,
+            tree_size=inclusion.tree_size,
+            audit_path=entry.audit_path,
+            expected_root=expected_root,
+        )
+        return VerifyResult(
+            digest_hex=m_hex,
+            proof_id=proof_id,
+            author_fingerprint=public_key_fingerprint(materials.author_pub),
+            block_height=block_height,
+            work_verified=True,
+            work_mode="selective",
+            verified_files=1,
+            total_files=inclusion.tree_size,
+            matched_path=entry.path.decode("utf-8"),
+        )
+
+    raise VerificationError(f"expected directory or regular file: {work_dir}")

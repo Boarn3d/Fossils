@@ -22,7 +22,7 @@ from conftest import (
 
 from fossils.cli import main
 from fossils.config import Config
-from fossils.dirhash import format_h1, hash_tree
+from fossils.merkle import format_merkle_v1, merkle_from_tree
 from fossils.git import (
     ConfigError,
     ConflictError,
@@ -202,7 +202,7 @@ def test_multi_device_full_deltas_cache_rebuild_divergence_and_untrusted_recover
         age_identities=[identity],
         trusted_fingerprints=[author_fp],
     )
-    d4 = format_h1(hash_tree(repo_a, c4))
+    d4 = format_merkle_v1(merkle_from_tree(repo_a, c4).root)
     pub = derive_public_key(ssh_ed25519_key)
     sig4 = sign_digest(d4, ssh_ed25519_key)
     ots4 = make_fake_ots_proof(d4 + sig4, block_height=810020)
@@ -990,7 +990,7 @@ def test_protocol_manual_recovery_script_end_to_end(
     rec_repo = Repo.open(r_full)
     rmap = load_records_map(rec_repo, rec_repo.resolve_ref(RECORDS_REF) or "")
     assert set(rmap.proofs) >= {h1, h3}
-    h3_tree = rec_repo.resolve_ref(f"{RECORDS_REF}:proofs/h1/{h3}")
+    h3_tree = rec_repo.resolve_ref(f"{RECORDS_REF}:proofs/merkle-v1/{h3}")
     assert h3_tree is not None
     chosen_pid, _, height = select_earliest_proof(
         rec_repo,

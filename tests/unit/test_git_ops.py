@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from conftest import commit_file, git
 
-from fossils.dirhash import reject_git_lfs_pointers
+from fossils.merkle import reject_git_lfs_pointers
 from fossils.git import (
     ConfigError,
     ConflictError,

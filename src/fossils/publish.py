@@ -18,6 +18,7 @@ from fossils.git import (
     ls_remote_head,
     redact_url,
 )
+from fossils.merkle import DIGEST_SCHEME
 from fossils.ots import CliOtsBackend, OtsBackend
 from fossils.records import (
     RECORDS_REF,
@@ -27,7 +28,7 @@ from fossils.records import (
     parse_version_selector,
     read_proofs_subtree_batch,
     select_earliest_proof,
-    validate_digest_h1,
+    validate_digest_merkle_v1,
     verify_proof_materials,
     write_proof_tree,
 )
@@ -156,11 +157,11 @@ def _select_and_verify_proofs(
         _, local_proofs = read_proofs_subtree_batch(repo, proofs_tree)
         if not local_proofs:
             raise VerificationError("no formal proofs found in refs/fossils/records")
-        for (h_hex, pid), materials in sorted(local_proofs.items()):
-            if (h_hex, pid) in remote_proofs:
-                if remote_proofs[(h_hex, pid)] != materials:
+        for (m_hex, pid), materials in sorted(local_proofs.items()):
+            if (m_hex, pid) in remote_proofs:
+                if remote_proofs[(m_hex, pid)] != materials:
                     raise VerificationError(
-                        f"immutable proof path conflict at proofs/h1/{h_hex}/{pid}/"
+                        f"immutable proof path conflict at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
                     )
                 continue
             verify_proof_materials(
@@ -168,26 +169,26 @@ def _select_and_verify_proofs(
                 trusted_fps=trusted_fps,
                 ots_backend=backend,
                 strict_ots=True,
-                expected_h=h_hex,
+                expected_m=m_hex,
                 expected_pid=pid,
             )
         return local_proofs
 
     assert version is not None
-    h_hex = parse_version_selector(repo, version)
-    h_tree = repo.resolve_ref(f"{records_oid}:proofs/h1/{h_hex}")
-    if h_tree is None:
-        raise VerificationError(f"no formal proof found for h1/{h_hex}")
+    m_hex = parse_version_selector(repo, version)
+    m_tree = repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}/{m_hex}")
+    if m_tree is None:
+        raise VerificationError(f"no formal proof found for {DIGEST_SCHEME}/{m_hex}")
 
     chosen_pid, chosen_materials, _ = select_earliest_proof(
         repo,
-        h_tree,
-        h_hex,
+        m_tree,
+        m_hex,
         trusted_fps=trusted_fps,
         ots_backend=backend,
         strict_ots=True,
     )
-    return {(h_hex, chosen_pid): chosen_materials}
+    return {(m_hex, chosen_pid): chosen_materials}
 
 
 def _parse_public_tip(
@@ -213,15 +214,15 @@ def _parse_public_tip(
         raise VerificationError("expected proofs/ directory in public branch root")
 
     tree_oids, remote_proofs = read_proofs_subtree_batch(pub_repo, root[b"proofs"].oid)
-    for (h_hex, pid), materials in remote_proofs.items():
-        actual_h = validate_digest_h1(materials.digest_h1)
-        if actual_h != h_hex:
+    for (m_hex, pid), materials in remote_proofs.items():
+        actual_m = validate_digest_merkle_v1(materials.digest_merkle_v1)
+        if actual_m != m_hex:
             raise VerificationError(
-                f"remote public proof digest mismatch at proofs/h1/{h_hex}/{pid}/"
+                f"remote public proof digest mismatch at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
             )
         if compute_proof_id(materials) != pid:
             raise VerificationError(
-                f"remote public proof-id mismatch at proofs/h1/{h_hex}/{pid}/"
+                f"remote public proof-id mismatch at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
             )
     return root_tree, tree_oids, remote_proofs
 
@@ -320,15 +321,15 @@ def publish_proofs(
         merged_proofs = dict(remote_proofs)
         newly_added: list[str] = []
         for key, mat in sorted(selected.items()):
-            h_hex, pid = key
+            m_hex, pid = key
             if key in merged_proofs:
                 if merged_proofs[key] != mat:
                     raise VerificationError(
-                        f"immutable proof path conflict at proofs/h1/{h_hex}/{pid}/"
+                        f"immutable proof path conflict at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
                     )
             else:
                 merged_proofs[key] = mat
-                newly_added.append(f"proofs/h1/{h_hex}/{pid}/")
+                newly_added.append(f"proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/")
 
         new_root_tree = _build_public_root_tree(pub_repo, merged_proofs, remote_tree_oids)
         if remote_head is not None and new_root_tree == remote_root_tree:
@@ -398,13 +399,13 @@ def audit_public_branch(
         _, _, remote_proofs = _parse_public_tip(pub_repo, fetched_head)
         if remote_proofs:
             trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
-            for (h_hex, pid), materials in sorted(remote_proofs.items()):
+            for (m_hex, pid), materials in sorted(remote_proofs.items()):
                 verify_proof_materials(
                     materials,
                     trusted_fps=trusted_fps,
                     ots_backend=backend,
                     strict_ots=strict_ots,
-                    expected_h=h_hex,
+                    expected_m=m_hex,
                     expected_pid=pid,
                 )
         return PublicAuditResult(

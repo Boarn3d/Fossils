@@ -19,8 +19,8 @@ from conftest import (
 
 from fossils.cli import main
 from fossils.config import Config
-from fossils.dirhash import digest_hex, format_h1, hash_tree
-from fossils.export import export_proof, verify_proof_dir
+from fossils.merkle import digest_hex, format_merkle_v1, merkle_from_tree
+from fossils.export import export_proof, export_proof_from_dir, verify_proof_dir
 from fossils.git import ConfigError, Repo, VerificationError
 from fossils.records import RECORDS_REF, ProofMaterials
 from fossils.signing import (
@@ -52,8 +52,8 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
 
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
-    v1_raw = hash_tree(repo, v1_oid)
-    v1_h1 = format_h1(v1_raw).decode("ascii").strip()
+    v1_raw = merkle_from_tree(repo, v1_oid).root
+    v1_m1 = format_merkle_v1(v1_raw).decode("ascii").strip()
     v1_hex = digest_hex(v1_raw)
 
     # Step 1: Stamp v1 (pending).
@@ -78,7 +78,7 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
 
     # Also admit an earlier-block second proof for the SAME v1 content to test selection.
     trusted = trusted_fingerprint_set(repo, cfg)
-    d_bytes = format_h1(v1_raw)
+    d_bytes = format_merkle_v1(v1_raw)
     pub = derive_public_key(ssh_ed25519_key)
     sig = sign_digest(d_bytes, ssh_ed25519_key)
     earlier_ots = make_fake_ots_proof(d_bytes + sig, block_height=810000)
@@ -90,34 +90,37 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
         ots_backend=backend,
     )
 
-    # Step 4: Offline export (explicitly simulate NO Bitcoin node!) by both h1: and h1-hex:.
+    # Step 4: Offline export (explicitly simulate NO Bitcoin node!) by merkle-v1:<base64>.
     offline_backend = FakeOtsBackend(no_bitcoin_node=True)
-    export_dir_h1 = tmp_path / "export_h1"
-    res_h1 = export_proof(
+    export_dir_m1 = tmp_path / "export_m1"
+    res_m1 = export_proof(
         repo,
         cfg,
-        version=v1_h1,
-        dest=export_dir_h1,
+        version=v1_m1,
+        dest=export_dir_m1,
         ots_backend=offline_backend,
     )
-    assert res_h1.digest_hex == v1_hex
-    assert res_h1.proof_id == pid_earlier  # default picks earliest Bitcoin block height
-    assert res_h1.block_height == 810000
-    assert res_h1.file_count == 3
+    assert res_m1.digest_hex == v1_hex
+    assert res_m1.proof_id == pid_earlier  # default picks earliest Bitcoin block height
+    assert res_m1.block_height == 810000
+    assert res_m1.file_count == 3
+    assert res_m1.total_files == 3
+    assert res_m1.selective is False
     assert offline_backend.verify_strict_calls == 0
     assert offline_backend.inspect_structure_calls >= 2
-    assert (export_dir_h1 / "work" / "a.md").read_bytes() == b"A\n"
-    assert (export_dir_h1 / "work" / "b.md").read_bytes() == b"B"
-    assert (export_dir_h1 / "work" / "bin" / "run.sh").read_bytes() == b"#!/bin/sh\necho ok\n"
-    assert (export_dir_h1 / "VERIFY.md").is_file()
+    assert (export_dir_m1 / "work" / "a.md").read_bytes() == b"A\n"
+    assert (export_dir_m1 / "work" / "b.md").read_bytes() == b"B"
+    assert (export_dir_m1 / "work" / "bin" / "run.sh").read_bytes() == b"#!/bin/sh\necho ok\n"
+    assert (export_dir_m1 / "VERIFY.md").is_file()
+    assert not (export_dir_m1 / "proof" / "inclusion.json").exists()
 
-    # Export into an existing empty directory using h1:<base64> also selects earliest proof.
+    # Export into an existing empty directory using merkle-v1:<base64> also selects earliest proof.
     export_dir_empty = tmp_path / "export_empty"
     export_dir_empty.mkdir()
     res_empty = export_proof(
         repo,
         cfg,
-        version=v1_h1,
+        version=v1_m1,
         dest=export_dir_empty,
         ots_backend=offline_backend,
     )
@@ -130,14 +133,14 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
         export_proof(
             repo,
             cfg,
-            version=v1_h1,
-            dest=export_dir_h1,
+            version=v1_m1,
+            dest=export_dir_m1,
             ots_backend=offline_backend,
         )
 
     # Step 5: Two-stage verification (proof-only, then proof + work).
     verify_backend = FakeOtsBackend()
-    vr1 = verify_proof_dir(export_dir_h1 / "proof", ots_backend=verify_backend)
+    vr1 = verify_proof_dir(export_dir_m1 / "proof", ots_backend=verify_backend)
     assert vr1.digest_hex == v1_hex
     assert vr1.proof_id == pid_earlier
     assert vr1.block_height == 810000
@@ -145,34 +148,36 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     assert vr1.author_fingerprint == public_key_fingerprint(pub)
 
     vr2 = verify_proof_dir(
-        export_dir_h1 / "proof",
-        work_dir=export_dir_h1 / "work",
+        export_dir_m1 / "proof",
+        work_dir=export_dir_m1 / "work",
         trusted_fps=trusted,
         ots_backend=verify_backend,
     )
     assert vr2.work_verified is True
+    assert vr2.work_mode == "full"
+    assert vr2.verified_files == 3
 
-    # Step 6: 1-byte tamper in work, digest.h1, author.pub, work.sig, or signed.ots must fail!
+    # Step 6: 1-byte tamper in work, digest.merkle-v1, author.pub, work.sig, or signed.ots must fail!
     # 6a. Tamper work file
-    work_a = export_dir_h1 / "work" / "a.md"
+    work_a = export_dir_m1 / "work" / "a.md"
     orig_a = work_a.read_bytes()
     work_a.write_bytes(b"X\n")
     with pytest.raises(VerificationError, match="mismatch"):
         verify_proof_dir(
-            export_dir_h1 / "proof",
-            work_dir=export_dir_h1 / "work",
+            export_dir_m1 / "proof",
+            work_dir=export_dir_m1 / "work",
             ots_backend=verify_backend,
         )
     work_a.write_bytes(orig_a)
 
     # 6b. Tamper each of the 4 proof files by 1 byte
-    for fname in ("digest.h1", "author.pub", "work.sig", "signed.ots"):
-        fpath = export_dir_h1 / "proof" / fname
+    for fname in ("digest.merkle-v1", "author.pub", "work.sig", "signed.ots"):
+        fpath = export_dir_m1 / "proof" / fname
         orig = fpath.read_bytes()
         idx = len(orig) // 2
         fpath.write_bytes(orig[:idx] + bytes([orig[idx] ^ 0x01]) + orig[idx + 1 :])
         with pytest.raises(VerificationError):
-            verify_proof_dir(export_dir_h1 / "proof", ots_backend=verify_backend)
+            verify_proof_dir(export_dir_m1 / "proof", ots_backend=verify_backend)
         fpath.write_bytes(orig)
 
 
@@ -224,14 +229,14 @@ def test_independent_verification_from_exported_verify_md(
         check=False,
     )
     assert proc1.returncode == 0, (proc1.stdout, proc1.stderr)
-    assert b'Good "fossils-v1" signature' in proc1.stdout + proc1.stderr
+    assert b'Good "fossils-v2" signature' in proc1.stdout + proc1.stderr
 
     # Verify the assembled `signed` file matches the OTS proof root SHA-256.
     signed_bytes = (export_dir / "signed").read_bytes()
     ots_bytes = (export_dir / "signed.ots").read_bytes()
     assert hashlib.sha256(signed_bytes).digest() in ots_bytes
 
-    # Run block 2 (standalone Python Go dirhash script checking work/ vs proof/digest.h1).
+    # Run block 2 (standalone Python Merkle script checking work/ vs proof/digest.merkle-v1).
     proc2 = subprocess.run(
         ["sh", "-eu"],
         cwd=export_dir,
@@ -241,7 +246,7 @@ def test_independent_verification_from_exported_verify_md(
         check=False,
     )
     assert proc2.returncode == 0, (proc2.stdout, proc2.stderr)
-    assert b"Snapshot matches the signed Go dirhash (h1)." in proc2.stdout
+    assert b"Full snapshot (2 files) matches signed Merkle root (merkle-v1)." in proc2.stdout
 
 
 def test_cli_stamp_export_verify_and_arg_validation(
@@ -280,7 +285,7 @@ def test_cli_stamp_export_verify_and_arg_validation(
     # export via CLI.
     out_dir = tmp_path / "cli_export"
     assert main(["export", "HEAD", str(out_dir)]) == 0
-    assert "exported h1/" in capsys.readouterr().out
+    assert "exported merkle-v1/" in capsys.readouterr().out
 
     # Mutual exclusion: verify <proof> <work> --work <work> -> exit 2.
     rc = main(["verify", str(out_dir / "proof"), str(out_dir / "work"), "--work", str(out_dir)])
@@ -294,7 +299,7 @@ def test_cli_stamp_export_verify_and_arg_validation(
     assert main(["verify", str(out_dir / "proof"), "--work", str(out_dir / "work")]) == 0
     out = capsys.readouterr().out
     assert "block 840000" in out
-    assert "work:        verified" in out
+    assert "work:        verified (full snapshot, 2 files)" in out
 
     # verify INSIDE a repo with a broken config.toml must fail loudly (exit 2), not silently ignore!
     monkeypatch.chdir(tmp_git_repo)
@@ -302,21 +307,21 @@ def test_cli_stamp_export_verify_and_arg_validation(
     assert main(["verify", str(out_dir / "proof")]) == 2
     assert "unknown config key" in capsys.readouterr().err
 
-    # verify_proof_dir rejects symlink proof file and oversized digest.h1 (>64 bytes).
+    # verify_proof_dir rejects symlink proof file and oversized digest.merkle-v1 (>64 bytes).
     bad_proof = tmp_path / "bad_proof"
     bad_proof.mkdir()
     for fname in ("author.pub", "work.sig", "signed.ots"):
         (bad_proof / fname).write_bytes((out_dir / "proof" / fname).read_bytes())
-    (bad_proof / "digest.h1").symlink_to(out_dir / "proof" / "digest.h1")
+    (bad_proof / "digest.merkle-v1").symlink_to(out_dir / "proof" / "digest.merkle-v1")
     with pytest.raises(VerificationError, match="symlink"):
         verify_proof_dir(bad_proof, ots_backend=backend)
-    (bad_proof / "digest.h1").unlink()
-    (bad_proof / "digest.h1").write_bytes(b"A" * 200)
+    (bad_proof / "digest.merkle-v1").unlink()
+    (bad_proof / "digest.merkle-v1").write_bytes(b"A" * 200)
     with pytest.raises(VerificationError, match="exceeds maximum"):
         verify_proof_dir(bad_proof, ots_backend=backend)
     # Named pipe (FIFO) in proof directory must fail immediately without blocking.
-    (bad_proof / "digest.h1").unlink()
-    os.mkfifo(bad_proof / "digest.h1")
+    (bad_proof / "digest.merkle-v1").unlink()
+    os.mkfifo(bad_proof / "digest.merkle-v1")
     with pytest.raises(VerificationError, match="regular file"):
         verify_proof_dir(bad_proof, ots_backend=backend)
 
@@ -368,3 +373,218 @@ def test_cli_stamp_update_rejects_oversized_ots_upgrade_from_shim(
     assert repo.resolve_ref(RECORDS_REF) is None
     pending_dirs = list((repo.common_dir / "fossils" / "pending").iterdir())
     assert len(pending_dirs) == 1
+
+
+def test_selective_disclosure_repo_and_standalone_dir_and_verify_md(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Selective `--only` export works from repo and standalone plain dir, and passes VERIFY.md."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    snapshot_files = {
+        "README.md": b"book overview\n",
+        "chapters/ch01.md": b"Chapter 1 secret draft\n",
+        "chapters/ch02.md": b"Chapter 2 private draft\n",
+        "chapters/ch03.md": b"Chapter 3 unpublished\n",
+        "figures/fig1.png": b"\x89PNG-fig1-bytes",
+        "notes/private.txt": b"do not disclose\n",
+    }
+    for rel, data in snapshot_files.items():
+        p = tmp_git_repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "manuscript v1")
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=860000, confirmed=True)
+    stamp(repo, cfg, ots_backend=backend)
+    stamp(repo, cfg, update_only=True, ots_backend=backend)
+
+    # 1. Repo selective export: 1 file + 1 directory -> 2 of 6 files disclosed, zero others leaked.
+    sel_dir = tmp_path / "selective_repo"
+    res_sel = export_proof(
+        repo,
+        cfg,
+        version="HEAD",
+        dest=sel_dir,
+        only=["chapters/ch01.md", "figures/"],
+        ots_backend=FakeOtsBackend(no_bitcoin_node=True),
+    )
+    assert res_sel.selective is True
+    assert res_sel.file_count == 2
+    assert res_sel.total_files == 6
+    assert (sel_dir / "proof" / "inclusion.json").is_file()
+    exported_work_files = sorted(
+        p.relative_to(sel_dir / "work").as_posix()
+        for p in (sel_dir / "work").rglob("*")
+        if p.is_file()
+    )
+    assert exported_work_files == ["chapters/ch01.md", "figures/fig1.png"]
+    # Undisclosed filenames must NOT appear anywhere in inclusion.json!
+    inc_text = (sel_dir / "proof" / "inclusion.json").read_text(encoding="utf-8")
+    for hidden in ("ch02.md", "ch03.md", "private.txt", "README.md"):
+        assert hidden not in inc_text
+
+    # Verify selective directory succeeds.
+    vr_sel = verify_proof_dir(sel_dir / "proof", work_dir=sel_dir / "work", ots_backend=backend)
+    assert vr_sel.work_verified is True
+    assert vr_sel.work_mode == "selective"
+    assert vr_sel.verified_files == 2
+    assert vr_sel.total_files == 6
+
+    # Standalone VERIFY.md script verifies the selective disclosure package without fossils!
+    verify_md = (sel_dir / "VERIFY.md").read_text(encoding="utf-8")
+    sh_blocks = re.findall(r"```sh\n(.*?)```", verify_md, flags=re.DOTALL)
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        ["sh", "-eu"],
+        cwd=sel_dir,
+        input=sh_blocks[1].encode("utf-8"),
+        env=clean_env,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert b"Verified 2 of 6 files against Merkle root (merkle-v1)." in proc.stdout
+
+    # 2. Full export first, then carve out a DIFFERENT single-file selective package completely
+    #    standalone (outside any Git repo) from the plain unencrypted directory + 4 proof files!
+    full_dir = tmp_path / "full_archive"
+    export_proof(
+        repo, cfg, version="HEAD", dest=full_dir, ots_backend=FakeOtsBackend(no_bitcoin_node=True)
+    )
+    outside = tmp_path / "no_git_here"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    monkeypatch.setattr("fossils.cli.CliOtsBackend", lambda *_a, **_k: backend)
+
+    single_dir = tmp_path / "standalone_single"
+    rc_exp = main(
+        [
+            "export",
+            "--work",
+            str(full_dir / "work"),
+            "--proof",
+            str(full_dir / "proof"),
+            str(single_dir),
+            "--only",
+            "chapters/ch02.md",
+        ]
+    )
+    assert rc_exp == 0
+    assert "selective 1 of 6 files" in capsys.readouterr().out
+
+    # Verify via CLI: both directory form AND standalone single-file convenience form!
+    assert main(["verify", str(single_dir / "proof"), str(single_dir / "work")]) == 0
+    assert "verified (selective disclosure, 1 of 6 files)" in capsys.readouterr().out
+
+    standalone_copy = tmp_path / "emailed_ch02.md"
+    standalone_copy.write_bytes(snapshot_files["chapters/ch02.md"])
+    assert main(["verify", str(single_dir / "proof"), str(standalone_copy)]) == 0
+    assert (
+        "verified (selective disclosure, 1 of 6 files: chapters/ch02.md)"
+        in capsys.readouterr().out
+    )
+
+    # Multi-file inclusion proof must reject passing a single file instead of a directory.
+    with pytest.raises(VerificationError, match="covers 2 files"):
+        verify_proof_dir(sel_dir / "proof", work_dir=standalone_copy, ots_backend=backend)
+
+    # 3. Fail-closed negative checks on selective disclosure & CLI guards.
+    # 3a. Extra unverified smuggled file in work/ must fail.
+    smuggled = sel_dir / "work" / "extra.txt"
+    smuggled.write_bytes(b"unverified")
+    with pytest.raises(VerificationError, match="unexpected unverified file"):
+        verify_proof_dir(sel_dir / "proof", work_dir=sel_dir / "work", ots_backend=backend)
+    smuggled.unlink()
+
+    # 3b. Missing disclosed file in work/ must fail.
+    ch1_path = sel_dir / "work" / "chapters" / "ch01.md"
+    orig_ch1 = ch1_path.read_bytes()
+    ch1_path.unlink()
+    with pytest.raises(VerificationError, match="missing disclosed file"):
+        verify_proof_dir(sel_dir / "proof", work_dir=sel_dir / "work", ots_backend=backend)
+
+    # 3c. 1-byte tamper in disclosed file must fail.
+    ch1_path.write_bytes(b"Chapter 1 TAMPERED!\n")
+    with pytest.raises(VerificationError, match="Merkle inclusion proof mismatch"):
+        verify_proof_dir(sel_dir / "proof", work_dir=sel_dir / "work", ots_backend=backend)
+    ch1_path.write_bytes(orig_ch1)
+
+    # 3d. Corrupt inclusion.json must fail EVEN on proof-only verify (work_dir=None).
+    inc_path = sel_dir / "proof" / "inclusion.json"
+    orig_inc = inc_path.read_bytes()
+    inc_path.write_bytes(b"{corrupt")
+    with pytest.raises(VerificationError, match="invalid inclusion.json"):
+        verify_proof_dir(sel_dir / "proof", ots_backend=backend)
+    inc_path.write_bytes(orig_inc)
+
+    # 3e. Unmatched --only selector and mismatched CLI --work/--proof flags fail closed (exit 2).
+    with pytest.raises(ConfigError, match="matched no files"):
+        export_proof_from_dir(
+            work_dir=full_dir / "work",
+            proof_dir=full_dir / "proof",
+            dest=tmp_path / "never_created",
+            only=["no/such/file.md"],
+            ots_backend=backend,
+        )
+    assert main(["export", "--work", str(full_dir / "work"), str(tmp_path / "x")]) == 2
+    capsys.readouterr()
+
+    # 4. Standalone full export (no --only) verifies cleanly; 1-byte source mismatch fails closed.
+    standalone_full = tmp_path / "standalone_full"
+    res_sfull = export_proof_from_dir(
+        work_dir=full_dir / "work",
+        proof_dir=full_dir / "proof",
+        dest=standalone_full,
+        ots_backend=FakeOtsBackend(no_bitcoin_node=True),
+    )
+    assert res_sfull.selective is False
+    assert res_sfull.file_count == 6
+    assert not (standalone_full / "proof" / "inclusion.json").exists()
+    vr_sfull = verify_proof_dir(
+        standalone_full / "proof",
+        work_dir=standalone_full / "work",
+        ots_backend=backend,
+    )
+    assert vr_sfull.work_verified is True
+    assert vr_sfull.work_mode == "full"
+
+    # Tamper 1 byte in standalone work_dir -> export_proof_from_dir fails closed before creating dest.
+    tampered_readme = full_dir / "work" / "README.md"
+    orig_readme = tampered_readme.read_bytes()
+    tampered_readme.write_bytes(b"TAMPERED\n")
+    with pytest.raises(VerificationError, match="work directory digest mismatch"):
+        export_proof_from_dir(
+            work_dir=full_dir / "work",
+            proof_dir=full_dir / "proof",
+            dest=tmp_path / "should_not_exist",
+            ots_backend=backend,
+        )
+    assert not (tmp_path / "should_not_exist").exists()
+    tampered_readme.write_bytes(orig_readme)
+
+    # Standalone CLI export inside a repo with broken config.toml must fail loudly (exit 2).
+    monkeypatch.chdir(tmp_git_repo)
+    Config.path_for(Repo.open(tmp_git_repo)).write_text(
+        '[keys]\nsign_key = "typo"\n', encoding="utf-8"
+    )
+    assert (
+        main(
+            [
+                "export",
+                "--work",
+                str(full_dir / "work"),
+                "--proof",
+                str(full_dir / "proof"),
+                str(tmp_path / "broken_cfg_export"),
+            ]
+        )
+        == 2
+    )
+    assert "unknown config key" in capsys.readouterr().err

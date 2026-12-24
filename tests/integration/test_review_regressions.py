@@ -912,14 +912,14 @@ def test_sync_crash_recovery_preserves_cache_and_retries_cleanly(
     assert cache.synced_work_branch() == "main"
 
 
-def test_git_lfs_pointers_rejected_fail_closed_by_dirhash_stamp_and_epush(
+def test_git_lfs_pointers_rejected_fail_closed_by_merkle_stamp_and_epush(
     tmp_path: Path,
     bare_git_repo: Path,
     age_keypair: tuple[str, Path],
     ssh_ed25519_key: Path,
 ) -> None:
-    """Git LFS v1 pointer blobs are rejected by hash_tree/hash_directory/stamp/epush without false positives."""
-    from fossils.dirhash import hash_directory, hash_tree, is_git_lfs_pointer
+    """Git LFS v1 pointer blobs are rejected by merkle_from_tree/directory/stamp/epush without false positives."""
+    from fossils.merkle import is_git_lfs_pointer, merkle_from_directory, merkle_from_tree
 
     lfs_pointer = (
         b"version https://git-lfs.github.com/spec/v1\n"
@@ -947,21 +947,21 @@ def test_git_lfs_pointers_rejected_fail_closed_by_dirhash_stamp_and_epush(
     repo = Repo.open(dev)
     cfg = Config.from_repo(repo)
 
-    # Normal doc mentioning Git LFS works in both hash_tree and epush.
+    # Normal doc mentioning Git LFS works in both merkle_from_tree and epush.
     c1 = _commit(dev, "notes.md", doc_mentioning_lfs, "normal doc")
-    hash_tree(repo, c1)
+    merkle_from_tree(repo, c1)
     r1 = epush(repo, cfg)
     assert r1.outer_commit is not None
 
-    # Committing a real LFS pointer fails closed in hash_tree, hash_directory, stamp, and delta epush.
+    # Committing a real LFS pointer fails closed in merkle_from_tree, merkle_from_directory, stamp, and delta epush.
     c2 = _commit(dev, "media.bin", lfs_pointer, "add lfs pointer")
     with pytest.raises(VerificationError, match="Git LFS pointer"):
-        hash_tree(repo, c2)
+        merkle_from_tree(repo, c2)
     lfs_work = tmp_path / "lfs_work"
     lfs_work.mkdir()
     (lfs_work / "media.bin").write_bytes(lfs_pointer)
     with pytest.raises(VerificationError, match="Git LFS pointer"):
-        hash_directory(lfs_work)
+        merkle_from_directory(lfs_work)
     with pytest.raises(VerificationError, match="Git LFS pointer"):
         stamp(repo, cfg, target=c2, ots_backend=FakeOtsBackend(confirmed=False))
     with pytest.raises(VerificationError, match="Git LFS pointer"):

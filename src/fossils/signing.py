@@ -13,7 +13,7 @@ from pathlib import Path
 from fossils.config import Config
 from fossils.git import ConfigError, FossilsError, Repo, VerificationError
 
-SIGNATURE_NAMESPACE = "fossils-v1"
+SIGNATURE_NAMESPACE = "fossils-v2"
 _KEY_TYPE = b"ssh-ed25519"
 _ED25519_BLOB_PREFIX = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 _ED25519_BLOB_LEN = len(_ED25519_BLOB_PREFIX) + 32
@@ -162,14 +162,14 @@ def trusted_fingerprint_set(
     return frozenset(trusted)
 
 
-def sign_digest(digest_h1: bytes, signing_key: Path) -> bytes:
-    """Produce a detached OpenSSH signature for `digest_h1` under namespace `fossils-v1`."""
+def sign_digest(digest_bytes: bytes, signing_key: Path) -> bytes:
+    """Produce a detached OpenSSH signature for `digest_bytes` under namespace `fossils-v2`."""
     if not signing_key.is_file():
         raise ConfigError(f"signing key not found: {signing_key}")
 
     with tempfile.TemporaryDirectory(prefix="fossils-sign-") as tmpdir:
-        msg_path = Path(tmpdir) / "digest.h1"
-        msg_path.write_bytes(digest_h1)
+        msg_path = Path(tmpdir) / "digest.merkle-v1"
+        msg_path.write_bytes(digest_bytes)
         proc = _run_ssh_keygen(
             ["-Y", "sign", "-f", str(signing_key), "-n", SIGNATURE_NAMESPACE, str(msg_path)]
         )
@@ -182,8 +182,8 @@ def sign_digest(digest_h1: bytes, signing_key: Path) -> bytes:
         return sig_path.read_bytes()
 
 
-def verify_signature(digest_h1: bytes, author_pub: bytes, work_sig: bytes) -> None:
-    """Verify a detached OpenSSH signature against normalized `author_pub` and `digest_h1`."""
+def verify_signature(digest_bytes: bytes, author_pub: bytes, work_sig: bytes) -> None:
+    """Verify a detached OpenSSH signature against normalized `author_pub` and `digest_bytes`."""
     normalized = normalize_public_key(author_pub)
     if author_pub != normalized:
         raise VerificationError(
@@ -212,7 +212,7 @@ def verify_signature(digest_h1: bytes, author_pub: bytes, work_sig: bytes) -> No
                 "-s",
                 str(sig_file),
             ],
-            input_bytes=digest_h1,
+            input_bytes=digest_bytes,
         )
 
     if proc.returncode != 0:

@@ -17,7 +17,7 @@ from conftest import (
 
 from fossils.cli import main
 from fossils.config import Config
-from fossils.dirhash import format_h1, hash_tree
+from fossils.merkle import format_merkle_v1, merkle_from_tree
 from fossils.git import (
     ConfigError,
     ConflictError,
@@ -89,9 +89,9 @@ def test_publish_same_repo_branch_and_independent_archive_with_zero_leakage(
     # Push encrypted backup onto vault's `main` branch first.
     epush(repo, cfg)
 
-    # 1. Single-proof publish by `h1:<base64>` onto vault's `proofs` branch:
+    # 1. Single-proof publish by `merkle-v1:<base64>` onto vault's `proofs` branch:
     #    must select ONLY earliest proof for h1 (not pid1_later, not h2) and NEVER touch snapshots/.
-    h1_b64 = format_h1(hash_tree(repo, c1)).decode("ascii").strip()
+    h1_b64 = format_merkle_v1(merkle_from_tree(repo, c1).root).decode("ascii").strip()
 
     orig_resolve = Repo.resolve_ref
     touched_specs: list[str] = []
@@ -112,12 +112,12 @@ def test_publish_same_repo_branch_and_independent_archive_with_zero_leakage(
     monkeypatch.setattr(Repo, "resolve_ref", orig_resolve)
 
     assert res1.nothing_to_publish is False
-    assert res1.published_paths == (f"proofs/h1/{h1}/{pid1_early}/",)
+    assert res1.published_paths == (f"proofs/merkle-v1/{h1}/{pid1_early}/",)
     assert not any("snapshots" in spec for spec in touched_specs)
 
     vault_repo = Repo(toplevel=bare_git_repo, common_dir=bare_git_repo)
     vault_paths = {e.path.decode() for e in vault_repo.ls_tree_recursive(res1.commit_oid)}
-    assert f"proofs/h1/{h1}/{pid1_early}/digest.h1" in vault_paths
+    assert f"proofs/merkle-v1/{h1}/{pid1_early}/digest.merkle-v1" in vault_paths
     assert not any(pid1_later in p for p in vault_paths)
     assert not any(h2 in p for p in vault_paths)
 
@@ -143,7 +143,7 @@ def test_publish_same_repo_branch_and_independent_archive_with_zero_leakage(
         branch="main",
         ots_backend=backend,
     )
-    assert res_arch1.published_paths == (f"proofs/h1/{h1}/{pid1_early}/",)
+    assert res_arch1.published_paths == (f"proofs/merkle-v1/{h1}/{pid1_early}/",)
 
     res_arch_all = publish_proofs(
         repo,
@@ -154,8 +154,8 @@ def test_publish_same_repo_branch_and_independent_archive_with_zero_leakage(
         ots_backend=backend,
     )
     assert set(res_arch_all.published_paths) == {
-        f"proofs/h1/{h1}/{pid1_later}/",
-        f"proofs/h1/{h2}/{pid2}/",
+        f"proofs/merkle-v1/{h1}/{pid1_later}/",
+        f"proofs/merkle-v1/{h2}/{pid2}/",
     }
 
     # Verify zero private commit or work blob leakage on BOTH `vault:proofs` and `archive:main`!
@@ -210,14 +210,14 @@ def test_publish_all_preserves_remote_proofs_and_template_updates_and_immutabili
         branch="proofs",
         ots_backend=backend,
     )
-    assert res_b.published_paths == (f"proofs/h1/{h2}/{pid2}/",)
+    assert res_b.published_paths == (f"proofs/merkle-v1/{h2}/{pid2}/",)
     assert res_b.commit_oid != res_a.commit_oid
 
     # Both Device A's proof and Device B's proof coexist, and root README.md was updated.
     bare_repo = Repo(toplevel=bare_git_repo, common_dir=bare_git_repo)
     paths = {e.path.decode() for e in bare_repo.ls_tree_recursive(res_b.commit_oid)}
-    assert f"proofs/h1/{h1}/{pid1}/digest.h1" in paths
-    assert f"proofs/h1/{h2}/{pid2}/digest.h1" in paths
+    assert f"proofs/merkle-v1/{h1}/{pid1}/digest.merkle-v1" in paths
+    assert f"proofs/merkle-v1/{h2}/{pid2}/digest.merkle-v1" in paths
     readme = subprocess.run(
         ["git", "cat-file", "blob", f"{res_b.commit_oid}:README.md"],
         cwd=bare_git_repo,
@@ -226,11 +226,11 @@ def test_publish_all_preserves_remote_proofs_and_template_updates_and_immutabili
     ).stdout
     assert readme == b"# Updated Fossils README v2\n"
 
-    # Now tamper 1 byte of remote `proofs/h1/<h1>/<pid1>/work.sig` -> republishing MUST abort!
+    # Now tamper 1 byte of remote `proofs/merkle-v1/<h1>/<pid1>/work.sig` -> republishing MUST abort!
     tamper_dir = _init_repo(tmp_path / "tamper")
     _git(tamper_dir, "fetch", str(bare_git_repo), "refs/heads/proofs:refs/heads/proofs")
     _git(tamper_dir, "checkout", "proofs")
-    sig_file = tamper_dir / "proofs" / "h1" / h1 / pid1 / "work.sig"
+    sig_file = tamper_dir / "proofs" / "merkle-v1" / h1 / pid1 / "work.sig"
     orig_sig = sig_file.read_bytes()
     sig_file.write_bytes(orig_sig[:-1] + bytes([orig_sig[-1] ^ 0x01]))
     _git(tamper_dir, "add", "-A")
@@ -335,13 +335,13 @@ def test_publish_concurrent_push_retries_and_merges_without_force(
         branch="proofs",
         ots_backend=backend,
     )
-    assert res_a.published_paths == (f"proofs/h1/{h3}/{pid3}/",)
+    assert res_a.published_paths == (f"proofs/merkle-v1/{h3}/{pid3}/",)
 
     bare_repo = Repo(toplevel=bare_git_repo, common_dir=bare_git_repo)
     paths = {e.path.decode() for e in bare_repo.ls_tree_recursive(res_a.commit_oid)}
-    assert f"proofs/h1/{h1}/{pid1}/digest.h1" in paths
-    assert f"proofs/h1/{h2}/{pid2}/digest.h1" in paths
-    assert f"proofs/h1/{h3}/{pid3}/digest.h1" in paths
+    assert f"proofs/merkle-v1/{h1}/{pid1}/digest.merkle-v1" in paths
+    assert f"proofs/merkle-v1/{h2}/{pid2}/digest.merkle-v1" in paths
+    assert f"proofs/merkle-v1/{h3}/{pid3}/digest.merkle-v1" in paths
 
 
 def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
@@ -504,7 +504,7 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
         publish_remote="pub_alias",
         publish_branch="proofs",
     )
-    h1_b64 = format_h1(hash_tree(repo, c1)).decode("ascii").strip()
+    h1_b64 = format_merkle_v1(merkle_from_tree(repo, c1).root).decode("ascii").strip()
     assert main(["publish", h1_b64]) == 0
     assert "published to pub_alias (proofs @" in capsys.readouterr().out
     assert main(["publish", h1_b64]) == 0
@@ -517,7 +517,7 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
             remote_url="https://***@example.com/org/proofs.git",
             branch="proofs",
             commit_oid="a" * 40,
-            published_paths=(f"proofs/h1/{h1}/pid/",),
+            published_paths=(f"proofs/merkle-v1/{h1}/pid/",),
             nothing_to_publish=False,
         ),
     )
@@ -604,9 +604,9 @@ def test_publish_merges_when_remote_advances_between_ls_remote_and_fetch(
 
     # All three proofs (c1, c2, c3) must be present at the public branch tip!
     tip_files = set(_git(pub_bare, "ls-tree", "-r", "--name-only", res.commit_oid).splitlines())
-    assert f"proofs/h1/{h1}/{pid1}/digest.h1" in tip_files
-    assert f"proofs/h1/{h2}/{pid2}/digest.h1" in tip_files
-    assert f"proofs/h1/{h3}/{pid3}/digest.h1" in tip_files
+    assert f"proofs/merkle-v1/{h1}/{pid1}/digest.merkle-v1" in tip_files
+    assert f"proofs/merkle-v1/{h2}/{pid2}/digest.merkle-v1" in tip_files
+    assert f"proofs/merkle-v1/{h3}/{pid3}/digest.merkle-v1" in tip_files
 
     # Tampering one remote proof file (mismatching its <proof-id> folder name) must be
     # rejected even when publishing a DIFFERENT proof with --all!
@@ -614,7 +614,7 @@ def test_publish_merges_when_remote_advances_between_ls_remote_and_fetch(
     _git(tmp_path, "clone", "--branch", "proofs", str(pub_bare), str(tamper_ws))
     _git(tamper_ws, "config", "user.name", "Attacker")
     _git(tamper_ws, "config", "user.email", "a@example.com")
-    target_sig = tamper_ws / "proofs" / "h1" / h1 / pid1 / "work.sig"
+    target_sig = tamper_ws / "proofs" / "merkle-v1" / h1 / pid1 / "work.sig"
     target_sig.write_bytes(b"corrupted-sig")
     _git(tamper_ws, "add", "-A")
     _git(tamper_ws, "commit", "-m", "corrupt remote proof")
@@ -638,7 +638,7 @@ def test_single_version_publish_rejects_stray_file_under_proofs_hash_dir(
     bare_git_repo: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    """Stray non-directory entry under local `proofs/h1/<H>/` must fail single-version publish."""
+    """Stray non-directory entry under local `proofs/merkle-v1/<M>/` must fail single-version publish."""
     backend = FakeOtsBackend(confirmed=True)
     dev = _init_repo(tmp_path / "dev")
     write_config(dev, signing_key=ssh_ed25519_key)
@@ -648,16 +648,16 @@ def test_single_version_publish_rejects_stray_file_under_proofs_hash_dir(
     repo = Repo.open(dev)
     rec_oid = repo.resolve_ref(RECORDS_REF)
     assert rec_oid is not None
-    h_tree = repo.resolve_ref(f"{rec_oid}:proofs/h1/{h1}")
+    h_tree = repo.resolve_ref(f"{rec_oid}:proofs/merkle-v1/{h1}")
     assert h_tree is not None
 
-    # Inject a stray blob next to the valid proof directory under proofs/h1/<h1>/.
+    # Inject a stray blob next to the valid proof directory under proofs/merkle-v1/<h1>/.
     stray_blob = repo.hash_object_write(b"junk")
     bad_h_tree = repo.mktree(
         [*repo.ls_tree(h_tree), TreeEntry("100644", "blob", stray_blob, b"stray.txt")]
     )
-    bad_h1_tree = repo.mktree([TreeEntry("040000", "tree", bad_h_tree, h1.encode("ascii"))])
-    bad_proofs_tree = repo.mktree([TreeEntry("040000", "tree", bad_h1_tree, b"h1")])
+    bad_m1_tree = repo.mktree([TreeEntry("040000", "tree", bad_h_tree, h1.encode("ascii"))])
+    bad_proofs_tree = repo.mktree([TreeEntry("040000", "tree", bad_m1_tree, b"merkle-v1")])
     snaps_tree = repo.resolve_ref(f"{rec_oid}:snapshots")
     assert snaps_tree is not None
     bad_root = repo.mktree(
@@ -726,10 +726,10 @@ def test_publish_all_incremental_verifies_only_new_proofs(
     real_verify_sig = records_mod.verify_signature
     sig_calls = 0
 
-    def _spy_verify_sig(digest_h1: bytes, author_pub: bytes, work_sig: bytes) -> None:
+    def _spy_verify_sig(digest_m1: bytes, author_pub: bytes, work_sig: bytes) -> None:
         nonlocal sig_calls
         sig_calls += 1
-        real_verify_sig(digest_h1, author_pub, work_sig)
+        real_verify_sig(digest_m1, author_pub, work_sig)
 
     monkeypatch.setattr(records_mod, "verify_signature", _spy_verify_sig)
 
@@ -761,7 +761,7 @@ def test_publish_all_incremental_verifies_only_new_proofs(
         ots_backend=inc_backend,
     )
     assert res_inc.nothing_to_publish is False
-    assert res_inc.published_paths == (f"proofs/h1/{h4}/{pid4}/",)
+    assert res_inc.published_paths == (f"proofs/merkle-v1/{h4}/{pid4}/",)
     assert inc_backend.verify_strict_calls == 1
     assert sig_calls == 1
 
@@ -814,7 +814,7 @@ def test_publish_all_rejects_tampered_local_existing_and_new_proof(
         _, materials = read_proofs_subtree_batch(repo, proofs_oid, only_keys={(h_hex, pid)})
         mat = materials[(h_hex, pid)]
         bad_sig = mat.work_sig[:-1] + bytes([mat.work_sig[-1] ^ 0x01])
-        bad_mat = type(mat)(mat.digest_h1, mat.author_pub, bad_sig, mat.signed_ots)
+        bad_mat = type(mat)(mat.digest_merkle_v1, mat.author_pub, bad_sig, mat.signed_ots)
         proofs = {h: dict(pm) for h, pm in rmap.proofs.items()}
         proofs[h_hex][pid] = write_proof_tree(repo, bad_mat)
         snaps_tree = repo.resolve_ref(f"{rec_oid}:snapshots")

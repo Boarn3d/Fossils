@@ -113,7 +113,7 @@ def _count_formal_proofs(repo: Repo) -> int:
     proof_dirs = {
         (parts[1], parts[2])
         for entry in repo.ls_tree_recursive(proofs_oid)
-        if len(parts := entry.path.split(b"/")) >= 4 and parts[0] == b"h1"
+        if len(parts := entry.path.split(b"/")) >= 4 and parts[0] == b"merkle-v1"
     }
     return len(proof_dirs)
 

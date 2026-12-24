@@ -21,7 +21,7 @@ from conftest import (
 )
 
 from fossils.config import Config
-from fossils.dirhash import digest_hex, format_h1, hash_tree
+from fossils.merkle import digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.export import export_proof, verify_proof_dir
 from fossils.git import Repo, VerificationError
 from fossils.records import (
@@ -65,7 +65,7 @@ def test_timestamp_and_standalone_export_without_age_or_remote(
         ots_backend=FakeOtsBackend(no_bitcoin_node=True),
     )
 
-    # Verify standalone VERIFY.md dirhash script works with no fossils on PYTHONPATH.
+    # Verify standalone VERIFY.md Merkle script works with no fossils on PYTHONPATH.
     verify_md = (out_dir / "VERIFY.md").read_text(encoding="utf-8")
     sh_blocks = re.findall(r"```sh\n(.*?)```", verify_md, flags=re.DOTALL)
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
@@ -78,7 +78,7 @@ def test_timestamp_and_standalone_export_without_age_or_remote(
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert b"Snapshot matches the signed Go dirhash (h1)." in proc.stdout
+    assert b"Full snapshot (2 files) matches signed Merkle root (merkle-v1)." in proc.stdout
 
 
 def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
@@ -169,29 +169,29 @@ def test_open_protocol_manual_proof_accepted_and_stranger_rejected(
 
     # Completely bypass `fossils.signing.sign_digest` and `stamp()`: construct proof using raw
     # `ssh-keygen -Y sign` + OpenTimestamps binary format directly!
-    digest_h1 = format_h1(hash_tree(repo, c1))
+    digest_m1 = format_merkle_v1(merkle_from_tree(repo, c1).root)
     raw_pub = ssh_ed25519_key.with_name(f"{ssh_ed25519_key.name}.pub").read_bytes()
     author_pub = normalize_public_key(raw_pub)
     trusted_fp = public_key_fingerprint(author_pub)
 
-    msg_file = tmp_path / "manual.h1"
-    msg_file.write_bytes(digest_h1)
+    msg_file = tmp_path / "manual.m1"
+    msg_file.write_bytes(digest_m1)
     subprocess.run(
-        ["ssh-keygen", "-Y", "sign", "-f", str(ssh_ed25519_key), "-n", "fossils-v1", str(msg_file)],
+        ["ssh-keygen", "-Y", "sign", "-f", str(ssh_ed25519_key), "-n", "fossils-v2", str(msg_file)],
         check=True,
         capture_output=True,
     )
     work_sig = Path(f"{msg_file}.sig").read_bytes()
-    signed_ots = make_fake_ots_proof(digest_h1 + work_sig, block_height=892000)
+    signed_ots = make_fake_ots_proof(digest_m1 + work_sig, block_height=892000)
 
-    manual_mat = ProofMaterials(digest_h1, author_pub, work_sig, signed_ots)
+    manual_mat = ProofMaterials(digest_m1, author_pub, work_sig, signed_ots)
     ots = FakeOtsBackend()
     trusted = frozenset({trusted_fp})
 
-    h_hex, pid, height = admit_proof_for_test(
+    m_hex, pid, height = admit_proof_for_test(
         repo, commit_oid=c1, materials=manual_mat, trusted_fps=trusted, ots_backend=ots
     )
-    assert h_hex == digest_hex(hash_tree(repo, c1))
+    assert m_hex == digest_hex(merkle_from_tree(repo, c1).root)
     assert height == 892000
     rec_oid = repo.resolve_ref(RECORDS_REF)
     assert rec_oid is not None
@@ -204,21 +204,21 @@ def test_open_protocol_manual_proof_accepted_and_stranger_rejected(
         check=True,
         capture_output=True,
     )
-    s_msg = tmp_path / "stranger.h1"
-    s_msg.write_bytes(digest_h1)
+    s_msg = tmp_path / "stranger.m1"
+    s_msg.write_bytes(digest_m1)
     subprocess.run(
-        ["ssh-keygen", "-Y", "sign", "-f", str(stranger), "-n", "fossils-v1", str(s_msg)],
+        ["ssh-keygen", "-Y", "sign", "-f", str(stranger), "-n", "fossils-v2", str(s_msg)],
         check=True,
         capture_output=True,
     )
     s_sig = Path(f"{s_msg}.sig").read_bytes()
     s_pub = normalize_public_key(stranger.with_name("stranger.pub").read_bytes())
-    s_ots = make_fake_ots_proof(digest_h1 + s_sig, block_height=892001)
+    s_ots = make_fake_ots_proof(digest_m1 + s_sig, block_height=892001)
     with pytest.raises(VerificationError) as exc_info:
         admit_proof_for_test(
             repo,
             commit_oid=c1,
-            materials=ProofMaterials(digest_h1, s_pub, s_sig, s_ots),
+            materials=ProofMaterials(digest_m1, s_pub, s_sig, s_ots),
             trusted_fps=trusted,
             ots_backend=ots,
         )
@@ -229,7 +229,7 @@ def test_single_byte_tamper_matrix_all_six_vectors_fail(
     tmp_path: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    """Tampering work content, file path, digest.h1, author.pub, work.sig, or signed.ots fails."""
+    """Tampering work content, file path, digest.merkle-v1, author.pub, work.sig, or signed.ots fails."""
     repo_dir = _init_repo(tmp_path / "tamper_repo")
     write_config(repo_dir, signing_key=ssh_ed25519_key)
     _commit_files(repo_dir, {"a.md": b"A\n", "b.md": b"B"}, "v1")
@@ -273,7 +273,7 @@ def test_single_byte_tamper_matrix_all_six_vectors_fail(
     c_path.rename(b_path)
 
     # 3-6. Tamper each of the 4 proof files by 1 byte.
-    for fname in ("digest.h1", "author.pub", "work.sig", "signed.ots"):
+    for fname in ("digest.merkle-v1", "author.pub", "work.sig", "signed.ots"):
         fpath = proof_dir / fname
         orig = fpath.read_bytes()
         idx = len(orig) // 2

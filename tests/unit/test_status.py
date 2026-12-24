@@ -16,28 +16,30 @@ from fossils.status import collect_status, format_status
 
 
 def _make_records_commit(repo_dir: Path, proof_keys: list[tuple[str, str]]) -> str:
-    """Create an orphan commit with `proofs/h1/<H>/<proof-id>/digest.h1` entries."""
-    blob_oid = git(repo_dir, "hash-object", "-w", "--stdin", input_bytes=b"h1:stub\n")
+    """Create an orphan commit with `proofs/merkle-v1/<M>/<proof-id>/digest.merkle-v1` entries."""
+    blob_oid = git(repo_dir, "hash-object", "-w", "--stdin", input_bytes=b"merkle-v1:stub\n")
 
     by_hash: dict[str, list[str]] = {}
-    for h_hex, proof_id in proof_keys:
-        by_hash.setdefault(h_hex, []).append(proof_id)
+    for m_hex, proof_id in proof_keys:
+        by_hash.setdefault(m_hex, []).append(proof_id)
 
-    h_entries: list[str] = []
-    for h_hex, proof_ids in sorted(by_hash.items()):
+    m_entries: list[str] = []
+    for m_hex, proof_ids in sorted(by_hash.items()):
         pid_entries: list[str] = []
         for pid in sorted(proof_ids):
             leaf_tree = git(
                 repo_dir,
                 "mktree",
-                input_bytes=f"100644 blob {blob_oid}\tdigest.h1\n".encode(),
+                input_bytes=f"100644 blob {blob_oid}\tdigest.merkle-v1\n".encode(),
             )
             pid_entries.append(f"040000 tree {leaf_tree}\t{pid}\n")
-        h_tree = git(repo_dir, "mktree", input_bytes="".join(pid_entries).encode())
-        h_entries.append(f"040000 tree {h_tree}\t{h_hex}\n")
+        m_tree = git(repo_dir, "mktree", input_bytes="".join(pid_entries).encode())
+        m_entries.append(f"040000 tree {m_tree}\t{m_hex}\n")
 
-    h1_tree = git(repo_dir, "mktree", input_bytes="".join(h_entries).encode())
-    proofs_tree = git(repo_dir, "mktree", input_bytes=f"040000 tree {h1_tree}\th1\n".encode())
+    scheme_tree = git(repo_dir, "mktree", input_bytes="".join(m_entries).encode())
+    proofs_tree = git(
+        repo_dir, "mktree", input_bytes=f"040000 tree {scheme_tree}\tmerkle-v1\n".encode()
+    )
     root_tree = git(
         repo_dir,
         "mktree",

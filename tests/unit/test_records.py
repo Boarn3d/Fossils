@@ -18,7 +18,7 @@ from conftest import (
 )
 
 from fossils.config import Config
-from fossils.dirhash import digest_hex, format_h1, hash_tree
+from fossils.merkle import digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError
 from fossils.records import (
     PROOF_MAX_SIZES,
@@ -35,7 +35,7 @@ from fossils.records import (
     read_proofs_subtree_batch,
     select_earliest_proof,
     sync_pulled_records,
-    validate_digest_h1,
+    validate_digest_merkle_v1,
     validate_normalized_snapshot,
     validate_records_tree,
     verify_proof_materials,
@@ -57,25 +57,25 @@ def _make_materials(
     block_height: int = 800000,
 ) -> ProofMaterials:
     repo = Repo.open(repo_dir)
-    d = format_h1(hash_tree(repo, commit_oid))
+    d = format_merkle_v1(merkle_from_tree(repo, commit_oid).root)
     pub = derive_public_key(key_path)
     sig = sign_digest(d, key_path)
     ots = make_fake_ots_proof(d + sig, block_height=block_height)
-    return ProofMaterials(digest_h1=d, author_pub=pub, work_sig=sig, signed_ots=ots)
+    return ProofMaterials(digest_merkle_v1=d, author_pub=pub, work_sig=sig, signed_ots=ots)
 
 
-def test_validate_digest_h1_and_proof_id_framing() -> None:
-    d = b"h1:d1qlo+v86jD69+vuMm3hwQ7M7YeHOQXvrFBgf8uzytM=\n"
-    h_hex = validate_digest_h1(d)
-    assert h_hex == "775aa5a3ebfcea30faf7ebee326de1c10ecced87873905efac50607fcbb3cad3"
+def test_validate_digest_merkle_v1_and_proof_id_framing() -> None:
+    d = b"merkle-v1:vUmipNhRdKHF9gLh9fGUYjyugK3rN/m52ELluN2Pdu0=\n"
+    m_hex = validate_digest_merkle_v1(d)
+    assert m_hex == "bd49a2a4d85174a1c5f602e1f5f194623cae80adeb37f9b9d842e5b8dd8f76ed"
 
-    for bad in (d[:-1], b"h1:short=\n", b"h2:" + d[3:], d + b"x"):
+    for bad in (d[:-1], b"merkle-v1:short=\n", b"h1:" + d[10:], b"m1:" + d[10:], d + b"x"):
         with pytest.raises(VerificationError):
-            validate_digest_h1(bad)
+            validate_digest_merkle_v1(bad)
 
-    m = ProofMaterials(digest_h1=d, author_pub=b"pub", work_sig=b"sig", signed_ots=b"ots")
+    m = ProofMaterials(digest_merkle_v1=d, author_pub=b"pub", work_sig=b"sig", signed_ots=b"ots")
     expected_payload = (
-        b"fossils-proof-v1\n"
+        b"fossils-proof-v2\n"
         + f"{len(d)}\x00".encode("ascii")
         + d
         + b"3\x00pub"
@@ -85,23 +85,29 @@ def test_validate_digest_h1_and_proof_id_framing() -> None:
     assert compute_proof_id(m) == hashlib.sha256(expected_payload).hexdigest()
 
     # 1-byte change changes proof-id.
-    m2 = ProofMaterials(digest_h1=d, author_pub=b"pub", work_sig=b"sig", signed_ots=b"otS")
+    m2 = ProofMaterials(digest_merkle_v1=d, author_pub=b"pub", work_sig=b"sig", signed_ots=b"otS")
     assert compute_proof_id(m2) != compute_proof_id(m)
 
 
 def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
     c1 = commit_files(tmp_git_repo, {"a.md": b"A\n", "b.md": b"B"})
     repo = Repo.open(tmp_git_repo)
-    expected_h = "775aa5a3ebfcea30faf7ebee326de1c10ecced87873905efac50607fcbb3cad3"
+    expected_m = "bd49a2a4d85174a1c5f602e1f5f194623cae80adeb37f9b9d842e5b8dd8f76ed"
 
-    assert parse_version_selector(repo, "HEAD") == expected_h
-    assert parse_version_selector(repo, c1[:7]) == expected_h
+    assert parse_version_selector(repo, "HEAD") == expected_m
+    assert parse_version_selector(repo, c1[:7]) == expected_m
     assert (
-        parse_version_selector(repo, "h1:d1qlo+v86jD69+vuMm3hwQ7M7YeHOQXvrFBgf8uzytM=")
-        == expected_h
+        parse_version_selector(repo, "merkle-v1:vUmipNhRdKHF9gLh9fGUYjyugK3rN/m52ELluN2Pdu0=")
+        == expected_m
     )
 
-    for bad in ("", "h1:invalid", f"h1-hex:{expected_h}", "nonexistent-ref"):
+    for bad in (
+        "",
+        "merkle-v1:invalid",
+        f"merkle-v1-hex:{expected_m}",
+        "h1:d1qlo+v86jD69+vuMm3hwQ7M7YeHOQXvrFBgf8uzytM=",
+        "nonexistent-ref",
+    ):
         with pytest.raises(ConfigError):
             parse_version_selector(repo, bad)
 
@@ -152,23 +158,23 @@ def test_validate_normalized_snapshot_rejects_empty_subtrees(tmp_git_repo: Path)
     blob_oid = repo.hash_object_write(b"hello\n")
 
     # Valid empty root snapshot tree (0 files) is accepted.
-    empty_hex = digest_hex(hash_tree(repo, empty_oid))
+    empty_hex = digest_hex(merkle_from_tree(repo, empty_oid).root)
     validate_normalized_snapshot(repo, empty_oid, empty_hex)
 
     # Valid canonical snapshot tree with non-empty subtree is accepted.
     sub_tree = repo.mktree([TreeEntry("100644", "blob", blob_oid, b"doc.md")])
     canon_root = repo.mktree([TreeEntry("040000", "tree", sub_tree, b"docs")])
-    canon_hex = digest_hex(hash_tree(repo, canon_root))
+    canon_hex = digest_hex(merkle_from_tree(repo, canon_root).root)
     validate_normalized_snapshot(repo, canon_root, canon_hex)
 
-    # Direct empty subtree is rejected even though dirhash matches.
+    # Direct empty subtree is rejected even though Merkle root matches.
     direct_empty = repo.mktree(
         [
             TreeEntry("040000", "tree", sub_tree, b"docs"),
             TreeEntry("040000", "tree", empty_oid, b"empty_dir"),
         ]
     )
-    assert digest_hex(hash_tree(repo, direct_empty)) == canon_hex
+    assert digest_hex(merkle_from_tree(repo, direct_empty).root) == canon_hex
     with pytest.raises(VerificationError, match="empty subtree"):
         validate_normalized_snapshot(repo, direct_empty, canon_hex)
 
@@ -180,7 +186,7 @@ def test_validate_normalized_snapshot_rejects_empty_subtrees(tmp_git_repo: Path)
             TreeEntry("040000", "tree", nested_a, b"a"),
         ]
     )
-    assert digest_hex(hash_tree(repo, nested_empty)) == canon_hex
+    assert digest_hex(merkle_from_tree(repo, nested_empty).root) == canon_hex
     with pytest.raises(VerificationError, match="empty subtree"):
         validate_normalized_snapshot(repo, nested_empty, canon_hex)
 
@@ -236,8 +242,8 @@ def test_admission_four_rules_and_trust_enforcement(
 
     # Missing snapshots/ side.
     h_proof_tree = repo.mktree([TreeEntry("040000", "tree", proof_dir_oid, pid.encode("ascii"))])
-    proofs_h1 = repo.mktree([TreeEntry("040000", "tree", h_proof_tree, h_hex.encode("ascii"))])
-    proofs_only = repo.mktree([TreeEntry("040000", "tree", proofs_h1, b"h1")])
+    proofs_m1 = repo.mktree([TreeEntry("040000", "tree", h_proof_tree, h_hex.encode("ascii"))])
+    proofs_only = repo.mktree([TreeEntry("040000", "tree", proofs_m1, b"merkle-v1")])
     broken_no_snap = repo.mktree([TreeEntry("040000", "tree", proofs_only, b"proofs")])
     with pytest.raises(VerificationError):
         validate_records_tree(repo, broken_no_snap, trusted_fps=trusted_set, ots_backend=backend)
@@ -247,12 +253,12 @@ def test_admission_four_rules_and_trust_enforcement(
     bad_pid_tree = repo.mktree(
         [TreeEntry("040000", "tree", proof_dir_oid, wrong_pid.encode("ascii"))]
     )
-    bad_proofs_h1 = repo.mktree(
+    bad_proofs_m1 = repo.mktree(
         [TreeEntry("040000", "tree", bad_pid_tree, h_hex.encode("ascii"))]
     )
-    bad_proofs = repo.mktree([TreeEntry("040000", "tree", bad_proofs_h1, b"h1")])
-    snaps_h1 = repo.mktree([TreeEntry("040000", "tree", snap_oid, h_hex.encode("ascii"))])
-    snaps_tree = repo.mktree([TreeEntry("040000", "tree", snaps_h1, b"h1")])
+    bad_proofs = repo.mktree([TreeEntry("040000", "tree", bad_proofs_m1, b"merkle-v1")])
+    snaps_m1 = repo.mktree([TreeEntry("040000", "tree", snap_oid, h_hex.encode("ascii"))])
+    snaps_tree = repo.mktree([TreeEntry("040000", "tree", snaps_m1, b"merkle-v1")])
     broken_pid_root = repo.mktree(
         [
             TreeEntry("040000", "tree", bad_proofs, b"proofs"),
@@ -262,11 +268,11 @@ def test_admission_four_rules_and_trust_enforcement(
     with pytest.raises(VerificationError, match="proof-id"):
         validate_records_tree(repo, broken_pid_root, trusted_fps=trusted_set, ots_backend=backend)
 
-    # Snapshot content does not match H.
+    # Snapshot content does not match M.
     c2 = commit_files(tmp_git_repo, {"a.md": b"CHANGED\n"})
     wrong_snap = normalize_snapshot_tree(repo, c2)
-    bad_snaps_h1 = repo.mktree([TreeEntry("040000", "tree", wrong_snap, h_hex.encode("ascii"))])
-    bad_snaps = repo.mktree([TreeEntry("040000", "tree", bad_snaps_h1, b"h1")])
+    bad_snaps_m1 = repo.mktree([TreeEntry("040000", "tree", wrong_snap, h_hex.encode("ascii"))])
+    bad_snaps = repo.mktree([TreeEntry("040000", "tree", bad_snaps_m1, b"merkle-v1")])
     broken_snap_root = repo.mktree(
         [
             TreeEntry("040000", "tree", proofs_only, b"proofs"),
@@ -284,18 +290,18 @@ def test_commit_admitted_proof_returns_none_and_is_idempotent(
     c1 = commit_files(tmp_git_repo, {"a.md": b"A\n"})
     repo = Repo.open(tmp_git_repo)
     mat = _make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=800001)
-    h_hex = validate_digest_h1(mat.digest_h1)
+    m_hex = validate_digest_merkle_v1(mat.digest_merkle_v1)
     pid = compute_proof_id(mat)
 
     assert (
-        commit_admitted_proof(repo, commit_oid=c1, materials=mat, h_hex=h_hex, proof_id=pid)
+        commit_admitted_proof(repo, commit_oid=c1, materials=mat, m_hex=m_hex, proof_id=pid)
         is None
     )
     records_oid = repo.resolve_ref(RECORDS_REF)
     assert records_oid is not None
 
     assert (
-        commit_admitted_proof(repo, commit_oid=c1, materials=mat, h_hex=h_hex, proof_id=pid)
+        commit_admitted_proof(repo, commit_oid=c1, materials=mat, m_hex=m_hex, proof_id=pid)
         is None
     )
     assert repo.resolve_ref(RECORDS_REF) == records_oid
@@ -364,7 +370,7 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     c1 = commit_files(tmp_git_repo, {"novel.md": b"original draft\n"})
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
-    expected_h = digest_hex(hash_tree(repo, c1))
+    expected_h = digest_hex(merkle_from_tree(repo, c1).root)
 
     # 1. Calendar failure during stamp rolls back temporary pending ref cleanly.
     offline_backend = FakeOtsBackend(calendar_offline=True)
@@ -413,7 +419,7 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
 
     # 6. Stamping an already-admitted content hash reuses formal proof.
     c_same = commit_files(tmp_git_repo, {"novel.md": b"original draft\n"}, msg="restore")
-    assert digest_hex(hash_tree(repo, c_same)) == expected_h
+    assert digest_hex(merkle_from_tree(repo, c_same).root) == expected_h
     rep_reuse = stamp(repo, cfg, ots_backend=backend)
     assert rep_reuse.reused_proof_hash == expected_h
     assert rep_reuse.created_request_id is None
@@ -519,7 +525,7 @@ def test_stamp_calls_verify_strict_once_and_isolates_corrupt_pending(
     c1 = commit_files(tmp_git_repo, {"doc.md": b"hello\n"})
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
-    expected_h = digest_hex(hash_tree(repo, c1))
+    expected_h = digest_hex(merkle_from_tree(repo, c1).root)
 
     backend = FakeOtsBackend(block_height=805000, confirmed=False)
     rep1 = stamp(repo, cfg, ots_backend=backend)
@@ -627,7 +633,7 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
         stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert exc_conflict.value.exit_code == 4
 
-    # #6: select_earliest_proof reads and verifies the admitted proof from proofs/h1/<H>/.
+    # #6: select_earliest_proof reads and verifies the admitted proof from proofs/merkle-v1/<M>/.
     monkeypatch.undo()
     rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert len(rep2.admitted) == 1
@@ -635,7 +641,7 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     assert records_oid is not None
     rmap = load_records_map(repo, records_oid)
     h_hex = next(iter(rmap.proofs))
-    h_tree_oid = repo.resolve_ref(f"{records_oid}:proofs/h1/{h_hex}")
+    h_tree_oid = repo.resolve_ref(f"{records_oid}:proofs/merkle-v1/{h_hex}")
     assert h_tree_oid is not None
     trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
     chosen_pid, mat, chosen_height = select_earliest_proof(
@@ -648,7 +654,7 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     )
     assert chosen_pid == next(iter(rmap.proofs[h_hex]))
     assert chosen_height == 807000
-    assert mat.digest_h1.startswith(b"h1:")
+    assert mat.digest_merkle_v1.startswith(b"merkle-v1:")
 
     # #8: RecursionError in normalize_snapshot_tree converts cleanly to VerificationError.
     monkeypatch.setattr(
@@ -673,13 +679,13 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
     trusted = frozenset({public_key_fingerprint(mat.author_pub)})
 
     oversized_ots = ProofMaterials(
-        digest_h1=mat.digest_h1,
+        digest_merkle_v1=mat.digest_merkle_v1,
         author_pub=mat.author_pub,
         work_sig=mat.work_sig,
         signed_ots=b"x" * (PROOF_MAX_SIZES["signed.ots"] + 1),
     )
     oversized_sig = ProofMaterials(
-        digest_h1=mat.digest_h1,
+        digest_merkle_v1=mat.digest_merkle_v1,
         author_pub=mat.author_pub,
         work_sig=b"x" * (PROOF_MAX_SIZES["work.sig"] + 1),
         signed_ots=mat.signed_ots,
@@ -693,7 +699,7 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
 
     # Exact-limit signed.ots (1048576 bytes) must still pass the size check.
     exact_ots = ProofMaterials(
-        digest_h1=mat.digest_h1,
+        digest_merkle_v1=mat.digest_merkle_v1,
         author_pub=mat.author_pub,
         work_sig=mat.work_sig,
         signed_ots=b"x" * PROOF_MAX_SIZES["signed.ots"],
@@ -709,7 +715,7 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
         pdir = pending_root / name
         pdir.mkdir(parents=True)
         (pdir / "meta.json").write_text(f'{{"request_id": "{name}"}}\n', encoding="utf-8")
-        (pdir / "digest.h1").write_bytes(mat.digest_h1)
+        (pdir / "digest.merkle-v1").write_bytes(mat.digest_merkle_v1)
         (pdir / "author.pub").write_bytes(mat.author_pub)
         (pdir / "work.sig").write_bytes(mat.work_sig)
         (pdir / "signed.ots").write_bytes(mat.signed_ots)
@@ -719,12 +725,12 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
     (oversized_dir / "signed.ots").write_bytes(b"\x00" * (PROOF_MAX_SIZES["signed.ots"] + 1))
 
     symlink_dir = _seed_pending("001-symlink")
-    (symlink_dir / "digest.h1").unlink()
-    (symlink_dir / "digest.h1").symlink_to(oversized_dir / "digest.h1")
+    (symlink_dir / "digest.merkle-v1").unlink()
+    (symlink_dir / "digest.merkle-v1").symlink_to(oversized_dir / "digest.merkle-v1")
 
     fifo_dir = _seed_pending("002-fifo")
-    (fifo_dir / "digest.h1").unlink()
-    os.mkfifo(fifo_dir / "digest.h1")
+    (fifo_dir / "digest.merkle-v1").unlink()
+    os.mkfifo(fifo_dir / "digest.merkle-v1")
 
     backend.confirmed = True
     rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
@@ -798,8 +804,8 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
 
     # Mismatched digest directory key (proof for h1 placed under h2) fails validate_records_tree.
     swapped_proofs = build_proofs_subtree(repo, {h2: {pid1a: rmap.proofs[h1][pid1a]}})
-    snaps_h1 = repo.mktree([TreeEntry("040000", "tree", rmap.snapshots[h2], h2.encode("ascii"))])
-    snaps_tree = repo.mktree([TreeEntry("040000", "tree", snaps_h1, b"h1")])
+    snaps_m1 = repo.mktree([TreeEntry("040000", "tree", rmap.snapshots[h2], h2.encode("ascii"))])
+    snaps_tree = repo.mktree([TreeEntry("040000", "tree", snaps_m1, b"merkle-v1")])
     swapped_root = repo.mktree(
         [
             TreeEntry("040000", "tree", swapped_proofs, b"proofs"),
@@ -811,7 +817,7 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
 
     # Oversized proof blob fails validate_records_tree.
     oversized_mat = ProofMaterials(
-        digest_h1=subset[(h2, pid2)].digest_h1,
+        digest_merkle_v1=subset[(h2, pid2)].digest_merkle_v1,
         author_pub=subset[(h2, pid2)].author_pub,
         work_sig=b"x" * (PROOF_MAX_SIZES["work.sig"] + 1),
         signed_ots=subset[(h2, pid2)].signed_ots,
@@ -822,7 +828,7 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
             TreeEntry("100644", "blob", repo.hash_object_write(data), name)
             for name, data in (
                 (b"author.pub", oversized_mat.author_pub),
-                (b"digest.h1", oversized_mat.digest_h1),
+                (b"digest.merkle-v1", oversized_mat.digest_merkle_v1),
                 (b"signed.ots", oversized_mat.signed_ots),
                 (b"work.sig", oversized_mat.work_sig),
             )
@@ -869,7 +875,7 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     bad_root = repo.mktree(
         [
             TreeEntry("040000", "tree", bad_proofs, b"proofs"),
-            TreeEntry("040000", "tree", repo.mktree([TreeEntry("040000", "tree", both_snaps, b"h1")]), b"snapshots"),
+            TreeEntry("040000", "tree", repo.mktree([TreeEntry("040000", "tree", both_snaps, b"merkle-v1")]), b"snapshots"),
         ]
     )
     bad_remote = repo.commit_tree(bad_root, [local_oid], "untrusted remote proof")
@@ -889,28 +895,28 @@ def test_select_earliest_proof_picks_earliest_and_fails_closed(
 
     mat_late = _make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=807000)
     mat_a = ProofMaterials(
-        mat_late.digest_h1,
+        mat_late.digest_merkle_v1,
         mat_late.author_pub,
         mat_late.work_sig,
         make_fake_ots_proof(mat_late.signed_bytes, block_height=806000),
     )
     mat_b = ProofMaterials(
-        mat_late.digest_h1,
+        mat_late.digest_merkle_v1,
         mat_late.author_pub,
         mat_late.work_sig,
         make_fake_ots_proof(mat_late.signed_bytes, block_height=806000, extra_heights=(806500,)),
     )
-    h_hex = validate_digest_h1(mat_late.digest_h1)
+    m_hex = validate_digest_merkle_v1(mat_late.digest_merkle_v1)
     pid_a, pid_b = compute_proof_id(mat_a), compute_proof_id(mat_b)
     for mat in (mat_late, mat_a, mat_b):
         admit_proof_for_test(
             repo, commit_oid=c1, materials=mat, trusted_fps=trusted, ots_backend=backend
         )
-    h_tree = repo.resolve_ref(f"{RECORDS_REF}:proofs/h1/{h_hex}")
-    assert h_tree is not None
+    m_tree = repo.resolve_ref(f"{RECORDS_REF}:proofs/merkle-v1/{m_hex}")
+    assert m_tree is not None
 
     chosen_pid, chosen_mat, chosen_height = select_earliest_proof(
-        repo, h_tree, h_hex, trusted_fps=trusted, ots_backend=backend, strict_ots=True
+        repo, m_tree, m_hex, trusted_fps=trusted, ots_backend=backend, strict_ots=True
     )
     expected_pid = min(pid_a, pid_b)
     assert (chosen_pid, chosen_height) == (expected_pid, 806000)
@@ -925,7 +931,7 @@ def test_select_earliest_proof_picks_earliest_and_fails_closed(
         return repo.mktree([TreeEntry("040000", "tree", repo.mktree(entries), pid_a_bytes)])
 
     bad_sig_mat = ProofMaterials(
-        mat_b.digest_h1,
+        mat_b.digest_merkle_v1,
         mat_b.author_pub,
         mat_b.work_sig[:-1] + bytes([mat_b.work_sig[-1] ^ 0x01]),
         mat_b.signed_ots,
@@ -937,7 +943,10 @@ def test_select_earliest_proof_picks_earliest_and_fails_closed(
         _wrap(
             [
                 TreeEntry(
-                    "100755" if e.path == b"digest.h1" else e.mode, e.obj_type, e.oid, e.path
+                    "100755" if e.path == b"digest.merkle-v1" else e.mode,
+                    e.obj_type,
+                    e.oid,
+                    e.path,
                 )
                 for e in leaf_entries
             ]
@@ -964,7 +973,7 @@ def test_select_earliest_proof_picks_earliest_and_fails_closed(
     for bad_tree in bad_trees:
         with pytest.raises(VerificationError):
             select_earliest_proof(
-                repo, bad_tree, h_hex, trusted_fps=trusted, ots_backend=backend, strict_ots=True
+                repo, bad_tree, m_hex, trusted_fps=trusted, ots_backend=backend, strict_ots=True
             )
 
 

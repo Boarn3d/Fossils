@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import TypeVar
 
 from fossils.config import Config
-from fossils.dirhash import digest_hex, hash_tree
+from fossils.merkle import (
+    DIGEST_FILENAME,
+    DIGEST_PREFIX,
+    DIGEST_SCHEME,
+    digest_hex,
+    merkle_from_tree,
+)
 from fossils.git import (
     ConfigError,
     ConflictError,
@@ -32,15 +38,17 @@ from fossils.signing import (
 )
 
 RECORDS_REF = "refs/fossils/records"
-PROOF_FILENAMES = ("digest.h1", "author.pub", "work.sig", "signed.ots")
+PROOF_FILENAMES = (DIGEST_FILENAME, "author.pub", "work.sig", "signed.ots")
 PROOF_MAX_SIZES: dict[str, int] = {
-    "digest.h1": 64,
+    DIGEST_FILENAME: 64,
     "author.pub": 1024,
     "work.sig": 65536,
     "signed.ots": MAX_OTS_BYTES,
 }
 
-_DIGEST_H1_RE = re.compile(rb"\Ah1:[A-Za-z0-9+/]{43}=\n\Z")
+_SCHEME_BYTES = DIGEST_SCHEME.encode("ascii")
+_DIGEST_FILENAME_BYTES = DIGEST_FILENAME.encode("ascii")
+_DIGEST_MERKLE_V1_RE = re.compile(rb"\Amerkle-v1:[A-Za-z0-9+/]{43}=\n\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _PROOF_FILENAMES_BYTES = frozenset(name.encode("ascii") for name in PROOF_FILENAMES)
 _PROOF_MAX_SIZES_BYTES = {k.encode("ascii"): v for k, v in PROOF_MAX_SIZES.items()}
@@ -49,19 +57,20 @@ _CANONICAL_MODES = frozenset({"100644"})
 
 @dataclass(frozen=True)
 class ProofMaterials:
-    """The four immutable files comprising a single `fossils-v1` proof."""
+    """The four immutable files comprising a single `fossils-v2` proof."""
 
-    digest_h1: bytes
+    digest_merkle_v1: bytes
     author_pub: bytes
     work_sig: bytes
     signed_ots: bytes
 
     @property
     def signed_bytes(self) -> bytes:
-        return self.digest_h1 + self.work_sig
+        return self.digest_merkle_v1 + self.work_sig
 
 
-def _read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
+def read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
+    """Read a non-symlink regular file up to `max_bytes`, failing closed on pipes/oversize."""
     if path.is_symlink():
         raise VerificationError(f"symlink not allowed in proof directory: {path}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -90,11 +99,11 @@ def read_proof_dir(proof_dir: Path) -> ProofMaterials:
     if proof_dir.is_symlink() or not proof_dir.is_dir():
         raise VerificationError(f"proof directory does not exist: {proof_dir}")
     raw_files = {
-        fname: _read_bounded_regular_file(proof_dir / fname, PROOF_MAX_SIZES[fname])
+        fname: read_bounded_regular_file(proof_dir / fname, PROOF_MAX_SIZES[fname])
         for fname in PROOF_FILENAMES
     }
     return ProofMaterials(
-        digest_h1=raw_files["digest.h1"],
+        digest_merkle_v1=raw_files[DIGEST_FILENAME],
         author_pub=raw_files["author.pub"],
         work_sig=raw_files["work.sig"],
         signed_ots=raw_files["signed.ots"],
@@ -109,17 +118,19 @@ class RecordsMap:
     proofs: dict[str, dict[str, str]]
 
 
-def validate_digest_h1(data: bytes) -> str:
-    """Validate 48-byte `digest.h1` wire format and return lowercase hex digest `H`."""
-    if not _DIGEST_H1_RE.fullmatch(data):
-        raise VerificationError("invalid digest.h1 format")
-    b64_part = data[3:-1]
+def validate_digest_merkle_v1(data: bytes) -> str:
+    """Validate 55-byte `digest.merkle-v1` wire format and return lowercase hex digest `M`."""
+    if not _DIGEST_MERKLE_V1_RE.fullmatch(data):
+        raise VerificationError(f"invalid {DIGEST_FILENAME} format")
+    b64_part = data[len(DIGEST_PREFIX) : -1]
     try:
         raw = base64.b64decode(b64_part, validate=True)
     except ValueError as exc:
-        raise VerificationError("invalid digest.h1 base64 encoding") from exc
+        raise VerificationError(f"invalid {DIGEST_FILENAME} base64 encoding") from exc
     if len(raw) != 32 or base64.b64encode(raw) != b64_part:
-        raise VerificationError("invalid digest.h1 decoded length or non-canonical base64")
+        raise VerificationError(
+            f"invalid {DIGEST_FILENAME} decoded length or non-canonical base64"
+        )
     return raw.hex()
 
 
@@ -130,8 +141,8 @@ def _frame(data: bytes) -> bytes:
 def compute_proof_id(materials: ProofMaterials) -> str:
     """Compute canonical `proof-id` from the four framed proof files."""
     payload = (
-        b"fossils-proof-v1\n"
-        + _frame(materials.digest_h1)
+        b"fossils-proof-v2\n"
+        + _frame(materials.digest_merkle_v1)
         + _frame(materials.author_pub)
         + _frame(materials.work_sig)
         + _frame(materials.signed_ots)
@@ -140,21 +151,21 @@ def compute_proof_id(materials: ProofMaterials) -> str:
 
 
 def parse_version_selector(repo: Repo, selector: str) -> str:
-    """Resolve `h1:<base64>` or a Git commit ref into lowercase hex digest `H`."""
+    """Resolve `merkle-v1:<base64>` or a Git commit ref into lowercase hex digest `M`."""
     if not selector:
         raise ConfigError("empty version selector")
 
-    if selector.startswith("h1:"):
+    if selector.startswith(f"{DIGEST_SCHEME}:"):
         try:
-            h_hex = validate_digest_h1(selector.encode("ascii") + b"\n")
+            m_hex = validate_digest_merkle_v1(selector.encode("ascii") + b"\n")
         except (UnicodeEncodeError, VerificationError) as exc:
-            raise ConfigError(f"invalid h1 version selector: {selector!r}") from exc
-        return h_hex
+            raise ConfigError(f"invalid {DIGEST_SCHEME} version selector: {selector!r}") from exc
+        return m_hex
 
     commit_oid = repo.resolve_commit(selector)
     if commit_oid is None:
         raise ConfigError(f"cannot resolve Git commit for version selector: {selector!r}")
-    return digest_hex(hash_tree(repo, commit_oid))
+    return digest_hex(merkle_from_tree(repo, commit_oid).root)
 
 
 def _normalize_tree_recursive(repo: Repo, tree_oid: str, empty_oid: str) -> str:
@@ -201,7 +212,7 @@ def normalize_snapshot_tree(repo: Repo, tree_oid: str) -> str:
 
 def _validate_proof_sizes(materials: ProofMaterials) -> None:
     for fname, data in (
-        ("digest.h1", materials.digest_h1),
+        (DIGEST_FILENAME, materials.digest_merkle_v1),
         ("author.pub", materials.author_pub),
         ("work.sig", materials.work_sig),
         ("signed.ots", materials.signed_ots),
@@ -219,15 +230,15 @@ def verify_proof_materials(
     trusted_fps: frozenset[str] | None,
     ots_backend: OtsBackend,
     strict_ots: bool,
-    expected_h: str | None = None,
+    expected_m: str | None = None,
     expected_pid: str | None = None,
 ) -> tuple[str, str, int]:
     """Verify digest, public key format/trust, OpenSSH signature, and OTS attestation."""
     _validate_proof_sizes(materials)
-    h_hex = validate_digest_h1(materials.digest_h1)
-    if expected_h is not None and h_hex != expected_h:
+    m_hex = validate_digest_merkle_v1(materials.digest_merkle_v1)
+    if expected_m is not None and m_hex != expected_m:
         raise VerificationError(
-            f"proof digest {h_hex} does not match directory key {expected_h}"
+            f"proof digest {m_hex} does not match directory key {expected_m}"
         )
     proof_id = compute_proof_id(materials)
     if expected_pid is not None and proof_id != expected_pid:
@@ -242,7 +253,7 @@ def verify_proof_materials(
         if fp not in trusted_fps:
             raise VerificationError(f"untrusted author public key fingerprint: {fp}")
 
-    verify_signature(materials.digest_h1, materials.author_pub, materials.work_sig)
+    verify_signature(materials.digest_merkle_v1, materials.author_pub, materials.work_sig)
 
     if strict_ots:
         ots_result = ots_backend.verify_strict(materials.signed_bytes, materials.signed_ots)
@@ -253,7 +264,7 @@ def verify_proof_materials(
             expected_signed_sha256=expected_sha256,
         )
 
-    return h_hex, proof_id, ots_result.block_height
+    return m_hex, proof_id, ots_result.block_height
 
 
 def _expect_single_dir(entries: list[TreeEntry], expected_name: bytes, context: str) -> str:
@@ -284,7 +295,7 @@ def _scan_proofs_subtree(
 ) -> tuple[dict[str, dict[str, str]], dict[tuple[str, str], dict[bytes, str]]]:
     """Parse an entire `proofs/` tree in ONE `git ls-tree -r -t -z` subprocess."""
     entries = repo.ls_tree_recursive_with_trees(proofs_tree_oid)
-    seen_h1 = False
+    seen_scheme = False
     proofs: dict[str, dict[str, str]] = {}
     blob_oids: dict[tuple[str, str], dict[bytes, str]] = {}
 
@@ -292,28 +303,30 @@ def _scan_proofs_subtree(
         parts = entry.path.split(b"/")
         depth = len(parts)
         if depth == 1:
-            if parts[0] != b"h1" or entry.mode != "040000" or entry.obj_type != "tree":
+            if parts[0] != _SCHEME_BYTES or entry.mode != "040000" or entry.obj_type != "tree":
                 raise VerificationError(
-                    f"expected single directory b'h1' under proofs/: {entry.path!r}"
+                    f"expected single directory {_SCHEME_BYTES!r} under proofs/: {entry.path!r}"
                 )
-            seen_h1 = True
+            seen_scheme = True
         elif depth == 2:
-            if parts[0] != b"h1" or entry.mode != "040000" or entry.obj_type != "tree":
-                raise VerificationError(f"expected directory under proofs/h1/: {entry.path!r}")
-            h_hex = decode_hex64(parts[1], "proofs/h1/")
-            proofs.setdefault(h_hex, {})
-        elif depth == 3:
-            if parts[0] != b"h1" or entry.mode != "040000" or entry.obj_type != "tree":
+            if parts[0] != _SCHEME_BYTES or entry.mode != "040000" or entry.obj_type != "tree":
                 raise VerificationError(
-                    f"expected proof directory under proofs/h1/: {entry.path!r}"
+                    f"expected directory under proofs/{DIGEST_SCHEME}/: {entry.path!r}"
                 )
-            h_hex = decode_hex64(parts[1], "proofs/h1/")
-            pid = decode_hex64(parts[2], f"proofs/h1/{h_hex}/")
-            proofs.setdefault(h_hex, {})[pid] = entry.oid
-            blob_oids[(h_hex, pid)] = {}
+            m_hex = decode_hex64(parts[1], f"proofs/{DIGEST_SCHEME}/")
+            proofs.setdefault(m_hex, {})
+        elif depth == 3:
+            if parts[0] != _SCHEME_BYTES or entry.mode != "040000" or entry.obj_type != "tree":
+                raise VerificationError(
+                    f"expected proof directory under proofs/{DIGEST_SCHEME}/: {entry.path!r}"
+                )
+            m_hex = decode_hex64(parts[1], f"proofs/{DIGEST_SCHEME}/")
+            pid = decode_hex64(parts[2], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
+            proofs.setdefault(m_hex, {})[pid] = entry.oid
+            blob_oids[(m_hex, pid)] = {}
         elif depth == 4:
             if (
-                parts[0] != b"h1"
+                parts[0] != _SCHEME_BYTES
                 or entry.mode != "100644"
                 or entry.obj_type != "blob"
                 or parts[3] not in _PROOF_FILENAMES_BYTES
@@ -322,27 +335,30 @@ def _scan_proofs_subtree(
                     f"invalid entry in proof directory ({entry.mode} {entry.obj_type}): "
                     f"{entry.path!r}"
                 )
-            h_hex = decode_hex64(parts[1], "proofs/h1/")
-            pid = decode_hex64(parts[2], f"proofs/h1/{h_hex}/")
-            blob_oids.setdefault((h_hex, pid), {})[parts[3]] = entry.oid
+            m_hex = decode_hex64(parts[1], f"proofs/{DIGEST_SCHEME}/")
+            pid = decode_hex64(parts[2], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
+            blob_oids.setdefault((m_hex, pid), {})[parts[3]] = entry.oid
         else:
             raise VerificationError(f"unexpected nested entry under proofs/: {entry.path!r}")
 
-    if not seen_h1:
-        raise VerificationError("expected single directory b'h1' under proofs/")
-    for h_hex, pid_map in proofs.items():
+    if not seen_scheme:
+        raise VerificationError(f"expected single directory {_SCHEME_BYTES!r} under proofs/")
+    for m_hex, pid_map in proofs.items():
         if not pid_map:
-            raise VerificationError(f"proofs/h1/{h_hex}/ must contain at least one proof")
+            raise VerificationError(
+                f"proofs/{DIGEST_SCHEME}/{m_hex}/ must contain at least one proof"
+            )
         for pid in pid_map:
-            if set(blob_oids.get((h_hex, pid), {})) != _PROOF_FILENAMES_BYTES:
+            if set(blob_oids.get((m_hex, pid), {})) != _PROOF_FILENAMES_BYTES:
                 raise VerificationError(
-                    f"proof directory proofs/h1/{h_hex}/{pid}/ must contain exact 4 proof files"
+                    f"proof directory proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/ "
+                    "must contain exact 4 proof files"
                 )
     return proofs, blob_oids
 
 
 def load_proofs_subtree(repo: Repo, proofs_tree_oid: str) -> dict[str, dict[str, str]]:
-    """Parse a `proofs/` tree (`proofs/h1/<H>/<proof-id>`) into `{H: {proof_id: tree_oid}}`."""
+    """Parse a `proofs/` tree (`proofs/merkle-v1/<M>/<proof-id>`) into `{M: {proof_id: tree_oid}}`."""
     proofs, _ = _scan_proofs_subtree(repo, proofs_tree_oid)
     return proofs
 
@@ -368,7 +384,7 @@ def _read_proof_materials_batch(
     raw_blobs = repo.read_blobs_batch(all_oids, max_sizes=max_sizes)
     return {
         key: ProofMaterials(
-            digest_h1=raw_blobs[blob_oids[key][b"digest.h1"]],
+            digest_merkle_v1=raw_blobs[blob_oids[key][_DIGEST_FILENAME_BYTES]],
             author_pub=raw_blobs[blob_oids[key][b"author.pub"]],
             work_sig=raw_blobs[blob_oids[key][b"work.sig"]],
             signed_ots=raw_blobs[blob_oids[key][b"signed.ots"]],
@@ -388,48 +404,49 @@ def read_proofs_subtree_batch(
     if only_keys is not None:
         missing = sorted(key for key in only_keys if key not in blob_oids)
         if missing:
-            h_hex, pid = missing[0]
+            m_hex, pid = missing[0]
             raise VerificationError(
-                f"requested proof missing from proofs/ subtree: proofs/h1/{h_hex}/{pid}/"
+                f"requested proof missing from proofs/ subtree: "
+                f"proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
             )
         selected_keys = [
-            (h_hex, pid)
-            for h_hex, pid_map in proofs.items()
+            (m_hex, pid)
+            for m_hex, pid_map in proofs.items()
             for pid in pid_map
-            if (h_hex, pid) in only_keys
+            if (m_hex, pid) in only_keys
         ]
     else:
         selected_keys = [
-            (h_hex, pid)
-            for h_hex, pid_map in proofs.items()
+            (m_hex, pid)
+            for m_hex, pid_map in proofs.items()
             for pid in pid_map
         ]
 
     materials = _read_proof_materials_batch(repo, blob_oids, selected_keys)
-    tree_oids = {(h_hex, pid): proofs[h_hex][pid] for h_hex, pid in selected_keys}
+    tree_oids = {(m_hex, pid): proofs[m_hex][pid] for m_hex, pid in selected_keys}
     return tree_oids, materials
 
 
 def build_proofs_subtree(repo: Repo, proofs_by_hash: dict[str, dict[str, str]]) -> str:
-    """Build a `proofs/` tree (`h1/<H>/<proof-id>`) from `{H: {proof_id: tree_oid}}`."""
-    h_entries: list[TreeEntry] = []
-    for h_hex in sorted(proofs_by_hash):
-        pid_map = proofs_by_hash[h_hex]
+    """Build a `proofs/` tree (`merkle-v1/<M>/<proof-id>`) from `{M: {proof_id: tree_oid}}`."""
+    m_entries: list[TreeEntry] = []
+    for m_hex in sorted(proofs_by_hash):
+        pid_map = proofs_by_hash[m_hex]
         if not pid_map:
-            raise VerificationError(f"cannot build proofs tree: no proofs for {h_hex}")
+            raise VerificationError(f"cannot build proofs tree: no proofs for {m_hex}")
         pid_entries = [
             TreeEntry("040000", "tree", pid_map[pid], pid.encode("ascii"))
             for pid in sorted(pid_map)
         ]
-        h_entries.append(
-            TreeEntry("040000", "tree", repo.mktree(pid_entries), h_hex.encode("ascii"))
+        m_entries.append(
+            TreeEntry("040000", "tree", repo.mktree(pid_entries), m_hex.encode("ascii"))
         )
-    h1_tree = repo.mktree(h_entries)
-    return repo.mktree([TreeEntry("040000", "tree", h1_tree, b"h1")])
+    scheme_tree = repo.mktree(m_entries)
+    return repo.mktree([TreeEntry("040000", "tree", scheme_tree, _SCHEME_BYTES)])
 
 
 def load_records_map(repo: Repo, treeish: str) -> RecordsMap:
-    """Parse and structurally validate top-level `proofs/h1/*/*` and `snapshots/h1/*` trees."""
+    """Parse and structurally validate top-level `proofs/merkle-v1/*/*` and `snapshots/merkle-v1/*` trees."""
     root_entries = repo.ls_tree(treeish)
     if not root_entries:
         return RecordsMap(snapshots={}, proofs={})
@@ -446,18 +463,22 @@ def load_records_map(repo: Repo, treeish: str) -> RecordsMap:
         )
 
     proofs = load_proofs_subtree(repo, by_name[b"proofs"].oid)
-    snaps_h1_oid = _expect_single_dir(
-        repo.ls_tree(by_name[b"snapshots"].oid), b"h1", "snapshots/"
+    snaps_scheme_oid = _expect_single_dir(
+        repo.ls_tree(by_name[b"snapshots"].oid), _SCHEME_BYTES, "snapshots/"
     )
 
     snapshots: dict[str, str] = {}
-    for entry in repo.ls_tree(snaps_h1_oid):
+    for entry in repo.ls_tree(snaps_scheme_oid):
         if entry.mode != "040000" or entry.obj_type != "tree":
-            raise VerificationError(f"expected snapshot tree under snapshots/h1/: {entry.path!r}")
-        snapshots[decode_hex64(entry.path, "snapshots/h1/")] = entry.oid
+            raise VerificationError(
+                f"expected snapshot tree under snapshots/{DIGEST_SCHEME}/: {entry.path!r}"
+            )
+        snapshots[decode_hex64(entry.path, f"snapshots/{DIGEST_SCHEME}/")] = entry.oid
 
     if set(snapshots) != set(proofs):
-        raise VerificationError("mismatch between proofs/h1/ and snapshots/h1/ digest sets")
+        raise VerificationError(
+            f"mismatch between proofs/{DIGEST_SCHEME}/ and snapshots/{DIGEST_SCHEME}/ digest sets"
+        )
     return RecordsMap(snapshots=snapshots, proofs=proofs)
 
 
@@ -466,7 +487,7 @@ def write_proof_tree(repo: Repo, materials: ProofMaterials) -> str:
     _validate_proof_sizes(materials)
     blobs = {
         b"author.pub": materials.author_pub,
-        b"digest.h1": materials.digest_h1,
+        _DIGEST_FILENAME_BYTES: materials.digest_merkle_v1,
         b"signed.ots": materials.signed_ots,
         b"work.sig": materials.work_sig,
     }
@@ -503,24 +524,24 @@ def collect_records_fingerprints(repo: Repo, treeish: str) -> tuple[str, ...]:
 
 def select_earliest_proof(
     repo: Repo,
-    h_tree_oid: str,
-    h_hex: str,
+    m_tree_oid: str,
+    m_hex: str,
     *,
     trusted_fps: frozenset[str],
     ots_backend: OtsBackend,
     strict_ots: bool,
 ) -> tuple[str, ProofMaterials, int]:
-    """Scan and verify all proofs under `proofs/h1/<H>/` in 2 Git calls and return the earliest."""
+    """Scan and verify all proofs under `proofs/merkle-v1/<M>/` in 2 Git calls and return the earliest."""
     blob_oids: dict[str, dict[bytes, str]] = {}
-    for entry in repo.ls_tree_recursive_with_trees(h_tree_oid):
+    for entry in repo.ls_tree_recursive_with_trees(m_tree_oid):
         parts = entry.path.split(b"/")
         depth = len(parts)
         if depth == 1:
             if entry.mode != "040000" or entry.obj_type != "tree":
                 raise VerificationError(
-                    f"expected proof directory under proofs/h1/{h_hex}/: {entry.path!r}"
+                    f"expected proof directory under proofs/{DIGEST_SCHEME}/{m_hex}/: {entry.path!r}"
                 )
-            pid = decode_hex64(parts[0], f"proofs/h1/{h_hex}/")
+            pid = decode_hex64(parts[0], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
             blob_oids[pid] = {}
         elif depth == 2:
             if (
@@ -532,19 +553,22 @@ def select_earliest_proof(
                     f"invalid entry in proof directory ({entry.mode} {entry.obj_type}): "
                     f"{entry.path!r}"
                 )
-            pid = decode_hex64(parts[0], f"proofs/h1/{h_hex}/")
+            pid = decode_hex64(parts[0], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
             blob_oids.setdefault(pid, {})[parts[1]] = entry.oid
         else:
             raise VerificationError(
-                f"unexpected nested entry under proofs/h1/{h_hex}/: {entry.path!r}"
+                f"unexpected nested entry under proofs/{DIGEST_SCHEME}/{m_hex}/: {entry.path!r}"
             )
 
     if not blob_oids:
-        raise VerificationError(f"proofs/h1/{h_hex}/ must contain at least one proof")
+        raise VerificationError(
+            f"proofs/{DIGEST_SCHEME}/{m_hex}/ must contain at least one proof"
+        )
     for pid, fmap in blob_oids.items():
         if set(fmap) != _PROOF_FILENAMES_BYTES:
             raise VerificationError(
-                f"proof directory proofs/h1/{h_hex}/{pid}/ must contain exact 4 proof files"
+                f"proof directory proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/ "
+                "must contain exact 4 proof files"
             )
 
     sorted_pids = sorted(blob_oids)
@@ -557,7 +581,7 @@ def select_earliest_proof(
             trusted_fps=trusted_fps,
             ots_backend=ots_backend,
             strict_ots=strict_ots,
-            expected_h=h_hex,
+            expected_m=m_hex,
             expected_pid=pid,
         )
         candidates.append((block_height, pid, materials))
@@ -570,23 +594,27 @@ def select_earliest_proof(
 def _merge_rmaps(base: RecordsMap, extra: RecordsMap) -> tuple[RecordsMap, bool]:
     """G-Set merge two validated RecordsMaps, raising VerificationError on any conflict."""
     snapshots = dict(base.snapshots)
-    proofs = {h: dict(pm) for h, pm in base.proofs.items()}
+    proofs = {m: dict(pm) for m, pm in base.proofs.items()}
     changed = False
 
-    for h_hex, snap_oid in extra.snapshots.items():
-        if h_hex in snapshots:
-            if snapshots[h_hex] != snap_oid:
-                raise VerificationError(f"conflicting normalized snapshot tree for h1/{h_hex}")
+    for m_hex, snap_oid in extra.snapshots.items():
+        if m_hex in snapshots:
+            if snapshots[m_hex] != snap_oid:
+                raise VerificationError(
+                    f"conflicting normalized snapshot tree for {DIGEST_SCHEME}/{m_hex}"
+                )
         else:
-            snapshots[h_hex] = snap_oid
+            snapshots[m_hex] = snap_oid
             changed = True
 
-    for h_hex, pm in extra.proofs.items():
-        target_pm = proofs.setdefault(h_hex, {})
+    for m_hex, pm in extra.proofs.items():
+        target_pm = proofs.setdefault(m_hex, {})
         for pid, ptree_oid in pm.items():
             if pid in target_pm:
                 if target_pm[pid] != ptree_oid:
-                    raise VerificationError(f"conflicting proof bytes for h1/{h_hex}/{pid}")
+                    raise VerificationError(
+                        f"conflicting proof bytes for {DIGEST_SCHEME}/{m_hex}/{pid}"
+                    )
             else:
                 target_pm[pid] = ptree_oid
                 changed = True
@@ -601,12 +629,12 @@ def _build_records_tree(repo: Repo, rmap: RecordsMap) -> str:
         raise VerificationError("cannot build records tree with mismatched snapshot/proof keys")
 
     proofs_tree = build_proofs_subtree(repo, rmap.proofs)
-    snap_h_entries = [
-        TreeEntry("040000", "tree", rmap.snapshots[h_hex], h_hex.encode("ascii"))
-        for h_hex in sorted(rmap.snapshots)
+    snap_m_entries = [
+        TreeEntry("040000", "tree", rmap.snapshots[m_hex], m_hex.encode("ascii"))
+        for m_hex in sorted(rmap.snapshots)
     ]
     snaps_tree = repo.mktree(
-        [TreeEntry("040000", "tree", repo.mktree(snap_h_entries), b"h1")]
+        [TreeEntry("040000", "tree", repo.mktree(snap_m_entries), _SCHEME_BYTES)]
     )
     return repo.mktree(
         [
@@ -633,11 +661,11 @@ def validate_normalized_snapshot(
                 raise VerificationError(
                     f"empty subtree not allowed in normalized snapshot: {entry.path!r}"
                 )
-    raw_digest = hash_tree(
+    raw_digest = merkle_from_tree(
         repo,
         snap_tree_oid,
         allowed_modes=_CANONICAL_MODES,
-    )
+    ).root
     actual_hex = digest_hex(raw_digest)
     if actual_hex != expected_hex:
         raise VerificationError(
@@ -707,13 +735,13 @@ def validate_records_tree(
         }
         if set(materials_by_key) != expected_keys:
             raise VerificationError("proofs/ subtree key set mismatch during records validation")
-        for h_hex, pid in sorted(expected_keys):
+        for m_hex, pid in sorted(expected_keys):
             verify_proof_materials(
-                materials_by_key[(h_hex, pid)],
+                materials_by_key[(m_hex, pid)],
                 trusted_fps=trusted_fps,
                 ots_backend=backend,
                 strict_ots=strict_ots,
-                expected_h=h_hex,
+                expected_m=m_hex,
                 expected_pid=pid,
             )
     return rmap
@@ -741,15 +769,15 @@ def commit_admitted_proof(
     *,
     commit_oid: str,
     materials: ProofMaterials,
-    h_hex: str,
+    m_hex: str,
     proof_id: str,
 ) -> None:
     """Atomically append a verified proof + normalized snapshot into `refs/fossils/records`."""
     snap_tree_oid = normalize_snapshot_tree(repo, commit_oid)
-    validate_normalized_snapshot(repo, snap_tree_oid, h_hex)
+    validate_normalized_snapshot(repo, snap_tree_oid, m_hex)
     extra = RecordsMap(
-        snapshots={h_hex: snap_tree_oid},
-        proofs={h_hex: {proof_id: write_proof_tree(repo, materials)}},
+        snapshots={m_hex: snap_tree_oid},
+        proofs={m_hex: {proof_id: write_proof_tree(repo, materials)}},
     )
 
     old_oid = ensure_records_root(repo)
@@ -760,7 +788,7 @@ def commit_admitted_proof(
     new_commit = repo.commit_tree(
         _build_records_tree(repo, merged),
         [old_oid],
-        f"fossils: admit proof h1/{h_hex}/{proof_id[:12]}",
+        f"fossils: admit proof {DIGEST_SCHEME}/{m_hex}/{proof_id[:12]}",
     )
     repo.update_refs_atomic([(RECORDS_REF, new_commit, old_oid)])
 
@@ -829,13 +857,13 @@ def merge_records_commits(
                 proofs_tree,
                 only_keys=frozenset(new_proofs),
             )
-            for h_hex, pid in new_proofs:
+            for m_hex, pid in new_proofs:
                 verify_proof_materials(
-                    materials_by_key[(h_hex, pid)],
+                    materials_by_key[(m_hex, pid)],
                     trusted_fps=trusted_fps,
                     ots_backend=backend,
                     strict_ots=True,
-                    expected_h=h_hex,
+                    expected_m=m_hex,
                     expected_pid=pid,
                 )
 

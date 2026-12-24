@@ -33,7 +33,7 @@ def _info_stdout(signed_bytes: bytes, *heights: int, include_pending: bool = Fal
 
 
 def test_cli_ots_backend_inspect_structure_via_ots_info(monkeypatch: pytest.MonkeyPatch) -> None:
-    signed = b"h1:digest\n-----BEGIN SSH SIGNATURE-----\n"
+    signed = b"merkle-v1:digest\n-----BEGIN SSH SIGNATURE-----\n"
     expected_sha256 = hashlib.sha256(signed).digest()
     fake_ots = make_fake_ots_proof(signed, block_height=850000)
 

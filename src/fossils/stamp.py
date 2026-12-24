@@ -12,7 +12,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fossils.config import Config
-from fossils.dirhash import digest_hex, format_h1, hash_tree
+from fossils.merkle import (
+    DIGEST_FILENAME,
+    DIGEST_SCHEME,
+    digest_hex,
+    format_merkle_v1,
+    merkle_from_tree,
+)
 from fossils.git import (
     ConfigError,
     ConflictError,
@@ -32,7 +38,7 @@ from fossils.records import (
     ProofMaterials,
     commit_admitted_proof,
     read_proof_dir,
-    validate_digest_h1,
+    validate_digest_merkle_v1,
     verify_proof_materials,
 )
 from fossils.signing import (
@@ -86,15 +92,15 @@ def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:
         req_id = req_dir.name
         try:
             meta, materials = _read_pending_dir(req_dir)
-            h_hex = validate_digest_h1(materials.digest_h1)
+            m_hex = validate_digest_merkle_v1(materials.digest_merkle_v1)
             meta_hex = meta.get("digest_hex")
-            if meta_hex is not None and meta_hex != h_hex:
+            if meta_hex is not None and meta_hex != m_hex:
                 raise VerificationError(
-                    f"meta.json digest_hex {meta_hex} does not match digest.h1 {h_hex}"
+                    f"meta.json digest_hex {meta_hex} does not match {DIGEST_FILENAME} {m_hex}"
                 )
             if materials.author_pub != normalize_public_key(materials.author_pub):
                 raise VerificationError("author.pub must be strictly normalized without comments")
-            verify_signature(materials.digest_h1, materials.author_pub, materials.work_sig)
+            verify_signature(materials.digest_merkle_v1, materials.author_pub, materials.work_sig)
             validate_ots_receipt_prefix(materials.signed_bytes, materials.signed_ots)
             pending_ref = f"{PENDING_REF_PREFIX}{req_id}"
             if (
@@ -159,7 +165,7 @@ def _advance_pending_item(
     try:
         upgraded_ots = backend.upgrade(materials.signed_ots)
         candidate = ProofMaterials(
-            digest_h1=materials.digest_h1,
+            digest_merkle_v1=materials.digest_merkle_v1,
             author_pub=materials.author_pub,
             work_sig=materials.work_sig,
             signed_ots=upgraded_ots,
@@ -169,7 +175,7 @@ def _advance_pending_item(
             candidate.signed_ots,
             expected_signed_sha256=hashlib.sha256(candidate.signed_bytes).digest(),
         )
-        h_hex, proof_id, block_height = verify_proof_materials(
+        m_hex, proof_id, block_height = verify_proof_materials(
             candidate,
             trusted_fps=trusted_fps,
             ots_backend=backend,
@@ -179,7 +185,7 @@ def _advance_pending_item(
             repo,
             commit_oid=resolved_commit,
             materials=candidate,
-            h_hex=h_hex,
+            m_hex=m_hex,
             proof_id=proof_id,
         )
     except PendingOtsError:
@@ -194,7 +200,7 @@ def _advance_pending_item(
         with contextlib.suppress(FossilsError):
             repo.update_refs_atomic([(pending_ref, None, ref_oid)])
     shutil.rmtree(req_dir, ignore_errors=True)
-    return (h_hex, proof_id, block_height), pending_hex, None
+    return (m_hex, proof_id, block_height), pending_hex, None
 
 
 def stamp(
@@ -259,27 +265,30 @@ def _stamp_locked(
     if commit_oid is None:
         raise ConfigError(f"cannot resolve commit: {rev!r}")
 
-    raw_digest = hash_tree(repo, commit_oid)
-    digest_h1 = format_h1(raw_digest)
-    h_hex = digest_hex(raw_digest)
+    raw_digest = merkle_from_tree(repo, commit_oid).root
+    digest_bytes = format_merkle_v1(raw_digest)
+    m_hex = digest_hex(raw_digest)
 
     records_oid = repo.resolve_ref(RECORDS_REF)
-    if records_oid is not None and repo.resolve_ref(f"{records_oid}:proofs/h1/{h_hex}") is not None:
+    if (
+        records_oid is not None
+        and repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}/{m_hex}") is not None
+    ):
         return StampReport(
             admitted=tuple(admitted),
             pending_remaining=tuple(pending_remaining),
             upgrade_errors=tuple(upgrade_errors),
-            reused_proof_hash=h_hex,
-            target_digest_hex=h_hex,
+            reused_proof_hash=m_hex,
+            target_digest_hex=m_hex,
         )
 
-    if h_hex in pending_hashes:
+    if m_hex in pending_hashes:
         return StampReport(
             admitted=tuple(admitted),
             pending_remaining=tuple(pending_remaining),
             upgrade_errors=tuple(upgrade_errors),
-            reused_pending_id=pending_hashes[h_hex],
-            target_digest_hex=h_hex,
+            reused_pending_id=pending_hashes[m_hex],
+            target_digest_hex=m_hex,
         )
 
     if config.signing_key is None:
@@ -289,25 +298,25 @@ def _stamp_locked(
     signing_key_path = resolve_signing_key_path(repo, config.signing_key)
     author_pub = derive_public_key(signing_key_path)
 
-    request_id = f"{h_hex[:16]}-{secrets.token_hex(6)}"
+    request_id = f"{m_hex[:16]}-{secrets.token_hex(6)}"
     pending_ref = f"{PENDING_REF_PREFIX}{request_id}"
     repo.update_refs_atomic([(pending_ref, commit_oid, None)])
 
     stage_dir: Path | None = None
     try:
-        work_sig = sign_digest(digest_h1, signing_key_path)
-        verify_signature(digest_h1, author_pub, work_sig)
-        signed_ots = backend.stamp(digest_h1 + work_sig)
+        work_sig = sign_digest(digest_bytes, signing_key_path)
+        verify_signature(digest_bytes, author_pub, work_sig)
+        signed_ots = backend.stamp(digest_bytes + work_sig)
 
         pending_root = _pending_root(repo)
         pending_root.mkdir(parents=True, exist_ok=True)
         stage_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=pending_root))
-        meta_obj = {"request_id": request_id, "commit_oid": commit_oid, "digest_hex": h_hex}
+        meta_obj = {"request_id": request_id, "commit_oid": commit_oid, "digest_hex": m_hex}
         (stage_dir / "meta.json").write_text(
             json.dumps(meta_obj, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        (stage_dir / "digest.h1").write_bytes(digest_h1)
+        (stage_dir / DIGEST_FILENAME).write_bytes(digest_bytes)
         (stage_dir / "author.pub").write_bytes(author_pub)
         (stage_dir / "work.sig").write_bytes(work_sig)
         (stage_dir / "signed.ots").write_bytes(signed_ots)
@@ -329,5 +338,5 @@ def _stamp_locked(
         pending_remaining=tuple(pending_remaining),
         upgrade_errors=tuple(upgrade_errors),
         created_request_id=request_id,
-        target_digest_hex=h_hex,
+        target_digest_hex=m_hex,
     )
