@@ -67,3 +67,35 @@ Before writing code, verify that your change stays strictly inside these boundar
 12. **No unsolicited protocols, frameworks, CLI flags, or schema migrations (Gall's Law).**
     - Do not introduce new cryptographic envelopes, generic concurrency/cancellation frameworks (`CancelToken`, `StreamingSubprocess`), new CLI options, JSON state caches, or backward-compatibility migration layers unless explicitly specified.
     - Respect module isolation boundaries enforced by `tests/unit/test_guardrails.py` (e.g., `sync` must stay decoupled from `ots`, `stamp`, and `pending`).
+
+## Local Release Verification
+
+Before tagging a release (`vX.Y.Z`), run the same checks as `.github/workflows/release.yml`:
+
+```bash
+# 1. Verify version parity across tag, pyproject.toml, and src/fossils/__init__.py
+GITHUB_REF_NAME="v0.1.0" python3 - <<'PY'
+import ast, os, sys, tomllib
+from pathlib import Path
+
+tag = os.environ["GITHUB_REF_NAME"]
+pyproject_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+init_tree = ast.parse(Path("src/fossils/__init__.py").read_text(encoding="utf-8"))
+init_ver = next(
+    n.value.value for n in init_tree.body
+    if isinstance(n, ast.Assign)
+    and any(isinstance(t, ast.Name) and t.id == "__version__" for t in n.targets)
+)
+assert tag == f"v{pyproject_ver}" and pyproject_ver == init_ver, (tag, pyproject_ver, init_ver)
+print(f"OK: {tag}")
+PY
+
+# 2. Run lint and offline test suite
+ruff check src tests
+pytest -v -m "not live_ots"
+
+# 3. Build sdist/wheel and generate/verify SHA256SUMS
+python3 -m build
+(cd dist && sha256sum *.whl *.tar.gz > ../SHA256SUMS && sha256sum -c ../SHA256SUMS)
+```
+

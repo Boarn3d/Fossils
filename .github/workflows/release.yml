@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Verify, Test & Build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify version parity across tag, pyproject.toml, and __init__.py
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not tag.startswith("v") or len(tag) < 2:
+              sys.exit(f"Expected release tag starting with 'v', got {tag!r}")
+          tag_version = tag[1:]
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pyproject_version = pyproject["project"]["version"]
+
+          init_tree = ast.parse(Path("src/fossils/__init__.py").read_text(encoding="utf-8"))
+          init_versions = [
+              node.value.value
+              for node in init_tree.body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)
+              and isinstance(node.value, ast.Constant)
+              and isinstance(node.value.value, str)
+          ]
+          if len(init_versions) != 1:
+              sys.exit(f"Expected exactly one __version__ assignment in src/fossils/__init__.py, found {len(init_versions)}")
+          init_version = init_versions[0]
+
+          if not (tag_version == pyproject_version == init_version):
+              sys.exit(
+                  f"Version mismatch: tag={tag!r} (expected {tag_version!r}), "
+                  f"pyproject.toml={pyproject_version!r}, "
+                  f"src/fossils/__init__.py={init_version!r}"
+              )
+          print(f"Version parity verified: {tag_version}")
+          PY
+
+      - name: Install system tools (git, openssh-client, age)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git openssh-client age
+
+      - name: Install Fossils, build, and test dependencies
+        run: pip install -e ".[dev]" build opentimestamps-client
+
+      - name: Lint src and tests
+        run: ruff check src tests
+
+      - name: Run unit, guardrail, and integration tests (offline)
+        run: pytest -v -m "not live_ots"
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Verify distribution archives
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          expected_version = os.environ["GITHUB_REF_NAME"][1:]
+          dist = Path("dist")
+          wheels = sorted(dist.glob("*.whl"))
+          sdists = sorted(dist.glob("*.tar.gz"))
+
+          if len(wheels) != 1 or len(sdists) != 1:
+              sys.exit(f"Expected 1 wheel and 1 sdist in dist/, found wheels={wheels}, sdists={sdists}")
+
+          wheel = wheels[0]
+          with zipfile.ZipFile(wheel) as zf:
+              bad = zf.testzip()
+              if bad is not None:
+                  sys.exit(f"Corrupt entry in wheel {wheel.name}: {bad}")
+              names = set(zf.namelist())
+              for required in ("fossils/__init__.py", "fossils/cli.py"):
+                  if required not in names:
+                      sys.exit(f"Wheel {wheel.name} missing {required}")
+              meta_files = [n for n in names if n.endswith(".dist-info/METADATA")]
+              if len(meta_files) != 1:
+                  sys.exit(f"Wheel {wheel.name} missing single METADATA file: {meta_files}")
+              meta_text = zf.read(meta_files[0]).decode("utf-8")
+              if f"\nVersion: {expected_version}\n" not in f"\n{meta_text}":
+                  sys.exit(f"Wheel METADATA version does not match {expected_version!r}")
+
+          sdist = sdists[0]
+          with tarfile.open(sdist, "r:gz") as tf:
+              members = set(tf.getnames())
+              for suffix in ("/pyproject.toml", "/LICENSE", "/README.md", "/src/fossils/__init__.py"):
+                  if not any(m.endswith(suffix) for m in members):
+                      sys.exit(f"Sdist {sdist.name} missing file ending with {suffix}")
+
+          print(f"Verified wheel ({wheel.name}) and sdist ({sdist.name}) for version {expected_version}")
+          PY
+
+      - name: Generate and verify SHA256SUMS
+        run: |
+          (cd dist && sha256sum *.whl *.tar.gz > ../SHA256SUMS)
+          (cd dist && sha256sum -c ../SHA256SUMS)
+          cat SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    name: Attest & Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: release-assets
+
+      - name: Verify downloaded artifact checksums
+        run: (cd release-assets/dist && sha256sum -c ../SHA256SUMS)
+
+      - name: Attest build provenance for distributions
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/dist/*.whl
+            release-assets/dist/*.tar.gz
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            release-assets/dist/*.whl \
+            release-assets/dist/*.tar.gz \
+            release-assets/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag
