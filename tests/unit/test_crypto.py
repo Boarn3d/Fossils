@@ -16,6 +16,7 @@ from fossils.age import (
 )
 from fossils.git import (
     ConfigError,
+    FossilsError,
     Repo,
     VerificationError,
     find_repo,
@@ -179,3 +180,46 @@ def test_crypto_config_validation_errors(
             tmp_path / "out",
             identities=[str(tmp_path / "missing.key")],
         )
+
+
+def test_missing_age_binary_and_failed_encrypt_cleanup(
+    tmp_path: Path,
+    tmp_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    recipient, identity = age_keypair
+    repo = find_repo(tmp_git_repo)
+    dummy_oid = hash_object_write(repo, b"not-real")
+
+    out_dir = tmp_path / "outer"
+    with pytest.raises(FossilsError, match="age executable not found"):
+        encrypt_stream_to_tree(
+            io.BytesIO(b"hello"),
+            out_dir,
+            "base.age",
+            recipients=[recipient],
+            chunk_size_bytes=1024,
+            age_bin="nonexistent-age-binary-xyz",
+        )
+    assert list(out_dir.iterdir()) == []
+
+    dec_path = tmp_path / "restored.bin"
+    with pytest.raises(FossilsError, match="age executable not found"):
+        decrypt_git_blobs_to_file(
+            repo,
+            [dummy_oid],
+            dec_path,
+            identities=[str(identity)],
+            age_bin="nonexistent-age-binary-xyz",
+        )
+    assert not dec_path.exists()
+
+    with pytest.raises(FossilsError, match="age encryption failed"):
+        encrypt_stream_to_tree(
+            io.BytesIO(b"hello"),
+            out_dir,
+            "base.age",
+            recipients=["not-a-valid-age-recipient"],
+            chunk_size_bytes=1024,
+        )
+    assert list(out_dir.iterdir()) == []
