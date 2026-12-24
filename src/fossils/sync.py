@@ -583,7 +583,7 @@ def _merge_pulled_records(
     try:
         remote_rmap = load_records_map(repo, remote_records)
         local_rmap = load_records_map(repo, local_records) if local_records is not None else None
-    except (VerificationError, FossilsError) as exc:
+    except FossilsError as exc:
         return "deferred", (), str(exc)
 
     if local_records is None and not remote_rmap.proofs:
@@ -600,12 +600,12 @@ def _merge_pulled_records(
     if has_new_proofs:
         try:
             trusted_fps = trusted_fingerprint_set(repo, config)
-        except (ConfigError, VerificationError, FossilsError) as exc:
+        except FossilsError as exc:
             return "deferred", (), str(exc)
         if not trusted_fps:
             try:
                 return "untrusted_pending", collect_records_fingerprints(repo, remote_records), None
-            except (VerificationError, FossilsError) as exc:
+            except FossilsError as exc:
                 return "deferred", (), str(exc)
 
     try:
@@ -638,7 +638,7 @@ def _merge_pulled_records(
         return ("fast_forwarded" if merged_oid == remote_records else "merged"), (), None
     except ConflictError:
         raise
-    except (VerificationError, FossilsError) as exc:
+    except FossilsError as exc:
         return "deferred", (), str(exc)
 
 
