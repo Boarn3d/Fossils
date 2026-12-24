@@ -611,8 +611,7 @@ def commit_admitted_proof(
     materials: ProofMaterials,
     h_hex: str,
     proof_id: str,
-    block_height: int,
-) -> tuple[str, str, int]:
+) -> None:
     """Atomically append a verified proof + normalized snapshot into `refs/fossils/records`."""
     snap_tree_oid = normalize_snapshot_tree(repo, commit_oid)
     validate_normalized_snapshot(repo, snap_tree_oid, h_hex)
@@ -624,7 +623,7 @@ def commit_admitted_proof(
     old_oid = ensure_records_root(repo)
     merged, changed = _merge_rmaps(load_records_map(repo, old_oid), extra)
     if not changed:
-        return h_hex, proof_id, block_height
+        return
 
     new_commit = repo.commit_tree(
         _build_records_tree(repo, merged),
@@ -632,7 +631,6 @@ def commit_admitted_proof(
         f"fossils: admit proof h1/{h_hex}/{proof_id[:12]}",
     )
     repo.update_refs_atomic([(RECORDS_REF, new_commit, old_oid)])
-    return h_hex, proof_id, block_height
 
 
 def merge_records_commits(
