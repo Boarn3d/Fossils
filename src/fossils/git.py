@@ -139,6 +139,42 @@ def _parse_ls_tree_output(data: bytes) -> list[TreeEntry]:
     return entries
 
 
+def _parse_raw_log_output(data: bytes) -> list[tuple[str, str, str, bytes]]:
+    if not data:
+        return []
+    if not data.endswith(b"\x00"):
+        raise VerificationError("malformed git log --raw -z output: missing trailing NUL")
+    tokens = data[:-1].split(b"\x00")
+    if len(tokens) % 2 != 0:
+        raise VerificationError(
+            f"malformed git log --raw -z output: odd token count ({len(tokens)})"
+        )
+    records: list[tuple[str, str, str, bytes]] = []
+    for idx in range(0, len(tokens), 2):
+        header_b = tokens[idx]
+        path_b = tokens[idx + 1]
+        if not header_b.startswith(b":") or not path_b:
+            raise VerificationError(f"malformed git log --raw entry: {header_b!r} {path_b!r}")
+        try:
+            header = header_b[1:].decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise VerificationError(f"non-ASCII git log --raw header: {header_b!r}") from exc
+        parts = header.split(" ")
+        if len(parts) != 5:
+            raise VerificationError(f"malformed git log --raw header: {header_b!r}")
+        src_mode, dst_mode, src_oid, dst_oid, status = parts
+        if not (
+            src_mode
+            and dst_mode
+            and _OID_RE.fullmatch(src_oid)
+            and _OID_RE.fullmatch(dst_oid)
+            and status
+        ):
+            raise VerificationError(f"malformed git log --raw header: {header_b!r}")
+        records.append((src_mode, dst_mode, status, path_b))
+    return records
+
+
 def iter_blob_chunks(stream: IO[bytes], size: int, oid: str) -> Iterator[bytes]:
     """Yield exact `size` bytes from a `git cat-file --batch` blob stream in chunks."""
     remaining = size
@@ -309,18 +345,35 @@ class Repo:
             raise FossilsError(f"unexpected rev-list output: {proc.stdout!r}")
         return int(parts[0]), int(parts[1])
 
-    def rev_list_parents(self, rev_args: Sequence[str]) -> list[tuple[str, tuple[str, ...]]]:
-        """Return `(commit_oid, parent_oids)` pairs for commits reachable from `rev_args`."""
+    def log_raw_non_additions(
+        self,
+        rev_args: Sequence[str],
+    ) -> list[tuple[str, str, str, bytes]]:
+        """Return `(src_mode, dst_mode, status, path)` for non-addition changes in `rev_args`."""
         if not rev_args:
             return []
-        proc = self._git(["rev-list", "--parents", *rev_args])
-        edges: list[tuple[str, tuple[str, ...]]] = []
-        for line in proc.stdout.splitlines():
-            if not line:
-                continue
-            parts = line.decode("ascii").split(" ")
-            edges.append((parts[0], tuple(parts[1:])))
-        return edges
+        for rev in rev_args:
+            if not rev or rev.startswith("-") or any(ch in rev for ch in ("\x00", "\n", "\r")):
+                raise FossilsError(f"invalid revision argument: {rev!r}")
+        proc = self._git(
+            [
+                "log",
+                "--diff-merges=separate",
+                "-t",
+                "--raw",
+                "--no-renames",
+                "--no-abbrev",
+                "--no-relative",
+                "--ignore-submodules=none",
+                "--diff-filter=a",
+                "-z",
+                "--format=tformat:",
+                "--end-of-options",
+                *rev_args,
+                "--",
+            ]
+        )
+        return _parse_raw_log_output(proc.stdout)
 
     def update_refs_atomic(
         self,

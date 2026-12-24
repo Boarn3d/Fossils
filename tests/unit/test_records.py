@@ -37,6 +37,7 @@ from fossils.records import (
     sync_pulled_records,
     validate_digest_merkle_v1,
     validate_normalized_snapshot,
+    validate_records_history,
     validate_records_tree,
     verify_proof_materials,
     write_proof_tree,
@@ -1005,3 +1006,203 @@ def test_sync_pulled_records_returns_synced_when_oids_match(
 
     assert sync_pulled_records(repo, cfg, records_oid, ots_backend=backend) == ("synced", (), None)
     assert repo.resolve_ref(RECORDS_REF) == records_oid
+
+
+def test_validate_records_history_valid_paths_and_diverged_deltas(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Linear, second-proof, merge, empty-range, and diverged delta histories validate cleanly."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(confirmed=True)
+    trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
+
+    root_oid = ensure_records_root(repo)
+    validate_records_history(repo, root_oid)
+
+    c1 = commit_files(tmp_git_repo, {"a.md": b"v1\n"}, msg="c1")
+    c2 = commit_files(tmp_git_repo, {"a.md": b"v2\n"}, msg="c2")
+    c3 = commit_files(tmp_git_repo, {"a.md": b"v3\n"}, msg="c3")
+
+    # First proof for c1, then a second proof under the same digest directory.
+    admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=820001),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=820002),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    shared_oid = repo.resolve_ref(RECORDS_REF)
+    assert shared_oid is not None
+    validate_records_history(repo, shared_oid)
+
+    # Local branch adds c2; diverged remote branch from shared_oid adds c3.
+    admit_proof_for_test(
+        repo,
+        commit_oid=c2,
+        materials=_make_materials(tmp_git_repo, c2, ssh_ed25519_key, block_height=820003),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    local_oid = repo.resolve_ref(RECORDS_REF)
+    assert local_oid is not None
+
+    git(repo.toplevel, "update-ref", RECORDS_REF, shared_oid)
+    admit_proof_for_test(
+        repo,
+        commit_oid=c3,
+        materials=_make_materials(tmp_git_repo, c3, ssh_ed25519_key, block_height=820004),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    remote_oid = repo.resolve_ref(RECORDS_REF)
+    assert remote_oid is not None
+    git(repo.toplevel, "update-ref", RECORDS_REF, local_oid)
+
+    validate_records_history(repo, remote_oid, since_commit=local_oid)
+    status, _, err = sync_pulled_records(repo, cfg, remote_oid, ots_backend=backend)
+    assert (status, err) == ("merged", None)
+
+    merged_oid = repo.resolve_ref(RECORDS_REF)
+    assert merged_oid is not None
+    validate_records_history(repo, merged_oid)
+    # Empty ranges (tip == since and tip ancestor of since) validate tip cleanly.
+    validate_records_history(repo, merged_oid, since_commit=merged_oid)
+    validate_records_history(repo, local_oid, since_commit=merged_oid)
+    assert sync_pulled_records(repo, cfg, local_oid, ots_backend=backend) == ("ahead", (), None)
+
+
+def test_validate_records_history_rejects_gset_violations(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Dropped proofs (linear/merge) and mutations inside snapshot/proof subtrees fail closed."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(confirmed=True)
+    trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
+
+    c1 = commit_files(tmp_git_repo, {"a.md": b"v1\n"}, msg="c1")
+    c2 = commit_files(tmp_git_repo, {"a.md": b"v2\n"}, msg="c2")
+    h1, pid1, _ = admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=830001),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    c1_rec = repo.resolve_ref(RECORDS_REF)
+    assert c1_rec is not None
+
+    h2, pid2, _ = admit_proof_for_test(
+        repo,
+        commit_oid=c2,
+        materials=_make_materials(tmp_git_repo, c2, ssh_ed25519_key, block_height=830002),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    both_rec = repo.resolve_ref(RECORDS_REF)
+    assert both_rec is not None
+    rmap = load_records_map(repo, both_rec)
+
+    def _root_tree(proofs_map: dict[str, dict[str, str]], snaps_map: dict[str, str]) -> str:
+        proofs_tree = build_proofs_subtree(repo, proofs_map)
+        snaps_m1 = repo.mktree(
+            [
+                TreeEntry("040000", "tree", snaps_map[h], h.encode("ascii"))
+                for h in sorted(snaps_map)
+            ]
+        )
+        snaps_tree = repo.mktree([TreeEntry("040000", "tree", snaps_m1, b"merkle-v1")])
+        return repo.mktree(
+            [
+                TreeEntry("040000", "tree", proofs_tree, b"proofs"),
+                TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
+            ]
+        )
+
+    only_h1_tree = _root_tree({h1: {pid1: rmap.proofs[h1][pid1]}}, {h1: rmap.snapshots[h1]})
+    only_h2_tree = _root_tree({h2: {pid2: rmap.proofs[h2][pid2]}}, {h2: rmap.snapshots[h2]})
+    side_h2 = repo.commit_tree(only_h2_tree, [ensure_records_root(repo)], "side h2")
+
+    # 1. Linear drop of h2.
+    linear_drop = repo.commit_tree(only_h1_tree, [both_rec], "drop h2")
+    with pytest.raises(VerificationError, match="G-Set violation"):
+        validate_records_history(repo, linear_drop)
+
+    # 2. Merge dropping parent 1 (keeps only h2) or parent 2 (keeps only h1).
+    merge_drop_p1 = repo.commit_tree(only_h2_tree, [c1_rec, side_h2], "merge drop p1")
+    merge_drop_p2 = repo.commit_tree(only_h1_tree, [c1_rec, side_h2], "merge drop p2")
+    for bad_merge in (merge_drop_p1, merge_drop_p2):
+        with pytest.raises(VerificationError, match="G-Set violation"):
+            validate_records_history(repo, bad_merge)
+
+    # Host log.diffMerges config must not hide parent-2 drops in merge commits.
+    for diff_merges in ("first-parent", "off", "combined"):
+        git(repo.toplevel, "config", "log.diffMerges", diff_merges)
+        with pytest.raises(VerificationError, match="G-Set violation"):
+            validate_records_history(repo, merge_drop_p2)
+    git(repo.toplevel, "config", "--unset", "log.diffMerges")
+
+    # 3. Added or mutated file inside an existing snapshot subtree.
+    extra_blob = repo.hash_object_write(b"tampered\n")
+    snap_entries = repo.ls_tree(rmap.snapshots[h1])
+    snap_added = repo.mktree([*snap_entries, TreeEntry("100644", "blob", extra_blob, b"z.txt")])
+    snap_mutated = repo.mktree([TreeEntry("100644", "blob", extra_blob, b"a.md")])
+    for bad_snap in (snap_added, snap_mutated):
+        bad_tree = _root_tree(rmap.proofs, {**rmap.snapshots, h1: bad_snap})
+        bad_commit = repo.commit_tree(bad_tree, [both_rec], "tamper snapshot")
+        with pytest.raises(VerificationError, match="G-Set violation"):
+            validate_records_history(repo, bad_commit)
+
+    # 4. Added or mutated file inside an existing proof leaf subtree.
+    leaf_entries = repo.ls_tree(rmap.proofs[h1][pid1])
+    leaf_added = repo.mktree([*leaf_entries, TreeEntry("100644", "blob", extra_blob, b"z.txt")])
+    leaf_added_tree = _root_tree(
+        {h1: {pid1: leaf_added}, h2: dict(rmap.proofs[h2])}, rmap.snapshots
+    )
+    with pytest.raises(VerificationError):
+        validate_records_history(
+            repo, repo.commit_tree(leaf_added_tree, [both_rec], "extra proof file")
+        )
+
+    partial_leaf = repo.mktree([e for e in leaf_entries if e.path != b"work.sig"])
+    partial_parent = repo.commit_tree(
+        _root_tree({h1: {pid1: partial_leaf}, h2: dict(rmap.proofs[h2])}, rmap.snapshots),
+        [ensure_records_root(repo)],
+        "partial proof parent",
+    )
+    added_into_leaf = repo.commit_tree(
+        _root_tree(rmap.proofs, rmap.snapshots), [partial_parent], "add file to existing leaf"
+    )
+    leaf_mutated = repo.mktree(
+        [
+            TreeEntry("100644", "blob", extra_blob if e.path == b"work.sig" else e.oid, e.path)
+            for e in leaf_entries
+        ]
+    )
+    mutated_leaf = repo.commit_tree(
+        _root_tree({h1: {pid1: leaf_mutated}, h2: dict(rmap.proofs[h2])}, rmap.snapshots),
+        [both_rec],
+        "mutate proof leaf",
+    )
+    for bad_leaf_commit in (added_into_leaf, mutated_leaf):
+        with pytest.raises(VerificationError, match="G-Set violation"):
+            validate_records_history(repo, bad_leaf_commit)
+
+    # 5. Diverged remote branch containing a dropped proof is rejected by sync_pulled_records.
+    diverged_drop = repo.commit_tree(only_h2_tree, [c1_rec], "diverged drop h1")
+    status, _, err = sync_pulled_records(repo, cfg, diverged_drop, ots_backend=backend)
+    assert status == "deferred"
+    assert err is not None and "G-Set violation" in err
+
