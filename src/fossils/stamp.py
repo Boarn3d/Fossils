@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
 import secrets
 import shutil
 import tempfile
-from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +20,7 @@ from fossils.git import (
     FossilsError,
     Repo,
     VerificationError,
+    repo_lock,
     resolve_commit,
     resolve_ref,
     update_refs_atomic,
@@ -60,19 +59,6 @@ class StampReport:
 
 def _pending_root(repo: Repo) -> Path:
     return repo.common_dir / "fossils" / "pending"
-
-
-@contextlib.contextmanager
-def _stamp_lock(repo: Repo) -> Iterator[None]:
-    """Serialize concurrent `stamp` / `stamp --update` runs within the same repository."""
-    lock_path = repo.common_dir / "fossils" / "stamp.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _iter_pending_dirs(repo: Repo) -> list[Path]:
@@ -200,7 +186,7 @@ def stamp(
     ots_backend: OtsBackend | None = None,
 ) -> StampReport:
     """Advance existing pending requests and optionally create a new timestamp request."""
-    with _stamp_lock(repo):
+    with repo_lock(repo, "stamp.lock"):
         return _stamp_locked(
             repo,
             config,
