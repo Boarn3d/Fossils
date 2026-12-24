@@ -65,6 +65,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional remote name or URL (defaults to fossils.remote).",
     )
+    epull_p.add_argument(
+        "--allow-untrusted",
+        action="store_true",
+        help=(
+            "Allow checking out work when no fossils.signingKey or fossils.trustedFingerprint "
+            "is configured locally."
+        ),
+    )
 
     pub_p = subparsers.add_parser(
         "publish",
@@ -159,7 +167,12 @@ def _cmd_epush(args: argparse.Namespace) -> int:
 
 def _cmd_epull(args: argparse.Namespace) -> int:
     repo = find_repo()
-    result = epull(repo, load_config(repo), remote=args.remote)
+    result = epull(
+        repo,
+        load_config(repo),
+        remote=args.remote,
+        allow_untrusted=args.allow_untrusted,
+    )
 
     dl_note = "skipped (remote unchanged)" if result.skipped_download else "updated"
     lines = [
@@ -169,10 +182,16 @@ def _cmd_epull(args: argparse.Namespace) -> int:
     ]
 
     if result.untrusted_fingerprints:
-        lines.append(
-            "notice: remote records contain proofs signed by unconfigured key(s); "
-            "work was recovered, but formal records were left in refs/fossils/remote/records:"
-        )
+        if result.work_status == "untrusted_pending":
+            lines.append(
+                "notice: remote bundles were signed by unconfigured key(s); "
+                "work was kept in refs/fossils/remote/work without checkout:"
+            )
+        else:
+            lines.append(
+                "notice: remote records contain proofs signed by unconfigured key(s); "
+                "work was recovered, but formal records were left in refs/fossils/remote/records:"
+            )
         lines.extend(f"  - {fp}" for fp in result.untrusted_fingerprints)
         lines.append(
             "verify out-of-band, then run "
@@ -185,7 +204,12 @@ def _cmd_epull(args: argparse.Namespace) -> int:
             "work was recovered while records remain in refs/fossils/remote/records."
         )
 
-    if result.work_status in ("diverged", "dirty_skipped", "branch_not_checked_out"):
+    if result.work_status in (
+        "diverged",
+        "dirty_skipped",
+        "branch_not_checked_out",
+        "untrusted_pending",
+    ):
         lines.append(
             "notice: working branch was not modified automatically; "
             "inspect or merge `refs/fossils/remote/work`."

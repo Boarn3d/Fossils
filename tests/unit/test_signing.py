@@ -14,8 +14,10 @@ from fossils.signing import (
     normalize_public_key,
     public_key_fingerprint,
     sign_digest,
+    sign_sync_manifest,
     trusted_fingerprint_set,
     verify_signature,
+    verify_sync_signature,
 )
 
 
@@ -170,3 +172,44 @@ def test_trusted_fingerprint_set_combines_signing_key_and_config(
     _git(tmp_git_repo, "config", "--local", "fossils.signingKey", "/no/such/key")
     with pytest.raises(ConfigError):
         trusted_fingerprint_set(repo, load_config(repo))
+
+
+def test_sign_and_verify_sync_manifest_and_namespace_isolation(
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    manifest = (
+        b"fossils-sync-v1\n"
+        b"mode=full\n"
+        b"package=base.age\n"
+        b"base_oid=\n"
+        b"prev_delta_oid=\n"
+        b"bundle_sha256=" + (b"a" * 64) + b"\n"
+    )
+    author_pub = derive_public_key(ssh_ed25519_key)
+    sync_sig = sign_sync_manifest(manifest, ssh_ed25519_key)
+
+    verify_sync_signature(manifest, author_pub, sync_sig)
+
+    # Cross-namespace isolation: fossils-sync-v1 signature must NOT verify under fossils-v1.
+    with pytest.raises(VerificationError):
+        verify_signature(manifest, author_pub, sync_sig)
+
+    # And fossils-v1 signature must NOT verify under fossils-sync-v1.
+    proof_sig = sign_digest(manifest, ssh_ed25519_key)
+    with pytest.raises(VerificationError):
+        verify_sync_signature(manifest, author_pub, proof_sig)
+
+    # Tampered manifest fails.
+    with pytest.raises(VerificationError):
+        verify_sync_signature(manifest.replace(b"mode=full", b"mode=delta"), author_pub, sync_sig)
+
+    # Different key fails.
+    other_key = tmp_path / "other_sync_ed25519"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(other_key), "-q"],
+        check=True,
+        capture_output=True,
+    )
+    with pytest.raises(VerificationError):
+        verify_sync_signature(manifest, derive_public_key(other_key), sync_sig)

@@ -94,8 +94,17 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
     ssh_ed25519_key: Path,
 ) -> None:
     """Full travel-laptop relay: pending on A -> B pulls/edits/delta-pushes -> A updates & stamps."""
+    import subprocess
+
     recipient, identity = age_keypair
     author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    travel_key = tmp_path / "travel_ed25519"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(travel_key), "-q"],
+        check=True,
+        capture_output=True,
+    )
+    travel_fp = public_key_fingerprint(derive_public_key(travel_key))
 
     dev_a = init_repo(tmp_path / "dev_a")
     _configure_device(
@@ -104,10 +113,18 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
         recipient=recipient,
         identity=identity,
         signing_key=ssh_ed25519_key,
+        trusted_fp=travel_fp,
     )
-    # Travel laptop B has age keys only: no signingKey, no Bitcoin node.
+    # Travel laptop B has age keys + its own sync key, and trusts A's key, but has no Bitcoin node.
     dev_b = init_repo(tmp_path / "dev_b")
-    _configure_device(dev_b, remote=bare_git_repo, recipient=recipient, identity=identity)
+    _configure_device(
+        dev_b,
+        remote=bare_git_repo,
+        recipient=recipient,
+        identity=identity,
+        signing_key=travel_key,
+        trusted_fp=author_fp,
+    )
 
     repo_a = find_repo(dev_a)
     repo_b = find_repo(dev_b)
@@ -161,18 +178,10 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
     assert push_a3.mode == "delta"
     assert push_a3.records_untouched is False
 
-    # 7. Travel laptop B pulls again (no trust configured, no node): work synced, records pending trust.
+    # 7. Travel laptop B pulls again (no Bitcoin node): work synced, records safely deferred.
     pull_b3 = epull(repo_b, load_config(repo_b), ots_backend=no_node)
     assert pull_b3.work_status == "synced"
-    assert pull_b3.records_status == "untrusted_pending"
-    assert pull_b3.untrusted_fingerprints == (author_fp,)
-
-    # Even if B configures trustedFingerprint, lacking a Bitcoin node keeps records safely deferred.
-    git(dev_b, "config", "--local", "fossils.trustedFingerprint", author_fp)
-    pull_b3b = epull(repo_b, load_config(repo_b), ots_backend=no_node)
-    assert pull_b3b.skipped_download is True
-    assert pull_b3b.work_status == "synced"
-    assert pull_b3b.records_status == "deferred"
+    assert pull_b3.records_status == "deferred"
 
     # 8. Travel laptop B writes V3 and does a work-only delta push without losing remote proofs!
     v3 = commit_file(dev_b, "novel.md", b"Chapter 1 + 2 + 3 epilogue\n", "v3")
@@ -195,6 +204,7 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
         identity=identity,
         trusted_fp=author_fp,
     )
+    git(dev_c, "config", "--local", "--add", "fossils.trustedFingerprint", travel_fp)
     repo_c = find_repo(dev_c)
     pull_c = epull(repo_c, load_config(repo_c), ots_backend=backend_a)
     assert pull_c.work_status == "checked_out"

@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
+import io
+import json
+import os
 import re
 import shutil
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from fossils.age import decrypt_git_blobs_to_file, encrypt_stream_to_tree, ordered_part_items
 from fossils.git import (
@@ -53,7 +58,14 @@ from fossils.records import (
     merge_records_commits,
     validate_records_tree,
 )
-from fossils.signing import trusted_fingerprint_set
+from fossils.signing import (
+    derive_public_key,
+    public_key_fingerprint,
+    resolve_signing_key_path,
+    sign_sync_manifest,
+    trusted_fingerprint_set,
+    verify_sync_signature,
+)
 
 REMOTE_WORK_REF = "refs/fossils/remote/work"
 REMOTE_RECORDS_REF = "refs/fossils/remote/records"
@@ -62,6 +74,10 @@ _TMP_WORK_REF = "refs/fossils/tmp/work"
 _TMP_RECORDS_REF = "refs/fossils/tmp/records"
 _DELTA_NAME_RE = re.compile(r"\A(\d{6})\.age\Z")
 _VALID_BLOB_MODES = frozenset({"100644", "100755"})
+_SYNC_ENVELOPE_MAGIC = b"FOSSILS-SYNC-V1\n"
+_MAX_SYNC_HEADER_BYTES = 65536
+_IO_CHUNK = 65536
+_SYNC_VERIFIED_FILE = "fossils_sync_verified.json"
 
 
 @dataclass(frozen=True)
@@ -95,6 +111,203 @@ class _OuterLayout:
 
     base: TreeEntry
     deltas: tuple[TreeEntry, ...]
+
+
+@dataclass(frozen=True)
+class _SyncVerifiedState:
+    """Local cache of verified sync-package signature state for `SYNCED_HEAD_REF`."""
+
+    outer_head: str
+    all_signed: bool
+    any_signed: bool
+    signer_fps: tuple[str, ...]
+
+
+class _ChainedStream:
+    """Minimal read-only binary stream concatenating a prefix buffer and a file stream."""
+
+    def __init__(self, prefix: bytes, body: BinaryIO) -> None:
+        self._prefix = io.BytesIO(prefix)
+        self._body = body
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._prefix.read(size)
+        if chunk:
+            return chunk
+        return self._body.read(size)
+
+
+def format_sync_manifest(
+    *,
+    mode: str,
+    package: str,
+    base_oid: str,
+    prev_delta_oid: str,
+    bundle_sha256: str,
+) -> bytes:
+    """Build the canonical manifest signed under OpenSSH namespace `fossils-sync-v1`."""
+    return (
+        "fossils-sync-v1\n"
+        f"mode={mode}\n"
+        f"package={package}\n"
+        f"base_oid={base_oid}\n"
+        f"prev_delta_oid={prev_delta_oid}\n"
+        f"bundle_sha256={bundle_sha256}\n"
+    ).encode("ascii")
+
+
+def _hash_file_sha256(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(_IO_CHUNK):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _build_signed_envelope_prefix(
+    bundle_path: Path,
+    *,
+    signing_key: Path,
+    mode: str,
+    package: str,
+    base_oid: str,
+    prev_delta_oid: str,
+) -> bytes:
+    bundle_sha256 = _hash_file_sha256(bundle_path)
+    manifest = format_sync_manifest(
+        mode=mode,
+        package=package,
+        base_oid=base_oid,
+        prev_delta_oid=prev_delta_oid,
+        bundle_sha256=bundle_sha256,
+    )
+    author_pub = derive_public_key(signing_key)
+    signature = sign_sync_manifest(manifest, signing_key)
+    header_json = json.dumps(
+        {
+            "version": 1,
+            "author_pub": author_pub.decode("ascii"),
+            "signature": signature.decode("ascii"),
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("ascii")
+    return _SYNC_ENVELOPE_MAGIC + f"{len(header_json)}\n".encode("ascii") + header_json
+
+
+def _unwrap_and_verify_package(
+    decrypted_path: Path,
+    bundle_path: Path,
+    *,
+    mode: str,
+    label: str,
+    base_oid: str,
+    prev_delta_oid: str,
+) -> str | None:
+    """Unwrap an optional `FOSSILS-SYNC-V1` envelope, verify its signature, and extract bundle."""
+    with decrypted_path.open("rb") as src:
+        magic = src.read(len(_SYNC_ENVELOPE_MAGIC))
+        if magic != _SYNC_ENVELOPE_MAGIC:
+            src.close()
+            os.replace(decrypted_path, bundle_path)
+            return None
+
+        len_line = src.readline(32)
+        if not len_line.endswith(b"\n"):
+            raise VerificationError(f"malformed sync signature header length in {label}")
+        len_raw = len_line[:-1]
+        if not len_raw or not len_raw.isascii() or not len_raw.isdigit():
+            raise VerificationError(f"invalid sync signature header length in {label}")
+        header_len = int(len_raw.decode("ascii"))
+        if header_len <= 0 or header_len > _MAX_SYNC_HEADER_BYTES:
+            raise VerificationError(f"sync signature header size out of range in {label}")
+
+        header_bytes = src.read(header_len)
+        if len(header_bytes) != header_len:
+            raise VerificationError(f"truncated sync signature header in {label}")
+
+        try:
+            header = json.loads(header_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise VerificationError(f"corrupt sync signature header JSON in {label}") from exc
+
+        if (
+            not isinstance(header, dict)
+            or set(header) != {"version", "author_pub", "signature"}
+            or type(header["version"]) is not int
+            or header["version"] != 1
+            or not isinstance(header["author_pub"], str)
+            or not isinstance(header["signature"], str)
+        ):
+            raise VerificationError(f"invalid sync signature header fields in {label}")
+
+        try:
+            author_pub_bytes = header["author_pub"].encode("ascii")
+            sig_bytes = header["signature"].encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise VerificationError(f"non-ASCII sync signature metadata in {label}") from exc
+
+        hasher = hashlib.sha256()
+        with bundle_path.open("wb") as dst:
+            while chunk := src.read(_IO_CHUNK):
+                hasher.update(chunk)
+                dst.write(chunk)
+
+    decrypted_path.unlink(missing_ok=True)
+    manifest = format_sync_manifest(
+        mode=mode,
+        package=label,
+        base_oid=base_oid,
+        prev_delta_oid=prev_delta_oid,
+        bundle_sha256=hasher.hexdigest(),
+    )
+    verify_sync_signature(manifest, author_pub_bytes, sig_bytes)
+    return public_key_fingerprint(author_pub_bytes)
+
+
+def _load_sync_verified(outer_repo: Repo, expected_head: str) -> _SyncVerifiedState | None:
+    meta_path = outer_repo.toplevel / _SYNC_VERIFIED_FILE
+    if not meta_path.is_file():
+        return None
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if (
+        not isinstance(raw, dict)
+        or raw.get("outer_head") != expected_head
+        or not isinstance(raw.get("all_signed"), bool)
+        or not isinstance(raw.get("any_signed"), bool)
+        or not isinstance(raw.get("signer_fps"), list)
+        or not all(isinstance(fp, str) for fp in raw["signer_fps"])
+    ):
+        return None
+    return _SyncVerifiedState(
+        outer_head=expected_head,
+        all_signed=raw["all_signed"],
+        any_signed=raw["any_signed"],
+        signer_fps=tuple(raw["signer_fps"]),
+    )
+
+
+def _save_sync_verified(outer_repo: Repo, state: _SyncVerifiedState) -> None:
+    meta_path = outer_repo.toplevel / _SYNC_VERIFIED_FILE
+    tmp_path = outer_repo.toplevel / f".{_SYNC_VERIFIED_FILE}.tmp.{os.getpid()}"
+    payload = json.dumps(
+        {
+            "outer_head": state.outer_head,
+            "all_signed": state.all_signed,
+            "any_signed": state.any_signed,
+            "signer_fps": list(state.signer_fps),
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, meta_path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _outer_cache_dir(repo: Repo) -> Path:
@@ -301,16 +514,36 @@ def _create_verified_encrypted_bundle(
     recipients: tuple[str, ...],
     chunk_size_bytes: int,
     age_bin: str,
+    signing_key: Path | None = None,
+    sync_mode: str = "full",
+    pkg_label: str | None = None,
+    base_oid: str = "",
+    prev_delta_oid: str = "",
 ) -> Path:
-    """Build bundle, verify advertised heads match pinned OIDs, and encrypt with `age`."""
+    """Build bundle, verify advertised heads match pinned OIDs, optionally sign, and encrypt."""
     tmp_bundle = dest_dir / f".plain-{pkg_name}.bundle"
     try:
         run_git(["bundle", "create", str(tmp_bundle), *bundle_args], cwd=repo.toplevel)
         if set(bundle_list_heads(repo, tmp_bundle)) != expected_heads:
             raise ConflictError("repository refs changed while creating bundle; retry epush")
+        prefix = b""
+        if signing_key is not None:
+            prefix = _build_signed_envelope_prefix(
+                tmp_bundle,
+                signing_key=signing_key,
+                mode=sync_mode,
+                package=pkg_label if pkg_label is not None else pkg_name,
+                base_oid=base_oid,
+                prev_delta_oid=prev_delta_oid,
+            )
         with tmp_bundle.open("rb") as bundle_stream:
+            src_stream: BinaryIO = (
+                _ChainedStream(prefix, bundle_stream)  # type: ignore[assignment]
+                if prefix
+                else bundle_stream
+            )
             encrypt_stream_to_tree(
-                bundle_stream,
+                src_stream,
                 dest_dir,
                 pkg_name,
                 recipients=recipients,
@@ -472,6 +705,16 @@ def _epush_locked(
         outer_repo = _fetch_outer_head(repo, outer_repo, remote_url, remote_branch, outer_head)
         prev_layout = _parse_outer_layout(outer_repo, outer_head)
 
+    signing_key_path: Path | None = None
+    signing_fp: str | None = None
+    if config.signing_key is not None:
+        signing_key_path = resolve_signing_key_path(repo, config.signing_key)
+        signing_fp = public_key_fingerprint(derive_public_key(signing_key_path))
+
+    prev_verified = (
+        _load_sync_verified(outer_repo, outer_head) if outer_head is not None else None
+    )
+
     stage_parent = repo.common_dir / "fossils"
     stage_parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".tmp-epush-", dir=stage_parent) as tmpdir:
@@ -481,10 +724,14 @@ def _epush_locked(
             pkg_display = "base.age"
             bundle_args = [work_ref, RECORDS_REF]
             expected_heads = {(local_work, work_ref), (local_records, RECORDS_REF)}
+            manifest_base_oid = ""
+            manifest_prev_delta_oid = ""
         else:
             assert prev_layout is not None and remote_work is not None and remote_records is not None
             pkg_name = f"{len(prev_layout.deltas) + 1:06d}.age"
             pkg_display = f"delta/{pkg_name}"
+            manifest_base_oid = prev_layout.base.oid
+            manifest_prev_delta_oid = prev_layout.deltas[-1].oid if prev_layout.deltas else ""
             bundle_args = []
             expected_heads = set()
             if push_work:
@@ -504,6 +751,11 @@ def _epush_locked(
             recipients=config.age_recipients,
             chunk_size_bytes=eff_chunk_bytes,
             age_bin=config.age_bin,
+            signing_key=signing_key_path,
+            sync_mode=mode,
+            pkg_label=pkg_display,
+            base_oid=manifest_base_oid,
+            prev_delta_oid=manifest_prev_delta_oid,
         )
         new_entry = _store_encrypted_entry(outer_repo, pkg_path)
 
@@ -558,6 +810,29 @@ def _epush_locked(
             (SYNCED_HEAD_REF, new_outer_oid, ""),
         ],
     )
+    if mode == "full":
+        _save_sync_verified(
+            outer_repo,
+            _SyncVerifiedState(
+                outer_head=new_outer_oid,
+                all_signed=signing_fp is not None,
+                any_signed=signing_fp is not None,
+                signer_fps=(signing_fp,) if signing_fp is not None else (),
+            ),
+        )
+    elif prev_verified is not None:
+        combined_fps = set(prev_verified.signer_fps)
+        if signing_fp is not None:
+            combined_fps.add(signing_fp)
+        _save_sync_verified(
+            outer_repo,
+            _SyncVerifiedState(
+                outer_head=new_outer_oid,
+                all_signed=prev_verified.all_signed and (signing_fp is not None),
+                any_signed=prev_verified.any_signed or (signing_fp is not None),
+                signer_fps=tuple(sorted(combined_fps)),
+            ),
+        )
     if mode == "full":
         run_git(["prune", "--expire=now"], cwd=outer_repo.toplevel, check=False)
 
@@ -683,6 +958,7 @@ def epull(
     *,
     remote: str | None = None,
     ots_backend: object | None = None,
+    allow_untrusted: bool = False,
 ) -> PullResult:
     """Download, decrypt, verify, and merge encrypted work + formal records from remote."""
     target_remote = remote if remote is not None else config.remote
@@ -697,6 +973,7 @@ def epull(
             target_remote=target_remote,
             identity_paths=identity_paths,
             ots_backend=ots_backend,
+            allow_untrusted=allow_untrusted,
         )
 
 
@@ -707,11 +984,20 @@ def _epull_locked(
     target_remote: str,
     identity_paths: list[str],
     ots_backend: object | None,
+    allow_untrusted: bool = False,
 ) -> PullResult:
     remote_url = resolve_sync_remote_url(repo, target_remote)
     remote_branch = config.remote_branch
     work_ref = f"refs/heads/{config.work_branch}"
     allowed_refs = {work_ref, RECORDS_REF}
+
+    trust_configured = (config.signing_key is not None) or bool(config.trusted_fingerprints)
+    trusted_fps: frozenset[str] = frozenset()
+    try:
+        trusted_fps = trusted_fingerprint_set(repo, config)
+    except ConfigError:
+        if config.trusted_fingerprints:
+            trusted_fps = frozenset(config.trusted_fingerprints)
 
     outer_head = ls_remote_head(remote_url, remote_branch)
     if outer_head is None:
@@ -726,59 +1012,139 @@ def _epull_locked(
     synced_oid = resolve_ref(cached_repo, SYNCED_HEAD_REF) if cached_repo is not None else None
 
     skipped_download = False
-    if synced_oid == outer_head and cur_remote_work is not None and cur_remote_records is not None:
-        skipped_download = True
-    else:
+    sync_state: _SyncVerifiedState | None = None
+    if (
+        synced_oid == outer_head
+        and cur_remote_work is not None
+        and cur_remote_records is not None
+        and cached_repo is not None
+    ):
+        cached_state = _load_sync_verified(cached_repo, outer_head)
+        if cached_state is not None:
+            if trusted_fps:
+                if not cached_state.all_signed:
+                    raise VerificationError(
+                        "remote encrypted sync bundle is unsigned; trusted signature required"
+                    )
+                untrusted = sorted(set(cached_state.signer_fps) - trusted_fps)
+                if untrusted:
+                    raise VerificationError(
+                        f"remote encrypted sync bundle signed by untrusted key(s): "
+                        f"{', '.join(untrusted)}"
+                    )
+            skipped_download = True
+            sync_state = cached_state
+
+    if not skipped_download:
         outer_repo = _open_outer_cache(repo, create=True, object_format=remote_fmt)
         assert outer_repo is not None
         outer_repo = _fetch_outer_head(repo, outer_repo, remote_url, remote_branch, outer_head)
         new_layout = _parse_outer_layout(outer_repo, outer_head)
 
-        # Replay only tail deltas when `synced_oid` shares the exact same base and delta prefix.
-        replay_entries: list[tuple[str, TreeEntry]] | None = None
+        # Replay only tail deltas when `synced_oid` shares the exact same base and delta prefix
+        # AND was already verified under the current trust policy.
+        replay_specs: list[tuple[str, str, str, str, TreeEntry]] | None = None
+        base_verified: _SyncVerifiedState | None = None
         if (
             synced_oid is not None
             and cur_remote_work is not None
             and cur_remote_records is not None
             and resolve_commit(outer_repo, synced_oid) is not None
         ):
-            with contextlib.suppress(FossilsError):
-                old_layout = _parse_outer_layout(outer_repo, synced_oid)
-                n_old = len(old_layout.deltas)
-                if (
-                    old_layout.base == new_layout.base
-                    and n_old <= len(new_layout.deltas)
-                    and new_layout.deltas[:n_old] == old_layout.deltas
-                ):
-                    replay_entries = [
-                        (f"delta/{e.path.decode('ascii')}", e) for e in new_layout.deltas[n_old:]
-                    ]
+            prev_state = _load_sync_verified(outer_repo, synced_oid)
+            prev_trusted_ok = prev_state is not None and (
+                not trusted_fps
+                or (prev_state.all_signed and set(prev_state.signer_fps) <= trusted_fps)
+            )
+            if prev_trusted_ok:
+                with contextlib.suppress(FossilsError):
+                    old_layout = _parse_outer_layout(outer_repo, synced_oid)
+                    n_old = len(old_layout.deltas)
+                    if (
+                        old_layout.base == new_layout.base
+                        and n_old <= len(new_layout.deltas)
+                        and new_layout.deltas[:n_old] == old_layout.deltas
+                    ):
+                        replay_specs = [
+                            (
+                                "delta",
+                                f"delta/{new_layout.deltas[i].path.decode('ascii')}",
+                                new_layout.base.oid,
+                                new_layout.deltas[i - 1].oid if i > 0 else "",
+                                new_layout.deltas[i],
+                            )
+                            for i in range(n_old, len(new_layout.deltas))
+                        ]
+                        base_verified = prev_state
 
-        if replay_entries is not None:
+        if replay_specs is not None:
+            assert base_verified is not None
             tmp_work: str | None = cur_remote_work
             tmp_records: str | None = cur_remote_records
+            all_signed = base_verified.all_signed
+            any_signed = base_verified.any_signed
+            observed_fps: set[str] = set(base_verified.signer_fps)
         else:
-            replay_entries = [
-                ("base.age", new_layout.base),
-                *((f"delta/{e.path.decode('ascii')}", e) for e in new_layout.deltas),
+            replay_specs = [
+                ("full", "base.age", "", "", new_layout.base),
+                *(
+                    (
+                        "delta",
+                        f"delta/{new_layout.deltas[i].path.decode('ascii')}",
+                        new_layout.base.oid,
+                        new_layout.deltas[i - 1].oid if i > 0 else "",
+                        new_layout.deltas[i],
+                    )
+                    for i in range(len(new_layout.deltas))
+                ),
             ]
             tmp_work = None
             tmp_records = None
+            all_signed = True
+            any_signed = False
+            observed_fps = set()
 
         stage_parent = repo.common_dir / "fossils"
         stage_parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".tmp-epull-", dir=stage_parent) as tmpdir:
             tmp_root = Path(tmpdir)
             try:
-                for idx, (label, entry) in enumerate(replay_entries):
+                for idx, (pkg_mode, label, exp_base_oid, exp_prev_delta_oid, entry) in enumerate(
+                    replay_specs
+                ):
+                    decrypted_path = tmp_root / f"pkg-{idx}.decrypted"
                     bundle_path = tmp_root / f"pkg-{idx}.bundle"
                     decrypt_git_blobs_to_file(
                         outer_repo,
                         _entry_blob_oids(outer_repo, entry, label),
-                        bundle_path,
+                        decrypted_path,
                         identities=identity_paths,
                         age_bin=config.age_bin,
                     )
+                    signer_fp = _unwrap_and_verify_package(
+                        decrypted_path,
+                        bundle_path,
+                        mode=pkg_mode,
+                        label=label,
+                        base_oid=exp_base_oid,
+                        prev_delta_oid=exp_prev_delta_oid,
+                    )
+                    if signer_fp is None:
+                        all_signed = False
+                        if trusted_fps:
+                            raise VerificationError(
+                                f"unsigned encrypted sync bundle {label!r}: "
+                                "trusted signature required"
+                            )
+                    else:
+                        any_signed = True
+                        observed_fps.add(signer_fp)
+                        if trusted_fps and signer_fp not in trusted_fps:
+                            raise VerificationError(
+                                f"encrypted sync bundle {label!r} signed by untrusted key "
+                                f"{signer_fp}"
+                            )
+
                     bundle_verify(repo, bundle_path)
                     heads = bundle_list_heads(repo, bundle_path)
                     if not heads:
@@ -821,21 +1187,38 @@ def _epull_locked(
                 _cleanup_tmp_refs(repo)
                 raise
 
+        sync_state = _SyncVerifiedState(
+            outer_head=outer_head,
+            all_signed=all_signed,
+            any_signed=any_signed,
+            signer_fps=tuple(sorted(observed_fps)),
+        )
         update_refs_atomic(outer_repo, [(SYNCED_HEAD_REF, outer_head, "")])
+        _save_sync_verified(outer_repo, sync_state)
         cur_remote_work = tmp_work
         cur_remote_records = tmp_records
 
     assert cur_remote_work is not None and cur_remote_records is not None
-    records_status, untrusted_fps, deferred_reason = _merge_pulled_records(
+    assert sync_state is not None
+
+    untrusted_work_gate = (
+        not trusted_fps and (sync_state.any_signed or trust_configured) and not allow_untrusted
+    )
+    records_status, untrusted_record_fps, deferred_reason = _merge_pulled_records(
         repo, config, cur_remote_records, ots_backend=ots_backend
     )
-    work_status = _update_pulled_work(repo, config, cur_remote_work)
+    if untrusted_work_gate:
+        work_status = "untrusted_pending"
+        combined_untrusted = tuple(sorted(set(sync_state.signer_fps) | set(untrusted_record_fps)))
+    else:
+        work_status = _update_pulled_work(repo, config, cur_remote_work)
+        combined_untrusted = untrusted_record_fps
 
     return PullResult(
         outer_commit=outer_head,
         skipped_download=skipped_download,
         records_status=records_status,
         work_status=work_status,
-        untrusted_fingerprints=untrusted_fps,
+        untrusted_fingerprints=combined_untrusted,
         deferred_reason=deferred_reason,
     )

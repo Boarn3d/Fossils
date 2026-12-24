@@ -14,6 +14,7 @@ from pathlib import Path
 from fossils.git import Config, ConfigError, FossilsError, Repo, VerificationError
 
 SIGNATURE_NAMESPACE = "fossils-v1"
+SYNC_SIGNATURE_NAMESPACE = "fossils-sync-v1"
 _KEY_TYPE = b"ssh-ed25519"
 _ED25519_BLOB_PREFIX = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 _ED25519_BLOB_LEN = len(_ED25519_BLOB_PREFIX) + 32
@@ -152,16 +153,16 @@ def trusted_fingerprint_set(repo: Repo, config: Config) -> frozenset[str]:
     return frozenset(trusted)
 
 
-def sign_digest(digest_h1: bytes, signing_key: Path) -> bytes:
-    """Produce a detached OpenSSH signature for `digest_h1` under namespace `fossils-v1`."""
+def _sign_payload(payload: bytes, signing_key: Path, *, namespace: str) -> bytes:
+    """Produce a detached OpenSSH signature for `payload` under `namespace`."""
     if not signing_key.is_file():
         raise ConfigError(f"signing key not found: {signing_key}")
 
     with tempfile.TemporaryDirectory(prefix="fossils-sign-") as tmpdir:
-        msg_path = Path(tmpdir) / "digest.h1"
-        msg_path.write_bytes(digest_h1)
+        msg_path = Path(tmpdir) / "payload"
+        msg_path.write_bytes(payload)
         proc = _run_ssh_keygen(
-            ["-Y", "sign", "-f", str(signing_key), "-n", SIGNATURE_NAMESPACE, str(msg_path)]
+            ["-Y", "sign", "-f", str(signing_key), "-n", namespace, str(msg_path)]
         )
         if proc.returncode != 0:
             stderr = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -172,22 +173,28 @@ def sign_digest(digest_h1: bytes, signing_key: Path) -> bytes:
         return sig_path.read_bytes()
 
 
-def verify_signature(digest_h1: bytes, author_pub: bytes, work_sig: bytes) -> None:
-    """Verify a detached OpenSSH signature against normalized `author_pub` and `digest_h1`."""
+def _verify_payload_signature(
+    payload: bytes,
+    author_pub: bytes,
+    signature: bytes,
+    *,
+    namespace: str,
+) -> None:
+    """Verify a detached OpenSSH signature against normalized `author_pub` and `payload`."""
     normalized = normalize_public_key(author_pub)
     if author_pub != normalized:
         raise VerificationError(
             "author.pub must be strictly normalized (`ssh-ed25519 <base64>\\n` without comment)"
         )
-    if not work_sig:
+    if not signature:
         raise VerificationError("empty signature")
 
     with tempfile.TemporaryDirectory(prefix="fossils-verify-") as tmpdir:
         tmp_path = Path(tmpdir)
         allowed = tmp_path / "allowed_signers"
-        sig_file = tmp_path / "work.sig"
+        sig_file = tmp_path / "payload.sig"
         allowed.write_bytes(b"writer " + normalized)
-        sig_file.write_bytes(work_sig)
+        sig_file.write_bytes(signature)
 
         proc = _run_ssh_keygen(
             [
@@ -198,13 +205,33 @@ def verify_signature(digest_h1: bytes, author_pub: bytes, work_sig: bytes) -> No
                 "-I",
                 "writer",
                 "-n",
-                SIGNATURE_NAMESPACE,
+                namespace,
                 "-s",
                 str(sig_file),
             ],
-            input_bytes=digest_h1,
+            input_bytes=payload,
         )
 
     if proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", errors="replace").strip()
         raise VerificationError(f"OpenSSH signature verification failed: {stderr}")
+
+
+def sign_digest(digest_h1: bytes, signing_key: Path) -> bytes:
+    """Produce a detached OpenSSH signature for `digest_h1` under namespace `fossils-v1`."""
+    return _sign_payload(digest_h1, signing_key, namespace=SIGNATURE_NAMESPACE)
+
+
+def verify_signature(digest_h1: bytes, author_pub: bytes, work_sig: bytes) -> None:
+    """Verify a detached OpenSSH signature against normalized `author_pub` and `digest_h1`."""
+    _verify_payload_signature(digest_h1, author_pub, work_sig, namespace=SIGNATURE_NAMESPACE)
+
+
+def sign_sync_manifest(manifest: bytes, signing_key: Path) -> bytes:
+    """Produce a detached OpenSSH signature for a sync manifest under `fossils-sync-v1`."""
+    return _sign_payload(manifest, signing_key, namespace=SYNC_SIGNATURE_NAMESPACE)
+
+
+def verify_sync_signature(manifest: bytes, author_pub: bytes, signature: bytes) -> None:
+    """Verify a detached OpenSSH sync signature under namespace `fossils-sync-v1`."""
+    _verify_payload_signature(manifest, author_pub, signature, namespace=SYNC_SIGNATURE_NAMESPACE)

@@ -178,6 +178,13 @@ def test_04_missing_remote_records_ref_blocks_blind_epush(
     _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
     _git(dev_b, "config", "--local", "fossils.ageRecipient", recipient)
     _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    _git(
+        dev_b,
+        "config",
+        "--local",
+        "fossils.trustedFingerprint",
+        public_key_fingerprint(derive_public_key(ssh_ed25519_key)),
+    )
     repo_b = find_repo(dev_b)
     epull(repo_b, load_config(repo_b), ots_backend=backend)
 
@@ -445,9 +452,18 @@ def test_11_missing_signing_key_still_recovers_work(
     _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
     _git(dev_b, "config", "--local", "fossils.signingKey", "/nonexistent/lost_key")
 
-    res = epull(find_repo(dev_b), load_config(find_repo(dev_b)), ots_backend=backend)
+    repo_b = find_repo(dev_b)
+    res = epull(repo_b, load_config(repo_b), ots_backend=backend)
     assert res.records_status == "deferred"
-    assert res.work_status == "checked_out"
+    assert res.work_status == "untrusted_pending"
+    assert resolve_ref(repo_b, REMOTE_WORK_REF) == c1
+    assert not (dev_b / "book.md").exists()
+
+    # Explicit opt-in recovers work locally without the lost signingKey.
+    res_opt = epull(repo_b, load_config(repo_b), ots_backend=backend, allow_untrusted=True)
+    assert res_opt.skipped_download is True
+    assert res_opt.records_status == "deferred"
+    assert res_opt.work_status == "checked_out"
     assert (dev_b / "book.md").read_bytes() == b"recoverable text\n"
 
 

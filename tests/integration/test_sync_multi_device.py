@@ -132,7 +132,7 @@ def test_multi_device_full_deltas_cache_rebuild_divergence_and_untrusted_recover
     r_noop = epush(repo_a, load_config(repo_a))
     assert r_noop.nothing_to_push is True
 
-    # 6. New device B WITHOUT trustedFingerprint: work is readable, records stay untrusted_pending!
+    # 6. New device B WITHOUT trustedFingerprint: work stays in remote/work, records untrusted_pending!
     dev_b = _init_device(tmp_path / "dev_b")
     _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
     _git(dev_b, "config", "--local", "fossils.ageRecipient", recipient)
@@ -141,19 +141,21 @@ def test_multi_device_full_deltas_cache_rebuild_divergence_and_untrusted_recover
 
     p_untrusted = epull(repo_b, load_config(repo_b), ots_backend=backend)
     assert p_untrusted.skipped_download is False
-    assert p_untrusted.work_status == "checked_out"
+    assert p_untrusted.work_status == "untrusted_pending"
     assert p_untrusted.records_status == "untrusted_pending"
     assert p_untrusted.untrusted_fingerprints == (author_fp,)
-    assert (dev_b / "story.md").read_bytes() == b"chapter 3\n"
+    assert not (dev_b / "story.md").exists()
+    assert resolve_ref(repo_b, REMOTE_WORK_REF) is not None
     assert resolve_ref(repo_b, RECORDS_REF) is None
     assert resolve_ref(repo_b, REMOTE_RECORDS_REF) is not None
 
-    # 7. After configuring trustedFingerprint, re-running epull skips download and merges locally!
+    # 7. After configuring trustedFingerprint, re-running epull skips download and checks out locally!
     _git(dev_b, "config", "--local", "--add", "fossils.trustedFingerprint", author_fp)
     p_trusted = epull(repo_b, load_config(repo_b), ots_backend=backend)
     assert p_trusted.skipped_download is True
     assert p_trusted.records_status == "initialized"
-    assert p_trusted.work_status == "synced"
+    assert p_trusted.work_status == "checked_out"
+    assert (dev_b / "story.md").read_bytes() == b"chapter 3\n"
     b_records = resolve_ref(repo_b, RECORDS_REF)
     assert b_records is not None
     assert set(load_records_map(repo_b, b_records).proofs) == {h2, h3}
@@ -642,3 +644,183 @@ def test_switching_remote_branch_and_sha256_remote_and_git_dir_hook_isolation(
     repo_b = find_repo(dev_b)
     epull(repo_b, load_config(repo_b), remote=str(sha256_bare))
     assert (dev_b / "book.md").read_bytes() == b"main-v1\n"
+
+
+def test_signed_sync_rejects_forged_unsigned_tampered_and_untrusted_bundles(
+    tmp_path: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signed sync rejects forged unsigned, untrusted, tampered, and transplanted bundles."""
+    import subprocess
+
+    from fossils.sync import _TMP_RECORDS_REF, _TMP_WORK_REF
+
+    recipient, identity = age_keypair
+    author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+
+    # --- 1. Forged unsigned bundle encrypted ONLY with victim's ageRecipient ---
+    forged_bare = tmp_path / "forged_remote.git"
+    forged_bare.mkdir()
+    _git(forged_bare, "init", "--bare", "-b", "main")
+
+    forger_inner = _init_device(tmp_path / "forger_inner")
+    _commit_file(forger_inner, "injected.txt", b"unauthenticated-remote-marker\n", "forged commit")
+    ensure_records_root(find_repo(forger_inner))
+    forged_bundle = tmp_path / "forged.bundle"
+    _git(forger_inner, "bundle", "create", str(forged_bundle), "refs/heads/main", RECORDS_REF)
+
+    forger_outer = _init_device(tmp_path / "forger_outer")
+    with forged_bundle.open("rb") as src, (forger_outer / "base.age").open("wb") as dst:
+        subprocess.run(["age", "-e", "-r", recipient], stdin=src, stdout=dst, check=True)
+    _git(forger_outer, "add", "base.age")
+    _git(forger_outer, "commit", "-m", "forged outer")
+    _git(forger_outer, "push", str(forged_bare), "HEAD:refs/heads/main")
+
+    victim = _init_device(tmp_path / "victim")
+    _git(victim, "config", "--local", "fossils.remote", str(forged_bare))
+    _git(victim, "config", "--local", "fossils.ageIdentity", str(identity))
+    _git(victim, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    _git(victim, "config", "--local", "--add", "fossils.trustedFingerprint", author_fp)
+    victim_repo = find_repo(victim)
+
+    with pytest.raises(VerificationError, match="unsigned encrypted sync bundle") as exc_unsigned:
+        epull(victim_repo, load_config(victim_repo))
+    assert exc_unsigned.value.exit_code == 3
+    assert not (victim / "injected.txt").exists()
+    assert resolve_ref(victim_repo, REMOTE_WORK_REF) is None
+    assert resolve_ref(victim_repo, REMOTE_RECORDS_REF) is None
+    assert resolve_ref(victim_repo, RECORDS_REF) is None
+    assert resolve_ref(victim_repo, _TMP_WORK_REF) is None
+    assert resolve_ref(victim_repo, _TMP_RECORDS_REF) is None
+    victim_cache = _open_outer_cache(victim_repo, create=False)
+    assert victim_cache is None or resolve_ref(victim_cache, SYNCED_HEAD_REF) is None
+
+    # CLI must also return exit code 3 and NOT write injected.txt.
+    monkeypatch.chdir(victim)
+    assert main(["epull"]) == 3
+    assert not (victim / "injected.txt").exists()
+
+    # --- 2. Bundle signed by an UNTRUSTED Ed25519 key ---
+    attacker_key = tmp_path / "attacker_ed25519"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(attacker_key), "-q"],
+        check=True,
+        capture_output=True,
+    )
+    untrusted_bare = tmp_path / "untrusted_remote.git"
+    untrusted_bare.mkdir()
+    _git(untrusted_bare, "init", "--bare", "-b", "main")
+
+    attacker_dev = _init_device(tmp_path / "attacker_dev")
+    _git(attacker_dev, "config", "--local", "fossils.remote", str(untrusted_bare))
+    _git(attacker_dev, "config", "--local", "fossils.ageRecipient", recipient)
+    _git(attacker_dev, "config", "--local", "fossils.signingKey", str(attacker_key))
+    _commit_file(attacker_dev, "injected.txt", b"signed-by-attacker\n", "attacker commit")
+    epush(find_repo(attacker_dev), load_config(find_repo(attacker_dev)))
+
+    with pytest.raises(VerificationError, match="untrusted key"):
+        epull(victim_repo, load_config(victim_repo), remote=str(untrusted_bare))
+    assert not (victim / "injected.txt").exists()
+    assert resolve_ref(victim_repo, REMOTE_WORK_REF) is None
+    assert resolve_ref(victim_repo, _TMP_WORK_REF) is None
+
+    # --- 3. Valid signed full + delta push/pull + explicit --allow-untrusted recovery ---
+    good_bare = tmp_path / "good_remote.git"
+    good_bare.mkdir()
+    _git(good_bare, "init", "--bare", "-b", "main")
+
+    dev_a = _init_device(tmp_path / "dev_a")
+    _git(dev_a, "config", "--local", "fossils.remote", str(good_bare))
+    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    _git(dev_a, "config", "--local", "fossils.ageIdentity", str(identity))
+    _git(dev_a, "config", "--local", "fossils.signingKey", str(ssh_ed25519_key))
+    _commit_file(dev_a, "doc.md", b"v1\n", "v1")
+    epush(find_repo(dev_a), load_config(find_repo(dev_a)))
+    _commit_file(dev_a, "doc.md", b"v2\n", "v2")
+    epush(find_repo(dev_a), load_config(find_repo(dev_a)))
+
+    # Trusted reader (trustedFingerprint only, no signingKey) succeeds cleanly.
+    dev_trusted = _init_device(tmp_path / "dev_trusted")
+    _git(dev_trusted, "config", "--local", "fossils.remote", str(good_bare))
+    _git(dev_trusted, "config", "--local", "fossils.ageIdentity", str(identity))
+    _git(dev_trusted, "config", "--local", "fossils.trustedFingerprint", author_fp)
+    res_t = epull(find_repo(dev_trusted), load_config(find_repo(dev_trusted)))
+    assert res_t.work_status == "checked_out"
+    assert (dev_trusted / "doc.md").read_bytes() == b"v2\n"
+
+    # Untrusted fresh device keeps work in remote/work until explicit allow_untrusted=True.
+    dev_new = _init_device(tmp_path / "dev_new")
+    _git(dev_new, "config", "--local", "fossils.remote", str(good_bare))
+    _git(dev_new, "config", "--local", "fossils.ageIdentity", str(identity))
+    repo_new = find_repo(dev_new)
+    res_new = epull(repo_new, load_config(repo_new))
+    assert res_new.work_status == "untrusted_pending"
+    assert res_new.untrusted_fingerprints == (author_fp,)
+    assert not (dev_new / "doc.md").exists()
+    res_opt_in = epull(repo_new, load_config(repo_new), allow_untrusted=True)
+    assert res_opt_in.skipped_download is True
+    assert res_opt_in.work_status == "checked_out"
+    assert (dev_new / "doc.md").read_bytes() == b"v2\n"
+
+    # --- 4. Tampered signature inside base.age fails even without trustedFingerprint ---
+    tamper_bare = tmp_path / "tamper_remote.git"
+    shutil.copytree(good_bare, tamper_bare)
+    tamper_work = tmp_path / "tamper_outer"
+    _git(tmp_path, "clone", str(tamper_bare), str(tamper_work))
+    plain_pkg = subprocess.run(
+        ["age", "-d", "-i", str(identity), str(tamper_work / "base.age")],
+        check=True,
+        capture_output=True,
+    ).stdout
+    assert plain_pkg.startswith(b"FOSSILS-SYNC-V1\n")
+    sig_idx = plain_pkg.index(b"-----BEGIN SSH SIGNATURE-----") + 40
+    tampered_plain = (
+        plain_pkg[:sig_idx]
+        + bytes([ord("A") if plain_pkg[sig_idx] != ord("A") else ord("B")])
+        + plain_pkg[sig_idx + 1 :]
+    )
+    with (tamper_work / "base.age").open("wb") as dst:
+        subprocess.run(
+            ["age", "-e", "-r", recipient],
+            input=tampered_plain,
+            stdout=dst,
+            check=True,
+        )
+    _git(tamper_work, "config", "user.name", "Tamper")
+    _git(tamper_work, "config", "user.email", "t@example.com")
+    _git(tamper_work, "add", "base.age")
+    _git(tamper_work, "commit", "-m", "tamper sig")
+    _git(tamper_work, "push", "origin", "HEAD:refs/heads/main")
+
+    dev_tamper = _init_device(tmp_path / "dev_tamper")
+    _git(dev_tamper, "config", "--local", "fossils.ageIdentity", str(identity))
+    with pytest.raises(VerificationError):
+        epull(find_repo(dev_tamper), load_config(find_repo(dev_tamper)), remote=str(tamper_bare))
+    assert not (dev_tamper / "doc.md").exists()
+
+    # --- 5. Transplanted valid delta onto a different valid base fails base_oid check ---
+    transplant_bare = tmp_path / "transplant_remote.git"
+    shutil.copytree(good_bare, transplant_bare)
+    t_work = tmp_path / "transplant_outer"
+    _git(tmp_path, "clone", str(transplant_bare), str(t_work))
+    # Replace base.age with a fresh re-encryption of the same signed base (different outer OID).
+    with (t_work / "base.age").open("wb") as dst:
+        subprocess.run(["age", "-e", "-r", recipient], input=plain_pkg, stdout=dst, check=True)
+    _git(t_work, "config", "user.name", "Transplant")
+    _git(t_work, "config", "user.email", "t@example.com")
+    _git(t_work, "add", "base.age")
+    _git(t_work, "commit", "-m", "swap base oid")
+    _git(t_work, "push", "origin", "HEAD:refs/heads/main")
+
+    dev_transplant = _init_device(tmp_path / "dev_transplant")
+    _git(dev_transplant, "config", "--local", "fossils.ageIdentity", str(identity))
+    _git(dev_transplant, "config", "--local", "fossils.trustedFingerprint", author_fp)
+    with pytest.raises(VerificationError):
+        epull(
+            find_repo(dev_transplant),
+            load_config(find_repo(dev_transplant)),
+            remote=str(transplant_bare),
+        )
+    assert not (dev_transplant / "doc.md").exists()
