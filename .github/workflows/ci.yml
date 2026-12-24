@@ -2,10 +2,12 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
-  test:
+  lint:
+    name: Lint (ruff)
     runs-on: ubuntu-latest
 
     steps:
@@ -17,21 +19,37 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install system tools
+      - name: Install ruff
+        run: pip install ruff
+
+      - name: Lint src and tests
+        run: ruff check src tests
+
+  test:
+    name: Offline Test Suite (Py 3.12, git/ssh/age/ots)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system tools (git, openssh-client, age)
         run: |
           sudo apt-get update
           sudo apt-get install -y git openssh-client age
 
-      - name: Install Fossils with dev dependencies and OTS client
+      - name: Install Fossils, pytest, and opentimestamps-client
         run: pip install -e ".[dev]" opentimestamps-client
 
-      - name: Lint with ruff
-        run: ruff check src tests
-
-      - name: Run test suite
+      - name: Run unit, guardrail, and integration tests (offline)
         run: pytest -v -m "not live_ots"
 
-      - name: CLI smoke check
+      - name: Run CLI smoke check
         run: |
           fossils --version
           fossils status
