@@ -447,7 +447,7 @@ class Repo:
             return []
         proc = self._git(["-c", "core.quotePath=false", "rev-list", "--objects", *rev_args])
         oid_to_path: dict[str, bytes] = {}
-        for line in proc.stdout.splitlines():
+        for line in proc.stdout.split(b"\n"):
             if not line:
                 continue
             oid_b, _, path_b = line.partition(b" ")

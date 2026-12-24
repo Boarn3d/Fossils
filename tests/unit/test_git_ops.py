@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from conftest import commit_file, git
 
+from fossils.dirhash import reject_git_lfs_pointers
 from fossils.git import (
     ConfigError,
     ConflictError,
@@ -454,3 +455,32 @@ def test_push_ref_with_lease_enforces_exact_expected_remote_tip(
         repo.push_ref(str(bare), f"{c3}:{ref}", lease=(ref, c1))
     assert exc_del.value.exit_code == 4
     assert ls_remote_head(str(bare), "main") is None
+
+
+def test_list_small_blobs_handles_carriage_return_utf8_filename(tmp_git_repo: Path) -> None:
+    """`list_small_blobs` must split rev-list output on LF only, preserving CR+UTF-8 paths."""
+    repo = Repo.open(tmp_git_repo)
+    raw_path = b"foo\r" + "über.txt".encode("utf-8")
+
+    def _commit_blob(content: bytes, message: str) -> str:
+        blob_oid = git(tmp_git_repo, "hash-object", "-w", "--stdin", input_bytes=content)
+        tree_entry = b"100644 blob " + blob_oid.encode("ascii") + b"\t" + raw_path + b"\x00"
+        tree_oid = git(tmp_git_repo, "mktree", "-z", input_bytes=tree_entry)
+        commit_oid = git(tmp_git_repo, "commit-tree", tree_oid, "-m", message)
+        git(tmp_git_repo, "update-ref", "HEAD", commit_oid)
+        return blob_oid
+
+    normal_oid = _commit_blob(b"hello\n", "normal blob with CR filename")
+    assert repo.list_small_blobs(["HEAD"], max_bytes=1024) == [(normal_oid, raw_path)]
+    reject_git_lfs_pointers(repo, ["HEAD"])
+
+    lfs_pointer = (
+        b"version https://git-lfs.github.com/spec/v1\n"
+        b"oid sha256:" + b"a" * 64 + b"\n"
+        b"size 123\n"
+    )
+    lfs_oid = _commit_blob(lfs_pointer, "lfs pointer with CR filename")
+    assert repo.list_small_blobs(["HEAD"], max_bytes=1024) == [(lfs_oid, raw_path)]
+    with pytest.raises(VerificationError) as exc_info:
+        reject_git_lfs_pointers(repo, ["HEAD"])
+    assert exc_info.value.exit_code == 3
