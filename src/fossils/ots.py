@@ -196,8 +196,7 @@ class CliOtsBackend:
                     "ots verify did not report a confirmed Bitcoin block attestation: "
                     f"{combined.strip()}"
                 )
-            verified_heights = {int(height) for height in matches}
-            min_height = min(verified_heights)
+            min_height = min(int(height) for height in matches)
             if min_height <= 0:
                 raise VerificationError(
                     f"invalid Bitcoin block height in OTS verify: {min_height}"
@@ -214,9 +213,9 @@ class CliOtsBackend:
         info_heights = {int(height) for height in _INFO_BTC_RE.findall(info_stdout)}
         if not info_heights:
             raise VerificationError("ots info reported no Bitcoin block attestations")
-        unverified_heights = sorted(info_heights - verified_heights)
-        if unverified_heights:
-            unverified_list = ", ".join(str(height) for height in unverified_heights)
+        lower_unverified = sorted(h for h in info_heights if h < min_height)
+        if lower_unverified:
+            unverified_list = ", ".join(str(height) for height in lower_unverified)
             raise VerificationError(
                 f"OTS proof contains unverified Bitcoin block attestations: {unverified_list}"
             )

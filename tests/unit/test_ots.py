@@ -123,17 +123,15 @@ def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.Monk
         cwd = kwargs.get("cwd")
         calls.append((cmd, env if isinstance(env, dict) else None, cwd if isinstance(cwd, Path) else None))
         if "verify" in cmd:
+            # Real `ots verify` sorts attestations ascending and breaks on the first verified block.
             return subprocess.CompletedProcess(
                 args=cmd,
                 returncode=0,
                 stdout=b"",
-                stderr=(
-                    b"Success! Bitcoin block 820005 attests existence as of 2024-01-01\n"
-                    b"Success! Bitcoin block 820000 attests existence as of 2024-01-01\n"
-                ),
+                stderr=b"Success! Bitcoin block 820000 attests existence as of 2024-01-01\n",
             )
         if cmd[1] == "info":
-            # Duplicate confirmed heights and remaining PendingAttestation branches must pass.
+            # Later confirmed block (820005), duplicate 820000, and PendingAttestation must pass.
             return subprocess.CompletedProcess(
                 args=cmd,
                 returncode=0,
@@ -223,6 +221,13 @@ def test_cli_ots_backend_verify_strict_rejects_unverified_bitcoin_branch(
         subprocess, "run", _run_with_info(0, _info_stdout(signed, 850000, 1))
     )
     with pytest.raises(VerificationError, match="unverified Bitcoin block attestations: 1"):
+        backend.verify_strict(signed, forked_ots)
+
+    # Earlier unverified block (849999) is rejected while higher unvisited block (850001) is not flagged.
+    monkeypatch.setattr(
+        subprocess, "run", _run_with_info(0, _info_stdout(signed, 850000, 849999, 850001))
+    )
+    with pytest.raises(VerificationError, match=r"unverified Bitcoin block attestations: 849999$"):
         backend.verify_strict(signed, forked_ots)
 
     # Non-zero exit from `ots info` cross-check must fail closed.
