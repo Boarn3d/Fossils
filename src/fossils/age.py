@@ -12,7 +12,14 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
-from fossils.git import ConfigError, FossilsError, Repo, VerificationError, stream_blobs_batch
+from fossils.git import (
+    ConfigError,
+    FossilsError,
+    Repo,
+    VerificationError,
+    iter_blob_chunks,
+    stream_blobs_batch,
+)
 
 _IO_CHUNK = 65536
 _PART_RE = re.compile(r"\A(\d{6})\.part\Z")
@@ -55,13 +62,8 @@ def _pump_git_blobs(
     errors: list[BaseException],
 ) -> None:
     def _forward_blob(_idx: int, oid: str, size: int, stream: BinaryIO) -> None:
-        remaining = size
-        while remaining > 0:
-            chunk = stream.read(min(_IO_CHUNK, remaining))
-            if not chunk:
-                raise FossilsError(f"truncated blob stream for {oid}")
+        for chunk in iter_blob_chunks(stream, size, oid):
             dst.write(chunk)
-            remaining -= len(chunk)
 
     try:
         stream_blobs_batch(repo, blob_oids, _forward_blob)
