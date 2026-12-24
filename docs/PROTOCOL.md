@@ -19,7 +19,7 @@ This document specifies the exact on-disk formats, cryptographic constructions, 
 
 Given a Git tree or exported `work/` directory:
 
-1. Walk all regular files (rejecting symlinks, submodules, Git LFS v1 pointers, FIFOs/devices, control characters, backslashes (`\`), empty/`.`/`..` segments, `.git` components, non-UTF-8 paths, and case-folding path collisions).
+1. Walk all regular files (rejecting symlinks, submodules, Git LFS v1 pointers, FIFOs/devices, control characters, backslashes (`\`), Windows-forbidden characters `< > : " | ? *`, path segments ending with a space or period, Windows reserved device names `CON`/`PRN`/`AUX`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9` with or without extensions, empty/`.`/`..` segments, `.git` components, non-UTF-8 paths, and case-folding path collisions).
 2. Read each file's raw bytes as-is (no CRLF conversion, no Unicode normalization). Ignore empty directories, file permissions, and timestamps.
 3. Sort relative paths (using `/` separators, no leading `/`) by UTF-8 byte order ascending.
 4. Compute the RFC 6962 binary Merkle Tree root with domain-separated SHA-256 hashes (preventing second-preimage attacks):
@@ -140,11 +140,11 @@ The encrypted remote branch stores only `age`-encrypted Git bundles—no plainte
 
 ### 3.2 Encryption & Chunking
 
-1. **Bundle creation**: Fossils creates a standard `git bundle` containing `refs/heads/<workBranch>` and (when applicable) `refs/fossils/records`:
-   - **Full (`base.age`)**: Complete history of `<workBranch>` and `refs/fossils/records`.
-   - **Delta (`delta/NNNNNN.age`)**: Incremental range `^<last_synced_tip> <local_tip>`. If local `refs/fossils/records` does not yet contain remote records (e.g. an offline travel device), a delta push uploads work commits only without touching remote records.
+1. **Bundle creation**: Fossils creates a standard `git bundle` containing `refs/heads/<workBranch>` and (when applicable) `refs/fossils/records` (after verifying the work branch tip obeys cross-platform path safety rules and contains no Git LFS v1 pointers):
+   - **Full (`base.age`)**: Complete history of `<workBranch>`, `refs/fossils/records`, and a minimal sealed metadata commit at `refs/fossils/recipients` containing a single file `recipients.sha256` (the 64-hex SHA-256 digest of the canonicalized effective `age` recipient public-key set used to encrypt `base.age`—never plaintext public keys, and strictly inside the encrypted bundle so the outer remote sees zero recipient metadata).
+   - **Delta (`delta/NNNNNN.age`)**: Incremental range `^<last_synced_tip> <local_tip>` for `<workBranch>` and/or `refs/fossils/records` only (`refs/fossils/recipients` is forbidden in delta bundles). If local `refs/fossils/records` does not yet contain remote records (e.g. an offline travel device), a delta push uploads work commits only without touching remote records.
    - Before encrypting, Fossils verifies `git bundle list-heads` matches the exact pinned commit OIDs so concurrent branch moves cannot corrupt sync state.
-2. **`age` encryption**: The plaintext bundle is streamed through `age -e` using all configured `[keys].age_identities` (`-i <identity>`) and `[keys].age_recipients` (`-r <recipient>`) as encryption targets. Because `age` X25519 stanzas are anonymous, all writing devices using separate keys must keep their effective recipient sets aligned. Fossils durably records the local encryption-target baseline bound to the current remote `base.age` OID in the main repository (`refs/fossils/remote/recipients`, outside the disposable `outer_cache.git`). Incremental `delta` pushes are allowed **only** when that baseline exists, matches the current remote `base.age` OID, and matches the current local encryption targets; whenever keys are added, removed, rotated, or the baseline is unknown/mismatched (including after deleting or rebuilding `outer_cache.git`), Fossils rejects incremental `delta` pushes and requires `epush --full` so every current device can independently decrypt the entire chain from `base.age` forward. Re-encrypting with `epush --full` does not revoke a removed key's ability to decrypt previously saved ciphertext commits.
+2. **`age` encryption**: The plaintext bundle is streamed through `age -e` using all configured `[keys].age_identities` (`-i <identity>`) and `[keys].age_recipients` (`-r <recipient>`) as encryption targets. All writing devices using separate keys must keep their effective recipient sets aligned. For native `age` X25519 identity keys (`AGE-SECRET-KEY-1...`), Fossils derives the canonical lowercase `age1...` public keys and combines them with `[keys].age_recipients` into a cross-device canonical recipient-set digest (`fossils-age-targets-v2`), sealing it inside `base.age` (`refs/fossils/recipients`) and recording the authoritative `(base_oid, targets_digest)` baseline in the main repository (`refs/fossils/remote/recipients`, outside the disposable `outer_cache.git`). On `epull`, Fossils still allows recovery whenever any local identity can decrypt `base.age`, records the sealed authoritative baseline on fresh sync or new `base.age`, and warns immediately if local encryption targets do not match it. Incremental `delta` pushes are allowed **only** when that baseline exists, matches the current remote `base.age` OID, and matches the current local encryption targets; whenever keys are added, removed, rotated, misaligned across devices, or the baseline is unknown/corrupted (including after deleting or rebuilding `outer_cache.git`), Fossils rejects incremental `delta` pushes and requires aligning recipients or running `epush --full` so every current device can independently decrypt the entire chain from `base.age` forward. Re-encrypting with `epush --full` does not revoke a removed key's ability to decrypt previously saved ciphertext commits.
 3. **Chunk splitting**:
    - If the ciphertext fits within `[sync].chunk_size_mib` (default `32` MiB), it is stored as a single Git blob (`base.age` or `delta/000001.age`).
    - If it exceeds `chunkSizeMiB`, the raw ciphertext byte stream is sliced into fixed-size chunks inside a directory of the same name:
@@ -241,8 +241,9 @@ RECORDS_REF="refs/fossils/records"
     specs=()
     while read -r oid ref; do
       case "$ref" in
-        "$WORK_REF")    specs+=("$WORK_REF:refs/recover/work") ;;
-        "$RECORDS_REF") specs+=("$RECORDS_REF:refs/recover/records") ;;
+        "$WORK_REF")             specs+=("$WORK_REF:refs/recover/work") ;;
+        "$RECORDS_REF")          specs+=("$RECORDS_REF:refs/recover/records") ;;
+        "refs/fossils/recipients") ;; # Sealed recipient-set digest (metadata only)
         *) echo "unexpected ref in bundle $b: $ref" >&2; exit 1 ;;
       esac
     done < <(git bundle list-heads "$b")

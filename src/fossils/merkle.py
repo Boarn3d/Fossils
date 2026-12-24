@@ -31,6 +31,12 @@ _LFS_OID_RE = re.compile(rb"\Aoid sha256:[0-9a-f]{64}\Z")
 _LFS_SIZE_RE = re.compile(rb"\Asize [0-9]+\Z")
 _LFS_EXT_RE = re.compile(rb"\Aext-[0-9]+-[a-z0-9.-]+ [^\r\n]+\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_WINDOWS_FORBIDDEN_CHARS = frozenset('<>:"|?*')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
 
 EMPTY_TREE_ROOT = hashlib.sha256(b"\x02").digest()
 
@@ -99,6 +105,16 @@ def validate_path(raw_path: bytes, seen_casefold: set[str]) -> bytes:
             raise VerificationError(f"invalid path segment {segment!r} in path: {text!r}")
         if segment.casefold() == ".git":
             raise VerificationError(f"reserved '.git' path component not allowed: {text!r}")
+        if any(ch in _WINDOWS_FORBIDDEN_CHARS for ch in segment):
+            raise VerificationError(f"disallowed cross-platform character in path: {text!r}")
+        if segment.endswith((" ", ".")):
+            raise VerificationError(
+                f"trailing space or period not allowed in path segment {segment!r}: {text!r}"
+            )
+        if segment.split(".", 1)[0].rstrip(" ").casefold() in _WINDOWS_RESERVED_NAMES:
+            raise VerificationError(
+                f"Windows reserved device name {segment!r} not allowed in path: {text!r}"
+            )
 
     folded_parts = [segment.casefold() for segment in segments]
     folded = "/".join(folded_parts)
@@ -117,6 +133,13 @@ def validate_path(raw_path: bytes, seen_casefold: set[str]) -> bytes:
         seen_casefold.add(f"{prefix}/")
 
     return raw_path
+
+
+def validate_tree_paths(repo: Repo, treeish: str) -> None:
+    """Fail closed if any path in `treeish` violates Fossils cross-platform path rules."""
+    seen_casefold: set[str] = set()
+    for entry in repo.ls_tree_recursive(treeish):
+        validate_path(entry.path, seen_casefold)
 
 
 def leaf_hash(path_bytes: bytes, file_sha256: bytes) -> bytes:

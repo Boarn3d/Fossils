@@ -13,6 +13,7 @@ from conftest import (
     git,
     init_repo,
     make_age_keypair,
+    push_rogue_encrypted_bundle,
     write_config,
 )
 
@@ -372,20 +373,29 @@ def test_d13_d14_d15_d16_decryption_corruption_and_bundle_allowlist_failures(
     assert repo_c.resolve_ref(REMOTE_WORK_REF) is None
     assert repo_c.resolve_ref(REMOTE_RECIPIENTS_REF) is None
 
-    # D14: B can decrypt base.age, but cannot decrypt delta encrypted only for A -> exit 3
-    dev_b_mis = init_repo(tmp_path / "dev_b_mis")
+    # D14: A can decrypt base.age, but cannot decrypt a rogue B-only delta -> exit 3
+    dev_b_rogue = init_repo(tmp_path / "dev_b_rogue")
     write_config(
-        dev_b_mis,
+        dev_b_rogue,
         work_branch="main",
         remote=bare_git_repo,
         remote_branch="main",
         age_identities=[id_b],
-        age_recipients=[],
+        age_recipients=[pub_a],
     )
-    repo_b_mis = Repo.open(dev_b_mis)
-    epull(repo_b_mis, Config.from_repo(repo_b_mis), strict=True)
-    commit_file(dev_b_mis, "doc.md", b"b-only-delta\n", "b-only")
-    epush(repo_b_mis, Config.from_repo(repo_b_mis))
+    repo_b_rogue = Repo.open(dev_b_rogue)
+    epull(repo_b_rogue, Config.from_repo(repo_b_rogue), strict=True)
+    prev_work = repo_b_rogue.resolve_commit("refs/heads/main")
+    assert prev_work is not None
+    commit_file(dev_b_rogue, "doc.md", b"b-only-delta\n", "b-only")
+    push_rogue_encrypted_bundle(
+        dev_b_rogue,
+        bare_git_repo,
+        remote_branch="main",
+        bundle_args=["refs/heads/main", f"^{prev_work}"],
+        recipients=[pub_b],
+        delta_name="000001.age",
+    )
 
     # Now A (in base.age, NOT in delta/000001.age) tries to pull from fresh repo -> exit 3
     fresh_a = init_repo(tmp_path / "fresh_a")
@@ -401,7 +411,8 @@ def test_d13_d14_d15_d16_decryption_corruption_and_bundle_allowlist_failures(
     assert exc_d14.value.exit_code == 3
     assert Repo.open(fresh_a).resolve_ref(REMOTE_WORK_REF) is None
 
-    # D16: wrong work_branch configured (bundle advertises refs/heads/main, device expects refs/heads/other)
+    # D16: wrong work_branch configured, base.age missing refs/fossils/recipients,
+    # and delta carrying forbidden refs/fossils/recipients -> VerificationError (exit 3)
     wrong_wb = init_repo(tmp_path / "wrong_wb")
     write_config(
         wrong_wb,
@@ -413,6 +424,27 @@ def test_d13_d14_d15_d16_decryption_corruption_and_bundle_allowlist_failures(
     with pytest.raises(VerificationError, match="unexpected or duplicate ref") as exc_d16:
         epull(Repo.open(wrong_wb), Config.from_repo(Repo.open(wrong_wb)))
     assert exc_d16.value.exit_code == 3
+
+    push_rogue_encrypted_bundle(
+        dev_a,
+        bare_git_repo,
+        remote_branch="missing-rec-ref",
+        bundle_args=["refs/heads/main", "refs/fossils/records"],
+        recipients=[pub_a],
+        include_recipients_ref=False,
+    )
+    dev_missing_rec = init_repo(tmp_path / "dev_missing_rec")
+    write_config(
+        dev_missing_rec,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="missing-rec-ref",
+        age_identities=[id_a],
+    )
+    with pytest.raises(VerificationError, match="missing required ref") as exc_miss:
+        epull(Repo.open(dev_missing_rec), Config.from_repo(Repo.open(dev_missing_rec)))
+    assert exc_miss.value.exit_code == 3
+    assert Repo.open(dev_missing_rec).resolve_ref(REMOTE_WORK_REF) is None
 
     # D15: corrupted ciphertext AND encrypted non-bundle payload -> VerificationError (exit 3)
     bare = Repo.open_bare(bare_git_repo)

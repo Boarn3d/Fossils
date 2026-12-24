@@ -388,7 +388,10 @@ def test_b18_b19_b20_multi_device_fresh_pull_partial_identity_and_new_base_trans
     commit_file(dev_b, "doc.md", b"v2-from-b\n", "v2")
     assert epush(repo_b, Config.from_repo(repo_b)).mode == "delta"
 
-    # B19: Partial-identity Device B2 pulls with age_recipients=[], then expands config -> blocked until --full
+    # B19: Partial-identity Device B2 pulls with age_recipients=[] (omitting pub_a) ->
+    # epull warns (recipients_mismatch=True) and stores sealed authoritative {A, B};
+    # misaligned delta is rejected (exit 4), aligning pub_a allows delta without --full,
+    # and adding unaligned pub_c is rejected (exit 4).
     dev_b2 = init_repo(tmp_path / "dev_b2")
     write_config(
         dev_b2,
@@ -399,7 +402,13 @@ def test_b18_b19_b20_multi_device_fresh_pull_partial_identity_and_new_base_trans
         age_recipients=[],
     )
     repo_b2 = Repo.open(dev_b2)
-    epull(repo_b2, Config.from_repo(repo_b2), strict=True)
+    pr_b2 = epull(repo_b2, Config.from_repo(repo_b2), strict=True)
+    assert pr_b2.recipients_mismatch is True
+    commit_file(dev_b2, "doc.md", b"v3-b2\n", "v3")
+    with pytest.raises(ConflictError, match="epush --full") as exc_b19_mis:
+        epush(repo_b2, Config.from_repo(repo_b2))
+    assert exc_b19_mis.value.exit_code == 4
+
     write_config(
         dev_b2,
         work_branch="main",
@@ -408,12 +417,21 @@ def test_b18_b19_b20_multi_device_fresh_pull_partial_identity_and_new_base_trans
         age_identities=[id_b],
         age_recipients=[pub_a],
     )
-    commit_file(dev_b2, "doc.md", b"v3-b2\n", "v3")
-    with pytest.raises(ConflictError, match="epush --full") as exc_b19:
-        epush(repo_b2, Config.from_repo(repo_b2))
-    assert exc_b19.value.exit_code == 4
+    assert epush(repo_b2, Config.from_repo(repo_b2)).mode == "delta"
 
-    # B20: A pulls B's delta, adds C, pushes --full (new base B2) -> B updates config, pulls B2, pushes delta -> C restores!
+    write_config(
+        dev_b2,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[id_b],
+        age_recipients=[pub_a, pub_c],
+    )
+    with pytest.raises(ConflictError, match="epush --full") as exc_b19_expand:
+        epush(repo_b2, Config.from_repo(repo_b2))
+    assert exc_b19_expand.value.exit_code == 4
+
+    # B20: A pulls B2's delta, adds C, pushes --full (new base B2) -> B updates config, pulls B2, pushes delta -> C restores!
     epull(repo_a, Config.from_repo(repo_a), strict=True)
     write_config(
         dev_a,

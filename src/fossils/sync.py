@@ -7,16 +7,20 @@ or read local `pending/`.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import re
 import tempfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from fossils.age import decrypt_git_blobs_to_file, encrypt_stream_to_tree, ordered_part_items
+from fossils.age import (
+    age_recipient_targets_digest,
+    decrypt_git_blobs_to_file,
+    encrypt_stream_to_tree,
+    ordered_part_items,
+)
 from fossils.config import Config
-from fossils.merkle import reject_git_lfs_pointers
+from fossils.merkle import reject_git_lfs_pointers, validate_tree_paths
 from fossils.git import (
     ConfigError,
     ConflictError,
@@ -39,10 +43,13 @@ from fossils.records import (
 REMOTE_WORK_REF = "refs/fossils/remote/work"
 REMOTE_RECORDS_REF = "refs/fossils/remote/records"
 REMOTE_RECIPIENTS_REF = "refs/fossils/remote/recipients"
+BUNDLE_RECIPIENTS_REF = "refs/fossils/recipients"
 SYNCED_HEAD_REF = "refs/fossils/synced/head"
 SYNCED_WORK_BRANCH_REF = "refs/fossils/synced/work-branch"
 _TMP_WORK_REF = "refs/fossils/tmp/work"
 _TMP_RECORDS_REF = "refs/fossils/tmp/records"
+_TMP_RECIPIENTS_REF = "refs/fossils/tmp/recipients"
+_RECIPIENTS_FILENAME = b"recipients.sha256"
 _DELTA_NAME_RE = re.compile(r"\A([0-9]{6})\.age\Z")
 _OID_HEX_RE = re.compile(r"\A[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -79,6 +86,7 @@ class PullResult:
     work_status: str
     untrusted_fingerprints: tuple[str, ...] = ()
     deferred_reason: str | None = None
+    recipients_mismatch: bool = False
 
 
 @dataclass(frozen=True)
@@ -329,26 +337,33 @@ def _create_verified_encrypted_bundle(
     return dest_dir / pkg_name
 
 
-def _encryption_targets_digest(
-    recipients: tuple[str, ...],
-    identity_paths: list[str],
-) -> str:
-    """Return a local SHA-256 digest of effective encryption recipients and identity key contents."""
-    items: set[bytes] = set()
-    for recipient in recipients:
-        items.add(b"r:" + recipient.strip().encode("utf-8"))
-    for path_str in identity_paths:
-        raw = Path(path_str).read_bytes()
-        lines = [
-            line.strip()
-            for line in raw.splitlines()
-            if line.strip() and not line.lstrip().startswith(b"#")
+def _create_recipients_commit(repo: Repo, targets_digest: str) -> str:
+    """Build a minimal root commit sealing `targets_digest` inside an encrypted `base.age` bundle."""
+    blob_oid = repo.hash_object_write(f"{targets_digest}\n".encode("ascii"))
+    tree_oid = repo.mktree([TreeEntry("100644", "blob", blob_oid, _RECIPIENTS_FILENAME)])
+    return repo.commit_tree(tree_oid, [], "fossils: encrypted bundle recipients")
+
+
+def _read_sealed_recipients_digest(repo: Repo, commit_oid: str, label: str) -> str:
+    """Validate and extract the 64-hex recipients digest from a sealed `base.age` commit."""
+    entries = repo.ls_tree(commit_oid)
+    if (
+        len(entries) != 1
+        or entries[0].path != _RECIPIENTS_FILENAME
+        or entries[0].obj_type != "blob"
+        or entries[0].mode != "100644"
+    ):
+        raise VerificationError(f"invalid {BUNDLE_RECIPIENTS_REF} tree layout in {label}")
+    try:
+        raw = repo.read_blobs_batch([entries[0].oid], max_sizes={entries[0].oid: 128})[
+            entries[0].oid
         ]
-        items.add(b"i:" + hashlib.sha256(b"\n".join(lines)).digest())
-    hasher = hashlib.sha256(b"fossils-age-targets-v1\n")
-    for item in sorted(items):
-        hasher.update(str(len(item)).encode("ascii") + b"\x00" + item + b"\n")
-    return hasher.hexdigest()
+        text = raw.decode("ascii").strip()
+    except (FossilsError, UnicodeDecodeError) as exc:
+        raise VerificationError(f"unreadable {BUNDLE_RECIPIENTS_REF} blob in {label}") from exc
+    if _SHA256_HEX_RE.fullmatch(text) is None:
+        raise VerificationError(f"malformed {BUNDLE_RECIPIENTS_REF} digest in {label}")
+    return text
 
 
 def _read_recipient_baseline(repo: WorkRepo) -> tuple[str, str] | None:
@@ -401,7 +416,7 @@ def _resolve_identity_paths(
 def _cleanup_tmp_refs(repo: WorkRepo) -> None:
     updates = [
         (ref, None, oid)
-        for ref in (_TMP_WORK_REF, _TMP_RECORDS_REF)
+        for ref in (_TMP_WORK_REF, _TMP_RECORDS_REF, _TMP_RECIPIENTS_REF)
         if (oid := repo.resolve_ref(ref)) is not None
     ]
     if updates:
@@ -484,7 +499,7 @@ def _epush_locked(
     synced_oid = cache.synced_head(object_format=remote_fmt)
     synced_work_branch = cache.synced_work_branch(object_format=remote_fmt)
     recipient_baseline = _read_recipient_baseline(repo)
-    targets_digest = _encryption_targets_digest(config.age_recipients, identity_paths)
+    targets_digest = age_recipient_targets_digest(config.age_recipients, identity_paths)
 
     records_untouched = False
     local_records: str | None
@@ -530,9 +545,10 @@ def _epush_locked(
                 )
             if baseline_digest != targets_digest:
                 raise ConflictError(
-                    "age encryption recipients or identity key contents changed since the last "
-                    "synced baseline; run epush --full so every current device can decrypt the "
-                    "full backup chain from scratch"
+                    "local age encryption recipients do not match the current remote base.age "
+                    "recipient set; align [keys].age_recipients with all devices or run "
+                    "epush --full so every current device can decrypt the full backup chain "
+                    "from scratch"
                 )
         if mode == "full":
             if not records_contains_remote:
@@ -586,44 +602,63 @@ def _epush_locked(
     stage_parent.mkdir(parents=True, exist_ok=True)
     try:
         with tempfile.TemporaryDirectory(prefix=".tmp-epush-", dir=stage_parent) as tmpdir:
-            if mode == "full":
-                pkg_name = "base.age"
-                pkg_display = "base.age"
-                reject_git_lfs_pointers(repo, [work_ref])
-                if local_records is None:
-                    local_records = ensure_records_root(repo)
-                    created_records_root = local_records
-                validate_records_history(repo, local_records)
-                bundle_args = [work_ref, RECORDS_REF]
-                expected_heads = {(local_work, work_ref), (local_records, RECORDS_REF)}
-            else:
-                assert prev_layout is not None and remote_work is not None and remote_records is not None
-                pkg_name = f"{len(prev_layout.deltas) + 1:06d}.age"
-                pkg_display = f"delta/{pkg_name}"
-                bundle_args = []
-                expected_heads = set()
-                if push_work:
-                    reject_git_lfs_pointers(repo, [work_ref, f"^{remote_work}"])
-                    bundle_args.extend([work_ref, f"^{remote_work}"])
-                    expected_heads.add((local_work, work_ref))
-                if push_records:
-                    assert local_records is not None
-                    validate_records_history(repo, local_records, since_commit=remote_records)
-                    bundle_args.extend([RECORDS_REF, f"^{remote_records}"])
-                    expected_heads.add((local_records, RECORDS_REF))
+            prev_bundle_rec = repo.resolve_ref(BUNDLE_RECIPIENTS_REF)
+            staged_bundle_rec: str | None = None
+            try:
+                if mode == "full":
+                    pkg_name = "base.age"
+                    pkg_display = "base.age"
+                    reject_git_lfs_pointers(repo, [work_ref])
+                    validate_tree_paths(repo, work_ref)
+                    if local_records is None:
+                        local_records = ensure_records_root(repo)
+                        created_records_root = local_records
+                    validate_records_history(repo, local_records)
+                    staged_bundle_rec = _create_recipients_commit(repo, targets_digest)
+                    repo.update_refs_atomic(
+                        [(BUNDLE_RECIPIENTS_REF, staged_bundle_rec, prev_bundle_rec)]
+                    )
+                    bundle_args = [work_ref, RECORDS_REF, BUNDLE_RECIPIENTS_REF]
+                    expected_heads = {
+                        (local_work, work_ref),
+                        (local_records, RECORDS_REF),
+                        (staged_bundle_rec, BUNDLE_RECIPIENTS_REF),
+                    }
+                else:
+                    assert prev_layout is not None and remote_work is not None and remote_records is not None
+                    pkg_name = f"{len(prev_layout.deltas) + 1:06d}.age"
+                    pkg_display = f"delta/{pkg_name}"
+                    bundle_args = []
+                    expected_heads = set()
+                    if push_work:
+                        reject_git_lfs_pointers(repo, [work_ref, f"^{remote_work}"])
+                        validate_tree_paths(repo, work_ref)
+                        bundle_args.extend([work_ref, f"^{remote_work}"])
+                        expected_heads.add((local_work, work_ref))
+                    if push_records:
+                        assert local_records is not None
+                        validate_records_history(repo, local_records, since_commit=remote_records)
+                        bundle_args.extend([RECORDS_REF, f"^{remote_records}"])
+                        expected_heads.add((local_records, RECORDS_REF))
 
-            pkg_path = _create_verified_encrypted_bundle(
-                repo,
-                bundle_args,
-                expected_heads,
-                Path(tmpdir),
-                pkg_name,
-                recipients=config.age_recipients,
-                identities=identity_paths,
-                chunk_size_bytes=eff_chunk_bytes,
-                age_bin=config.age_bin,
-                verify_standalone=(mode == "full"),
-            )
+                pkg_path = _create_verified_encrypted_bundle(
+                    repo,
+                    bundle_args,
+                    expected_heads,
+                    Path(tmpdir),
+                    pkg_name,
+                    recipients=config.age_recipients,
+                    identities=identity_paths,
+                    chunk_size_bytes=eff_chunk_bytes,
+                    age_bin=config.age_bin,
+                    verify_standalone=(mode == "full"),
+                )
+            finally:
+                if staged_bundle_rec is not None:
+                    with contextlib.suppress(FossilsError):
+                        repo.update_refs_atomic(
+                            [(BUNDLE_RECIPIENTS_REF, prev_bundle_rec, staged_bundle_rec)]
+                        )
             new_entry = _store_encrypted_entry(outer_repo, pkg_path)
 
         if mode == "full":
@@ -778,6 +813,9 @@ def _epull_locked(
     cur_remote_records = repo.resolve_ref(REMOTE_RECORDS_REF)
     cur_remote_recipients = repo.resolve_ref(REMOTE_RECIPIENTS_REF)
     existing_baseline = _read_recipient_baseline(repo)
+    local_targets_digest = age_recipient_targets_digest(config.age_recipients, identity_paths)
+    sealed_targets_digest: str | None = None
+    effective_baseline = existing_baseline
     cache = _OuterCache(repo)
     synced_oid = cache.synced_head(object_format=remote_fmt)
     synced_work_branch = cache.synced_work_branch(object_format=remote_fmt)
@@ -841,7 +879,7 @@ def _epull_locked(
         with tempfile.TemporaryDirectory(prefix=".tmp-epull-", dir=stage_parent) as tmpdir:
             tmp_root = Path(tmpdir)
             try:
-                tmp_work, tmp_records = _replay_encrypted_bundles(
+                tmp_work, tmp_records, sealed_targets_digest = _replay_encrypted_bundles(
                     outer_repo,
                     repo,
                     replay_entries,
@@ -849,6 +887,7 @@ def _epull_locked(
                     work_ref=work_ref,
                     stage_work_ref=_TMP_WORK_REF,
                     stage_records_ref=_TMP_RECORDS_REF,
+                    stage_recipients_ref=_TMP_RECIPIENTS_REF,
                     identity_paths=identity_paths,
                     age_bin=config.age_bin,
                     initial_work_oid=tmp_work,
@@ -860,9 +899,11 @@ def _epull_locked(
                     (REMOTE_RECORDS_REF, tmp_records, cur_remote_records),
                 ]
                 # Initialize durable recipient baseline on a fresh device pull, or advance it
-                # when the remote switched to a brand-new `base.age`. Never overwrite a stored
-                # baseline for the same `base.age` (e.g. after cache deletion/rebuild), and
-                # never silently heal a missing/corrupted baseline on an already-synced repo.
+                # when the remote switched to a brand-new `base.age`, using the authoritative
+                # digest sealed inside encrypted `base.age` (never guessing from local config).
+                # Never overwrite a stored baseline for the same `base.age` (e.g. after cache
+                # deletion/rebuild), and never silently heal a missing/corrupted baseline on an
+                # already-synced repo.
                 is_fresh_sync = (
                     cur_remote_work is None
                     and cur_remote_records is None
@@ -873,16 +914,15 @@ def _epull_locked(
                     and existing_baseline[0] != new_layout.base.oid
                 )
                 if is_fresh_sync or is_new_remote_base:
-                    targets_digest = _encryption_targets_digest(
-                        config.age_recipients, identity_paths
-                    )
+                    assert sealed_targets_digest is not None
                     rec_baseline_blob = _write_recipient_baseline_blob(
-                        repo, new_layout.base.oid, targets_digest
+                        repo, new_layout.base.oid, sealed_targets_digest
                     )
                     atomic_updates.append(
                         (REMOTE_RECIPIENTS_REF, rec_baseline_blob, cur_remote_recipients)
                     )
-                for tmp_ref in (_TMP_WORK_REF, _TMP_RECORDS_REF):
+                    effective_baseline = (new_layout.base.oid, sealed_targets_digest)
+                for tmp_ref in (_TMP_WORK_REF, _TMP_RECORDS_REF, _TMP_RECIPIENTS_REF):
                     if (tmp_oid := repo.resolve_ref(tmp_ref)) is not None:
                         atomic_updates.append((tmp_ref, None, tmp_oid))
                 repo.update_refs_atomic(atomic_updates)
@@ -925,6 +965,15 @@ def _epull_locked(
                 f"records status={records_status}"
             )
 
+    authoritative_digest = (
+        sealed_targets_digest
+        if sealed_targets_digest is not None
+        else (effective_baseline[1] if effective_baseline is not None else None)
+    )
+    recipients_mismatch = (
+        authoritative_digest is not None and local_targets_digest != authoritative_digest
+    )
+
     return PullResult(
         outer_commit=outer_head,
         skipped_download=skipped_download,
@@ -932,6 +981,7 @@ def _epull_locked(
         work_status=work_status,
         untrusted_fingerprints=untrusted_fps,
         deferred_reason=deferred_reason,
+        recipients_mismatch=recipients_mismatch,
     )
 
 
@@ -944,15 +994,16 @@ def _replay_encrypted_bundles(
     work_ref: str,
     stage_work_ref: str,
     stage_records_ref: str,
+    stage_recipients_ref: str,
     identity_paths: Sequence[str],
     age_bin: str,
     initial_work_oid: str | None = None,
     initial_records_oid: str | None = None,
-) -> tuple[str, str]:
+) -> tuple[str, str, str | None]:
     """Decrypt, verify, allowlist-check, and fetch encrypted bundles into staging refs."""
-    allowed_refs = {work_ref, RECORDS_REF}
     work_oid = initial_work_oid
     records_oid = initial_records_oid
+    sealed_targets_digest: str | None = None
     updated_work = False
     updated_records = False
 
@@ -973,8 +1024,15 @@ def _replay_encrypted_bundles(
         if not heads:
             raise VerificationError(f"empty bundle head list in {label}")
 
+        is_base = label == "base.age"
+        allowed_refs = (
+            {work_ref, RECORDS_REF, BUNDLE_RECIPIENTS_REF}
+            if is_base
+            else {work_ref, RECORDS_REF}
+        )
         seen_refs: set[str] = set()
         refspecs: list[str] = []
+        sealed_rec_oid: str | None = None
         for oid, refname in heads:
             if refname not in allowed_refs or refname in seen_refs:
                 raise VerificationError(
@@ -985,12 +1043,27 @@ def _replay_encrypted_bundles(
                 refspecs.append(f"+{work_ref}:{stage_work_ref}")
                 work_oid = oid
                 updated_work = True
-            else:
+            elif refname == RECORDS_REF:
                 refspecs.append(f"+{RECORDS_REF}:{stage_records_ref}")
                 records_oid = oid
                 updated_records = True
+            else:
+                refspecs.append(f"+{BUNDLE_RECIPIENTS_REF}:{stage_recipients_ref}")
+                sealed_rec_oid = oid
+        if is_base and seen_refs != allowed_refs:
+            missing = sorted(allowed_refs - seen_refs)
+            raise VerificationError(f"base.age bundle missing required ref(s): {missing!r}")
         target_repo.bundle_fetch(bundle_path, refspecs)
         bundle_path.unlink(missing_ok=True)
+        if is_base:
+            assert sealed_rec_oid is not None
+            if target_repo.resolve_commit(stage_recipients_ref) != sealed_rec_oid:
+                raise VerificationError(
+                    f"replayed {BUNDLE_RECIPIENTS_REF} OID is not a direct commit object"
+                )
+            sealed_targets_digest = _read_sealed_recipients_digest(
+                target_repo, sealed_rec_oid, label
+            )
 
     if work_oid is None or records_oid is None:
         raise VerificationError("replayed bundles did not yield both work and records")
@@ -1001,7 +1074,7 @@ def _replay_encrypted_bundles(
         or target_repo.resolve_commit(records_rev) != records_oid
     ):
         raise VerificationError("replayed OIDs are not direct commit objects")
-    return work_oid, records_oid
+    return work_oid, records_oid, sealed_targets_digest
 
 
 def _detect_bundle_object_format(bundle_path: Path) -> str:
@@ -1079,7 +1152,8 @@ def open_replayed_remote(
             ]
             drill_work_ref = "refs/fossils/drill/work"
             drill_records_ref = "refs/fossils/drill/records"
-            work_oid, records_oid = _replay_encrypted_bundles(
+            drill_recipients_ref = "refs/fossils/drill/recipients"
+            work_oid, records_oid, _sealed_digest = _replay_encrypted_bundles(
                 outer_repo,
                 restored_repo,
                 replay_entries,
@@ -1087,6 +1161,7 @@ def open_replayed_remote(
                 work_ref=work_ref,
                 stage_work_ref=drill_work_ref,
                 stage_records_ref=drill_records_ref,
+                stage_recipients_ref=drill_recipients_ref,
                 identity_paths=identity_paths,
                 age_bin=config.age_bin,
                 initial_work_oid=None,

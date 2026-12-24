@@ -383,6 +383,40 @@ def test_a15_lfs_pointer_rejected_on_full_and_delta(
     assert exc_d.value.exit_code == 3
     assert git(bare_git_repo, "rev-parse", "refs/heads/delta-lfs") == outer_before
 
+    # Cross-platform unsafe paths are rejected on both initial full push and delta push.
+    dev_bad_path = init_repo(tmp_path / "dev_bad_path")
+    commit_file(dev_bad_path, "notes:2026.md", b"colon\n", "bad-path")
+    write_config(
+        dev_bad_path,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="full-bad-path",
+        age_identities=[identity],
+    )
+    repo_bp = Repo.open(dev_bad_path)
+    with pytest.raises(VerificationError, match="disallowed cross-platform character") as exc_bp:
+        epush(repo_bp, Config.from_repo(repo_bp))
+    assert exc_bp.value.exit_code == 3
+    assert repo_bp.resolve_ref(RECORDS_REF) is None
+
+    dev_delta_bad = init_repo(tmp_path / "dev_delta_bad")
+    commit_file(dev_delta_bad, "ok.md", b"ok\n", "ok")
+    write_config(
+        dev_delta_bad,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="delta-bad-path",
+        age_identities=[identity],
+    )
+    repo_db = Repo.open(dev_delta_bad)
+    epush(repo_db, Config.from_repo(repo_db))
+    outer_db_before = git(bare_git_repo, "rev-parse", "refs/heads/delta-bad-path")
+    commit_file(dev_delta_bad, "sub/CON.txt", b"reserved\n", "bad-delta")
+    with pytest.raises(VerificationError, match="Windows reserved device name") as exc_db:
+        epush(repo_db, Config.from_repo(repo_db))
+    assert exc_db.value.exit_code == 3
+    assert git(bare_git_repo, "rev-parse", "refs/heads/delta-bad-path") == outer_db_before
+
 
 def test_a16_concurrent_remote_cas_and_local_bundle_race(
     tmp_path: Path,

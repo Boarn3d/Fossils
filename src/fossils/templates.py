@@ -48,8 +48,11 @@ Merkle Tree over its regular files:
 - Read raw bytes of every regular file (no CRLF conversion, no Unicode normalization).
 - Ignore empty directories, file permissions, and timestamps.
 - Relative paths use `/` separators (no leading `/`), sorted by UTF-8 bytes ascending.
-- Disallowed paths: control characters, backslashes (`\\`), symlinks, submodules,
-  Git LFS v1 pointers, `.git` components, non-UTF-8 paths, and case-folding path collisions.
+- Disallowed paths: control characters, backslashes (`\\`), Windows-forbidden
+  characters (`< > : " | ? *`), trailing spaces or periods in path segments,
+  Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
+  `LPT1`–`LPT9`, with or without extensions), symlinks, submodules, Git LFS v1
+  pointers, `.git` components, non-UTF-8 paths, and case-folding path collisions.
 
 Domain-separated SHA-256 hashes prevent second-preimage attacks:
 

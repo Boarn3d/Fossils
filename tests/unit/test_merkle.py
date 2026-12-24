@@ -336,12 +336,51 @@ def test_large_file_streaming_and_duplicate_blobs(tmp_path: Path, tmp_git_repo: 
         b"..\\..\\canary.txt",
         b"dir\\file.txt",
         b"C:\\canary.txt",
+        b"bad<name.txt",
+        b"bad>name.txt",
+        b"2026:12:25.md",
+        b'quote"name.txt',
+        b"pipe|name.txt",
+        b"what?.md",
+        b"star*.md",
+        b"trailing-space ",
+        b"dir /file.md",
+        b"trailing-dot.",
+        b"dir./file.md",
+        b"CON",
+        b"con.txt",
+        b"dir/PRN.md",
+        b"AUX",
+        b"sub/nul.tar.gz",
+        b"COM1",
+        b"com9.log",
+        b"LPT1.bin",
+        b"dir/lpt9",
+        b"CON .txt",
     ],
 )
 def test_validate_path_rejects_unsafe_paths(bad_path: bytes) -> None:
     with pytest.raises(VerificationError) as exc_info:
         validate_path(bad_path, set())
     assert exc_info.value.exit_code == 3
+
+
+@pytest.mark.parametrize(
+    "good_path",
+    [
+        b".gitignore",
+        b"dir/.hidden.md",
+        b"console.md",
+        b"common.py",
+        b"null.txt",
+        b"com10.txt",
+        b"lpt0.txt",
+        b"a.b.c.md",
+        b"space inside/file name.md",
+    ],
+)
+def test_validate_path_accepts_safe_cross_platform_paths(good_path: bytes) -> None:
+    assert validate_path(good_path, set()) == good_path
 
 
 def test_casefold_collision_in_validate_path_and_git_tree(tmp_git_repo: Path) -> None:

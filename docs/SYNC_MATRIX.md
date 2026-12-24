@@ -98,7 +98,7 @@ Properties that can hold simultaneously are represented as independent boolean p
 | `A12` | `O1`: non-empty remote contains invalid non-Fossils tree (e.g. normal code branch) + `P1 ∈ {auto, --full}` | Exit `3` (`VerificationError`) | Remote code branch completely untouched |
 | `A13` | `W4`: `work_branch` changed (`synced_work_branch != work_branch`) + `P1 ∈ {auto, --delta}` | Exit `4` (`ConflictError`) | Remote untouched; prompts `epush --full` |
 | `A14` | `W4`: `work_branch` changed + `P1 = --full` (descendant of `remote/work`, or `--full --force` if diverged) | Exit `0` (`mode="full"`, new `base.age`) | `SYNCED_WORK_BRANCH_REF` & `REMOTE_RECIPIENTS_REF` updated for new branch |
-| `A15` | `W1`: `has_lfs_pointer = True` in full history (`--full`) OR in newly pushed range `^remote_work..work_ref` (`delta`) | Exit `3` (`VerificationError`) | Remote untouched; LFS pointers rejected fail-closed |
+| `A15` | `W1`: `has_lfs_pointer = True` in full history (`--full`) / newly pushed range (`delta`), OR `work_branch` tip violates cross-platform path rules (`< > : " \| ? *`, trailing space/dot, Windows reserved names, etc.) | Exit `3` (`VerificationError`) | Remote untouched; LFS pointers and unsafe cross-platform paths rejected fail-closed |
 | `A16` | `E1`: remote moved before `push_ref` (`--force-with-lease` CAS) OR `E2`: `work_ref` moved during `bundle_create` (`bundle_list_heads` mismatch) | Exit `4` (`ConflictError`) | Remote other-device commit preserved; local tracking refs untouched |
 
 ---
@@ -128,9 +128,9 @@ Properties that can hold simultaneously are represented as independent boolean p
 | `B15` | Warm hit | **Stale `base_oid`** (`stored_base_oid != current_base_oid`) | Unchanged | `auto` / `--delta` | Exit `4` (`ConflictError`) | Fail-closed when baseline OID does not match current `base.age` |
 | `B16` | Any mismatch/unknown state (`B04`–`B15`) | Any | Valid current key set | `--full` | Exit `0` (`full`) | New `base.age` written; `REMOTE_RECIPIENTS_REF` atomically updated; every current recipient independently restores from empty repo (and any removed recipient fails with exit `3`) |
 | `B17` | Warm hit | Valid & matches `base_oid` | Recipient-only writer (`age_identities = []`, `age_recipients = [a, b]`) | `auto` / `--delta` | Exit `0` (`delta`); Exit `4` after adding `c` | Works without local decryption identity; still enforces full push on recipient change |
-| `B18` | Fresh Device `B` (`age_identities = [b]`, `age_recipients = [a]`) after first `epull` | Initialized by fresh `epull` to `(B1, D_B)` | Unchanged | `auto` / `--delta` | Exit `0` (`delta`) | Normal multi-device delta workflow works without forced `--full` ping-pong |
-| `B19` | Partial-identity Device `B` first pulls with `age_recipients = []`, then adds `a_pub` before first push | Initialized to `(B1, digest({b}))` | Added `a_pub` | `auto` / `--delta` | Exit `4` (`ConflictError`) | Conservatively requires `--full` when encryption targets expand after pull |
-| `B20` | Device `A` ran `--full` (`B2` for `{A, B, C}`) → Device `B` updates config to `{B, A, C}`, runs `epull`, commits | Advanced by `epull` from `B1` → `(B2, D_B2)` | Unchanged relative to `B2` | `auto` / `--delta` | Exit `0` (`delta`) | `B` pushes delta on `B2`; Device `C` independently restores `B`'s commit from empty repo |
+| `B18` | Fresh Device `B` (`age_identities = [b]`, `age_recipients = [a]`) after first `epull` | Initialized from sealed `base.age` `refs/fossils/recipients` to `(B1, H({A, B}))` | Aligned (`{A, B}`) | `auto` / `--delta` | Exit `0` (`delta`) | Normal multi-device delta workflow works without forced `--full` ping-pong (`recipients_mismatch=False`) |
+| `B19` | Partial-identity Device `B2` first pulls with `age_recipients = []` (omitting `a_pub`), attempts delta, then aligns `age_recipients = [a_pub]` | Initialized from sealed `base.age` to `(B1, H({A, B}))` | Misaligned `{B}` → aligned `{A, B}` | `auto` / `--delta` | `epull` warns (`recipients_mismatch=True`); delta blocked (`4`) while misaligned; delta succeeds (`0`) once aligned to `{A, B}` (and blocks `4` if expanded to `{A, B, C}`) | Sealed authoritative digest blocks misaligned delta while letting aligned writers proceed without redundant `--full` |
+| `B20` | Device `A` ran `--full` (`B2` for `{A, B, C}`) → Device `B` updates config to `{B, A, C}`, runs `epull`, commits | Advanced from sealed `B2` to `(B2, H({A, B, C}))` | Aligned (`{A, B, C}`) | `auto` / `--delta` | Exit `0` (`delta`) | `B` pushes delta on `B2`; Device `C` independently restores `B`'s commit from empty repo |
 
 ---
 
@@ -181,8 +181,8 @@ Properties that can hold simultaneously are represented as independent boolean p
 | `D03` | Warm hit (`synced == outer_head`) | `W4` matches; tracking refs present | Any | `*` (not invoked) | Exit `0` (`skipped_download=True`) | Zero decryptions; `REMOTE_RECIPIENTS_REF` untouched |
 | `D04` | Warm hit (`synced == outer_head`) | `W4` changed (`synced_work_branch != work_branch`) | Any | `*` | Exit `4` (`ConflictError`) | Prompts `epush --full`; local refs untouched |
 | `D05` | Behind same `base.age` | Remote appended new tail `delta/*.age` | Valid `(B1, D_old)` | Decrypts tail deltas | Exit `0` (`skipped_download=False`) | Replays ONLY new tail deltas (not `base.age`); **preserves `(B1, D_old)`** |
-| `D06` | Behind old `base.age` (`B1`) | Remote switched to brand-new `base.age` (`B2`) via `--full` | Valid `(B1, D_old)` | Decrypts `B2` + deltas | Exit `0` | Replays full chain from `B2`; **advances baseline to `(B2, current_digest)`** |
-| `D07` | Missing (fresh device) | Valid `base.age` + deltas | Missing (and `remote/{work,records}` absent) | Decrypts all | Exit `0` | Initializes `remote/{work,records}` and sets baseline to `(B1, current_digest)` |
+| `D06` | Behind old `base.age` (`B1`) | Remote switched to brand-new `base.age` (`B2`) via `--full` | Valid `(B1, D_old)` | Decrypts `B2` + deltas | Exit `0` | Replays full chain from `B2`; **advances baseline to `(B2, sealed_digest(B2))`** and sets `recipients_mismatch` if local config differs |
+| `D07` | Missing (fresh device) | Valid `base.age` + deltas | Missing (and `remote/{work,records}` absent) | Decrypts all | Exit `0` | Initializes `remote/{work,records}` and sets baseline to `(B1, sealed_digest(B1))` (warning if local config differs) |
 | `D08` | **Deleted** on already-synced device | Remote still on **same `base.age` (`B1`)** | Valid `(B1, D_old)` (local config may have changed to `D_new`) | Decrypts all | Exit `0` | Rebuilds cache & replays `B1`; **strictly preserves `(B1, D_old)` untouched** |
 | `D09` | **Corrupted** (bad config or missing loose blob) | Valid remote (or unreachable remote during rebuild) | Valid `(B1, D_old)` | Decrypts all | Exit `0` on healthy remote; Exit `1` on unreachable remote | Rebuilds in temp dir and swaps atomically; failed fetch **never wipes existing healthy cache** |
 | `D10` | Deleted on already-synced device (`remote/work` exists) | Valid remote (`B1`) | **Missing or corrupted** | Decrypts all | Exit `0` | Rebuilds cache & tracking refs; **does NOT fabricate/heal `REMOTE_RECIPIENTS_REF`** |
@@ -191,7 +191,7 @@ Properties that can hold simultaneously are represented as independent boolean p
 | `D13` | Missing / behind | Valid outer layout | Any | Cannot decrypt `base.age` (wrong/unauthorized key) | Exit `3` (`VerificationError`) | Temp refs cleaned up; local tracking refs & baseline untouched |
 | `D14` | Missing / behind | Valid `base.age` + deltas | Any | Decrypts `base.age`, **fails on later `delta/000002.age`** | Exit `3` (`VerificationError`) | Temp refs cleaned up; local tracking refs & baseline untouched |
 | `D15` | Missing / behind | Valid outer layout | Any | Corrupted/truncated ciphertext OR corrupted inner Git bundle | Exit `3` (`VerificationError`) | Temp refs cleaned up; local tracking refs & baseline untouched |
-| `D16` | Missing / behind | Valid outer layout | Any | Bundle advertises disallowed ref (wrong branch / tag / duplicate / empty heads) | Exit `3` (`VerificationError`) | Temp refs cleaned up; local tracking refs & baseline untouched |
+| `D16` | Missing / behind | Valid outer layout | Any | Bundle advertises disallowed ref (wrong branch / tag / duplicate / empty heads), `base.age` lacks or corrupts `refs/fossils/recipients`, or `delta/*.age` contains `refs/fossils/recipients` | Exit `3` (`VerificationError`) | Temp refs cleaned up; local tracking refs & baseline untouched |
 | `D17` | Missing / behind | Chain contains work-only delta and/or records-only delta | Valid or fresh | Decrypts all | Exit `0` | Untouched ref OID carried cleanly across partial deltas |
 | `D18` | Missing (fresh device) | No `[sync].remote` configured; explicit `epull <remote>` override | Missing | Decrypts all | Exit `0` | Recovers work & records cleanly from override remote |
 
@@ -279,9 +279,11 @@ Deterministic-seed (`random.Random(seed)`, zero third-party dependencies) simula
 
 ### Part 3: Global Invariants (Verified After Every Step)
 
-1. **Local delta-to-base recipient consistency (enforced locally; cross-device initial alignment is a documented precondition)**:
-   - On any device that has established a durable baseline (`refs/fossils/remote/recipients`) for the current `base.age`, every incremental `delta` push MUST match that baseline's exact `base_oid` and encryption target set. Any local recipient/key change, missing/corrupted baseline, or stale `base_oid` strictly rejects `epush` delta (`ConflictError`, exit `4`)—regardless of intervening cache deletions or rebuilds—requiring `epush --full`.
-   - Under the operational precondition that writing devices initialize with aligned recipient sets (see [PROTOCOL.md §3.2](./PROTOCOL.md) and Table I), every active `delta/*.age` stays decryptable by the exact same recipient set as `base.age`.
+1. **Delta-to-base recipient consistency (enforced end-to-end via sealed `refs/fossils/recipients`)**:
+   - Every `base.age` bundle seals the canonical SHA-256 digest of its effective `age` recipient public-key set (`fossils-age-targets-v2`) inside encrypted `refs/fossils/recipients` (zero outer metadata leakage).
+   - Every `epull` initializes (on fresh sync) or advances (on new `base.age`) `refs/fossils/remote/recipients` from that sealed authoritative digest—never guessing from local config—and immediately sets `recipients_mismatch=True` (printing a CLI warning) whenever local encryption targets differ.
+   - Every incremental `delta` push MUST match the durable baseline's exact `base_oid` and canonical recipient-set digest. Any local recipient/key change, cross-device recipient omission, missing/corrupted baseline, or stale `base_oid` strictly rejects `epush` delta (`ConflictError`, exit `4`)—regardless of intervening cache deletions or rebuilds—requiring recipient alignment or `epush --full`.
+   - Writing devices are still expected to keep `[keys].age_recipients` aligned as an operational precondition; sealed verification turns accidental omission from a silent lockout into a loud warning on `epull` and a hard block on `epush`.
 2. **Stage-separated failure safety (no unauthorized overwrite, no proof loss, no unverified admission)**:
    - **Any rejected `epush`**: remote outer commit OID and local authoritative/tracking refs remain completely unchanged (including rolling back any empty `refs/fossils/records` root created for a failed initial push).
 - **Verified worktree post-conditions**: `merge_ff_only` (`--no-squash --commit -c merge.ff=only`) and `checkout_branch` verify actual `HEAD` / branch ref / clean-worktree post-conditions rather than trusting Git exit code `0` under host config overrides (`branch.<name>.mergeOptions`, `status.showUntrackedFiles`).
@@ -296,21 +298,21 @@ Deterministic-seed (`random.Random(seed)`, zero third-party dependencies) simula
 
 ---
 
-## 10. Table I — Multi-Device Recipient Alignment & Misalignment Boundaries
+## 10. Table I — Multi-Device Recipient Alignment & Sealed Enforcement
 
 > **Test file**: `tests/integration/test_sync_matrix_multi_device_keys.py`
 >
-> Explicitly verifies both aligned multi-device workflows and the honest cryptographic boundaries of anonymous `age` X25519 stanzas when device configurations are misaligned.
+> Verifies both aligned multi-device workflows and end-to-end sealed recipient-set enforcement (`refs/fossils/recipients` inside `base.age`) when devices are misaligned, stale, read-only, or using equivalent local representations.
 
-| ID | Multi-Device Configuration Scenario | Expected Behavior & Explicit Security Boundary |
+| ID | Multi-Device Configuration Scenario | Expected Behavior & Security Invariant |
 | --- | --- | --- |
-| `I01` | All writing devices (`A`, `B`, `C`) configured with identical effective recipient set `{A, B, C}` | Alternating `epush` deltas and `epull --strict` across all devices succeed; every device independently restores from empty repo |
-| `I02` | `A` creates `base.age` for `{A, B}`; fresh `B` misconfigures only `age_identities=[b]` (omitting `a_pub`), runs `epull --strict`, then `epush` delta | **Anonymous-`age` boundary**: `B` can decrypt `base.age` (`K_B ∩ K_base ≠ ∅`) and cannot detect missing `a_pub` from ciphertext; `B`'s delta succeeds for `{B}` only, causing `A` fresh recovery & `fsck --remote` to fail with exit `3` until a full re-encrypt with aligned configs |
-| `I03` | `A` runs `epush --full` (`B2` for `{A, B, C}`); `B` still has stale config `{B, A}` (missing `C`), pulls `B2`, and pushes delta | **Anonymous-`age` boundary**: `B` decrypts `B2`, advances baseline to `(B2, {B, A})`, and pushes a delta excluding `C` (`C` fails exit `3`); if `B` later adds `C`, `B`'s local baseline catches the drift and demands `epush --full` |
-| `I04` | Fresh read-only recovery device `C` has only `age_identities=[c]`, `age_recipients=[]` | `C` runs `epull --strict` and `fsck --remote --offline` cleanly; if `C` later adds `a_pub`/`b_pub` to become a writer, delta is rejected (exit `4`) requiring `--full` |
-| `I05` | `A` rotates keys & pushes `--full` (`B2`) while `B` made offline commits on `B1`; `B` updates keys, pulls, merges work, and pushes | `B` advances baseline to `B2` on `epull`, merges diverged work, and pushes delta cleanly; all new recipients recover |
+| `I01` | All writing devices (`A`, `B`, `C`) configured with identical effective recipient set `{A, B, C}` | Alternating `epush` deltas and `epull --strict` across all devices succeed with `recipients_mismatch=False`; every device independently restores from empty repo |
+| `I02` | `A` creates `base.age` for `{A, B}`; fresh `B` misconfigures only `age_identities=[b]` (omitting `a_pub`), runs `epull --strict`, then attempts `epush` delta | `epull --strict` recovers work cleanly while setting `recipients_mismatch=True` (CLI warning) and storing sealed authoritative `H({A, B})`; `B`'s incremental `epush` is strictly rejected (`ConflictError`, exit `4`) so `A` is never locked out; once `B` adds `a_pub`, delta succeeds and `A` recovers cleanly |
+| `I03` | `A` runs `epush --full` (`B2` for `{A, B, C}`); `B` still has stale config `{B, A}` (missing `C`), pulls `B2`, and attempts `epush` delta | `B` decrypts `B2`, advances baseline to sealed `(B2, H({A, B, C}))`, and emits `recipients_mismatch=True` warning; `B`'s incremental `epush` is strictly rejected (`ConflictError`, exit `4`) so `C` is never locked out; once `B` adds `c_pub`, `B` pushes delta cleanly and `C` recovers cleanly |
+| `I04` | Fresh read-only recovery device `C` has only `age_identities=[c]`, `age_recipients=[]` | `C` runs `epull --strict` (recovering cleanly with `recipients_mismatch=True` warning) and `fsck --remote --offline` cleanly; incremental `epush` is rejected (`4`) while read-only, and succeeds cleanly once `C` aligns `age_recipients=[a_pub, b_pub]` (or fails `4` if `C` adds an unaligned key `d_pub`) |
+| `I05` | `A` rotates keys & pushes `--full` (`B2`) while `B` made offline commits on `B1`; `B` updates keys, pulls, merges work, and pushes | `B` advances baseline to sealed `B2` on `epull` (`recipients_mismatch=False`), merges diverged work, and pushes delta cleanly; all new recipients recover |
 | `I06` | `A` and `B` concurrently change recipients and both run `epush --full` against the same `outer_head` | First writer wins; second writer's `--force-with-lease` fails with `ConflictError` (exit `4`), preserving the winner's `base.age` |
-| `I07` | Equivalent effective recipient set written in different local forms (`age_identities=[a], age_recipients=[b_pub]` vs `age_identities=[a], age_recipients=[a_pub, b_pub]`) | Changing local representation changes `targets_digest` and conservatively requires `epush --full` (exit `4`, fail-closed) |
+| `I07` | Equivalent effective recipient set written in different local forms (`age_identities=[a], age_recipients=[b_pub]` vs `age_identities=[a], age_recipients=[b_pub, a_pub]`) | Canonical X25519 public-key derivation produces the exact same recipient-set digest (`H({A, B})`); equivalent local forms allow incremental `epush` without spurious `--full` |
 
 ---
 

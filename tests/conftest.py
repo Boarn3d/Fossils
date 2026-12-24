@@ -378,21 +378,36 @@ def push_rogue_encrypted_bundle(
     recipients: Sequence[str] = (),
     identities: Sequence[Path] = (),
     delta_name: str | None = None,
+    include_recipients_ref: bool = True,
 ) -> str:
     """Write a raw encrypted bundle directly onto `bare_remote_dir` (simulating a rogue remote)."""
     import tempfile
 
-    from fossils.age import encrypt_stream_to_tree
+    from fossils.age import age_recipient_targets_digest, encrypt_stream_to_tree
     from fossils.git import TreeEntry
+    from fossils.sync import BUNDLE_RECIPIENTS_REF, _create_recipients_commit
 
     src = Repo.open(source_repo_dir)
     bare = Repo.open_bare(bare_remote_dir)
     parent = bare.resolve_commit(f"refs/heads/{remote_branch}")
+    id_strs = [str(p) for p in identities]
+    args = list(bundle_args)
+    prev_rec = src.resolve_ref(BUNDLE_RECIPIENTS_REF)
+    staged_rec: str | None = None
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         bundle_path = tmp / "rogue.bundle"
-        src.bundle_create(bundle_path, list(bundle_args))
+        try:
+            if delta_name is None and include_recipients_ref and BUNDLE_RECIPIENTS_REF not in args:
+                digest = age_recipient_targets_digest(recipients, id_strs)
+                staged_rec = _create_recipients_commit(src, digest)
+                src.update_refs_atomic([(BUNDLE_RECIPIENTS_REF, staged_rec, prev_rec)])
+                args.append(BUNDLE_RECIPIENTS_REF)
+            src.bundle_create(bundle_path, args)
+        finally:
+            if staged_rec is not None:
+                src.update_refs_atomic([(BUNDLE_RECIPIENTS_REF, prev_rec, staged_rec)])
         pkg_name = delta_name or "base.age"
         with bundle_path.open("rb") as stream:
             encrypt_stream_to_tree(
@@ -400,7 +415,7 @@ def push_rogue_encrypted_bundle(
                 tmp,
                 pkg_name,
                 recipients=list(recipients),
-                identities=[str(p) for p in identities],
+                identities=id_strs,
                 chunk_size_bytes=32 * 1024 * 1024,
             )
         blob_oid = bare.hash_files_write([tmp / pkg_name])[0]

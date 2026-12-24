@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import re
 import shutil
 import subprocess
@@ -21,6 +22,179 @@ from fossils.git import (
 
 _IO_CHUNK = 65536
 _PART_RE = re.compile(r"\A([0-9]{6})\.part\Z")
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32_GEN = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+_X25519_P = (1 << 255) - 19
+_X25519_A24 = 121665
+_SSH_RECIPIENT_PREFIXES = ("ssh-ed25519 ", "ssh-rsa ")
+
+
+def _bech32_polymod(values: Sequence[int]) -> int:
+    chk = 1
+    for value in values:
+        top = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ value
+        for i in range(5):
+            if (top >> i) & 1:
+                chk ^= _BECH32_GEN[i]
+    return chk
+
+
+def _bech32_hrp_expand(hrp: str) -> list[int]:
+    return [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+
+
+def _convert_bits(data: Sequence[int], from_bits: int, to_bits: int, *, pad: bool) -> bytes | None:
+    acc = 0
+    bits = 0
+    out = bytearray()
+    maxv = (1 << to_bits) - 1
+    for value in data:
+        if value < 0 or (value >> from_bits):
+            return None
+        acc = (acc << from_bits) | value
+        bits += from_bits
+        while bits >= to_bits:
+            bits -= to_bits
+            out.append((acc >> bits) & maxv)
+    if pad:
+        if bits:
+            out.append((acc << (to_bits - bits)) & maxv)
+    elif bits >= from_bits or ((acc << (to_bits - bits)) & maxv):
+        return None
+    return bytes(out)
+
+
+def _bech32_decode(text: str) -> tuple[str, bytes] | None:
+    if not text or any(ord(c) < 33 or ord(c) > 126 for c in text):
+        return None
+    if text.lower() != text and text.upper() != text:
+        return None
+    lower = text.lower()
+    pos = lower.rfind("1")
+    if pos < 1 or pos + 7 > len(lower):
+        return None
+    hrp = lower[:pos]
+    data: list[int] = []
+    for ch in lower[pos + 1 :]:
+        idx = _BECH32_CHARSET.find(ch)
+        if idx == -1:
+            return None
+        data.append(idx)
+    if _bech32_polymod(_bech32_hrp_expand(hrp) + data) != 1:
+        return None
+    payload = _convert_bits(data[:-6], 5, 8, pad=False)
+    if payload is None:
+        return None
+    return hrp, payload
+
+
+def _bech32_encode(hrp: str, payload: bytes) -> str:
+    five_bit = _convert_bits(payload, 8, 5, pad=True)
+    assert five_bit is not None
+    values = list(five_bit)
+    mod = _bech32_polymod(_bech32_hrp_expand(hrp) + values + [0, 0, 0, 0, 0, 0]) ^ 1
+    checksum = [(mod >> 5 * (5 - i)) & 31 for i in range(6)]
+    return hrp + "1" + "".join(_BECH32_CHARSET[d] for d in values + checksum)
+
+
+def _x25519_public_key(secret_key: bytes) -> bytes:
+    """Compute the RFC 7748 X25519 public key from a 32-byte scalar."""
+    k_bytes = bytearray(secret_key)
+    k_bytes[0] &= 248
+    k_bytes[31] &= 127
+    k_bytes[31] |= 64
+    k = int.from_bytes(k_bytes, "little")
+
+    p = _X25519_P
+    x_1 = 9
+    x_2, z_2 = 1, 0
+    x_3, z_3 = 9, 1
+    swap = 0
+    for t in range(254, -1, -1):
+        k_t = (k >> t) & 1
+        swap ^= k_t
+        if swap:
+            x_2, x_3 = x_3, x_2
+            z_2, z_3 = z_3, z_2
+        swap = k_t
+
+        a = (x_2 + z_2) % p
+        aa = (a * a) % p
+        b = (x_2 - z_2) % p
+        bb = (b * b) % p
+        e = (aa - bb) % p
+        c = (x_3 + z_3) % p
+        d = (x_3 - z_3) % p
+        da = (d * a) % p
+        cb = (c * b) % p
+        x_3 = pow(da + cb, 2, p)
+        z_3 = (x_1 * pow(da - cb, 2, p)) % p
+        x_2 = (aa * bb) % p
+        z_2 = (e * (aa + _X25519_A24 * e)) % p
+    if swap:
+        x_2, x_3 = x_3, x_2
+        z_2, z_3 = z_3, z_2
+    return ((x_2 * pow(z_2, p - 2, p)) % p).to_bytes(32, "little")
+
+
+def _derive_native_age_recipient(secret_line: bytes) -> str | None:
+    try:
+        text = secret_line.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    decoded = _bech32_decode(text)
+    if decoded is None:
+        return None
+    hrp, scalar = decoded
+    if hrp != "age-secret-key-" or len(scalar) != 32:
+        return None
+    return _bech32_encode("age", _x25519_public_key(scalar))
+
+
+def _canonical_recipient_token(recipient: str) -> bytes:
+    stripped = recipient.strip()
+    if stripped.startswith("age1"):
+        decoded = _bech32_decode(stripped)
+        if decoded is not None and decoded[0] == "age" and len(decoded[1]) == 32:
+            return b"r:" + stripped.encode("ascii")
+    if stripped.startswith(_SSH_RECIPIENT_PREFIXES):
+        parts = stripped.split(None, 2)
+        if len(parts) >= 2:
+            return b"r:" + f"{parts[0]} {parts[1]}".encode("utf-8")
+    return b"r:" + stripped.encode("utf-8")
+
+
+def age_recipient_targets_digest(
+    recipients: Sequence[str],
+    identity_paths: Sequence[str],
+) -> str:
+    """Return a cross-device SHA-256 digest of the canonical effective `age` recipient set."""
+    items: set[bytes] = {_canonical_recipient_token(r) for r in recipients}
+    for path_str in identity_paths:
+        raw = Path(path_str).read_bytes()
+        lines = [
+            line.strip()
+            for line in raw.splitlines()
+            if line.strip() and not line.lstrip().startswith(b"#")
+        ]
+        derived: list[str] = []
+        if lines:
+            for line in lines:
+                pub = _derive_native_age_recipient(line)
+                if pub is None:
+                    derived = []
+                    break
+                derived.append(pub)
+        if derived:
+            for pub in derived:
+                items.add(b"r:" + pub.encode("ascii"))
+        else:
+            items.add(b"i:" + hashlib.sha256(b"\n".join(lines)).digest())
+    hasher = hashlib.sha256(b"fossils-age-targets-v2\n")
+    for item in sorted(items):
+        hasher.update(str(len(item)).encode("ascii") + b"\x00" + item + b"\n")
+    return hasher.hexdigest()
 
 
 def ordered_part_items[T](items: Iterable[tuple[str, T]], context: str) -> list[T]:

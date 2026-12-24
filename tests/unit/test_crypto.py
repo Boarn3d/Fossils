@@ -10,6 +10,7 @@ import pytest
 from conftest import make_age_keypair
 
 from fossils.age import (
+    age_recipient_targets_digest,
     decrypt_git_blobs_to_file,
     encrypt_stream_to_tree,
     ordered_part_items,
@@ -259,3 +260,20 @@ def test_encrypt_with_identities_alone_and_union_with_recipients(
         dec = tmp_path / f"dec{idx}.bin"
         decrypt_git_blobs_to_file(repo, blobs_union, dec, identities=[str(identity)])
         assert dec.read_bytes() == plaintext
+
+
+def test_age_recipient_targets_digest_cross_device_canonical_equivalence(tmp_path: Path) -> None:
+    pub_a, id_a = make_age_keypair(tmp_path, "a.key")
+    pub_b, id_b = make_age_keypair(tmp_path, "b.key")
+    pub_c, _ = make_age_keypair(tmp_path, "c.key")
+
+    d_a = age_recipient_targets_digest([pub_b], [str(id_a)])
+    d_b = age_recipient_targets_digest([pub_a], [str(id_b)])
+    d_redundant = age_recipient_targets_digest([pub_a, pub_b, pub_b], [str(id_a)])
+    d_recipients_only = age_recipient_targets_digest([pub_b, pub_a], [])
+    d_with_c = age_recipient_targets_digest([pub_b, pub_c], [str(id_a)])
+    d_only_b = age_recipient_targets_digest([], [str(id_b)])
+
+    assert d_a == d_b == d_redundant == d_recipients_only
+    assert d_a != d_with_c
+    assert d_a != d_only_b

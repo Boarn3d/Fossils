@@ -383,6 +383,13 @@ def _cmd_epull(args: argparse.Namespace) -> int:
             "inspect or merge `refs/fossils/remote/work`."
         )
 
+    if result.recipients_mismatch:
+        lines.append(
+            "warning: local age encryption recipients do not match the remote base.age "
+            "recipient set; incremental `epush` will be rejected until you align "
+            "[keys].age_recipients across devices or re-encrypt with `fossils epush --full`."
+        )
+
     print("\n".join(lines))
     return 0
 
