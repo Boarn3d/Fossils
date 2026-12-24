@@ -1,6 +1,5 @@
-# Design drafts & local agent guidelines (kept local, untracked)
+# Design drafts (kept local, untracked)
 design/
-AGENTS.md
 
 # Python
 __pycache__/
