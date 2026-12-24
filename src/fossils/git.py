@@ -525,6 +525,17 @@ def stream_blobs_batch(
         proc.stderr.close()
 
 
+def iter_blob_chunks(stream: IO[bytes], size: int, oid: str) -> Iterator[bytes]:
+    """Yield exact `size` bytes from a `git cat-file --batch` blob stream in chunks."""
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(min(_CHUNK_SIZE, remaining))
+        if not chunk:
+            raise FossilsError(f"truncated blob stream for {oid}")
+        remaining -= len(chunk)
+        yield chunk
+
+
 def read_blobs_batch(
     repo: Repo,
     oids: Sequence[str],
@@ -540,15 +551,7 @@ def read_blobs_batch(
             raise VerificationError(
                 f"Git blob {oid} size {size} exceeds maximum allowed {max_sizes[oid]} bytes"
             )
-        chunks: list[bytes] = []
-        remaining = size
-        while remaining > 0:
-            chunk = stream.read(min(_CHUNK_SIZE, remaining))
-            if not chunk:
-                raise FossilsError(f"truncated blob stream for {oid}")
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        blobs[oid] = b"".join(chunks)
+        blobs[oid] = b"".join(iter_blob_chunks(stream, size, oid))
 
     stream_blobs_batch(repo, unique_oids, _read_one)
     return blobs
@@ -561,13 +564,8 @@ def hash_blobs_batch(repo: Repo, oids: Sequence[str]) -> dict[str, str]:
 
     def _hash_one(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
         hasher = hashlib.sha256()
-        remaining = size
-        while remaining > 0:
-            chunk = stream.read(min(_CHUNK_SIZE, remaining))
-            if not chunk:
-                raise FossilsError(f"truncated blob stream for {oid}")
+        for chunk in iter_blob_chunks(stream, size, oid):
             hasher.update(chunk)
-            remaining -= len(chunk)
         digests[oid] = hasher.hexdigest()
 
     stream_blobs_batch(repo, unique_oids, _hash_one)
@@ -584,14 +582,9 @@ def extract_blobs_batch(repo: Repo, items: Sequence[tuple[str, Path]]) -> None:
         dest = items[idx][1]
         dest.parent.mkdir(parents=True, exist_ok=True)
         written.append(dest)
-        remaining = size
         with dest.open("wb") as handle:
-            while remaining > 0:
-                chunk = stream.read(min(_CHUNK_SIZE, remaining))
-                if not chunk:
-                    raise FossilsError(f"truncated blob stream for {oid}")
+            for chunk in iter_blob_chunks(stream, size, oid):
                 handle.write(chunk)
-                remaining -= len(chunk)
 
     try:
         stream_blobs_batch(repo, [oid for oid, _ in items], _write_one)

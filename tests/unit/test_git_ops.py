@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import io
 import subprocess
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from fossils.git import (
     bundle_verify,
     find_repo,
     hash_blobs_batch,
+    iter_blob_chunks,
     repo_lock,
     resolve_ref,
     update_refs_atomic,
@@ -111,6 +113,28 @@ def test_hash_blobs_batch_edge_cases(tmp_git_repo: Path) -> None:
 
     with pytest.raises(FossilsError):
         hash_blobs_batch(repo, ["0" * 40])  # missing object
+
+
+def test_iter_blob_chunks() -> None:
+    oid = "a" * 40
+
+    # Zero-byte blob yields nothing and preserves trailing delimiter.
+    empty_stream = io.BytesIO(b"\n")
+    assert list(iter_blob_chunks(empty_stream, 0, oid)) == []
+    assert empty_stream.read() == b"\n"
+
+    # Multi-chunk blob reads exact bytes and preserves trailing delimiter and subsequent data.
+    payload = b"x" * 70_000 + b"y" * 70_000
+    multi_stream = io.BytesIO(payload + b"\nnext")
+    chunks = list(iter_blob_chunks(multi_stream, len(payload), oid))
+    assert len(chunks) > 1
+    assert b"".join(chunks) == payload
+    assert multi_stream.read() == b"\nnext"
+
+    # Truncated stream raises FossilsError with the expected message.
+    truncated_stream = io.BytesIO(b"short")
+    with pytest.raises(FossilsError, match=f"truncated blob stream for {oid}"):
+        list(iter_blob_chunks(truncated_stream, 10, oid))
 
 
 @pytest.mark.parametrize(
