@@ -84,7 +84,8 @@ Because the Merkle tree is deterministic and unsalted, any holder of the full sn
   }
   ```
 - Each `audit_path` lists the bottom-up sibling hashes along the RFC 6962 path from leaf `index` to the root (`(index, tree_size)` uniquely determines every left/right concatenation order and exact path length).
-- **Disclosure boundaries**: Selective disclosure hides undisclosed filenames and contents, but reveals `tree_size` (total file count), each disclosed file's sorted `index`, and sibling hashes along the audit path (for an unsalted tree, a verifier who independently guesses an exact adjacent low-entropy file's path and contents could test that guess against a leaf-level sibling hash).
+- **Disclosure boundaries (inclusion vs. completeness)**: Selective disclosure proves *inclusion* (that each disclosed file existed with those exact bytes and path in the snapshot), not *completeness* (it does not prove that every file in a directory was disclosed or that no surrounding context was withheld; full context requires full-snapshot verification). It hides undisclosed filenames and contents, while revealing `tree_size` (total file count), each disclosed file's sorted `index`, and sibling hashes along the audit path (for an unsalted tree, a verifier who independently guesses an exact adjacent low-entropy file's path and contents could test that guess against a leaf-level sibling hash).
+- **Size bound**: `inclusion.json` stores one audit path per disclosed file and is capped at 16 MiB on both export and verify. It is intended for disclosing single files or moderate subsets; when disclosing nearly an entire large repository, use a full export instead. Because `inclusion.json` is generated offline on demand and never anchored on-chain, more compact formats (such as Merkle multiproofs) can be added later without affecting existing `merkle-v1` proofs.
 
 ### 2.4 Git Storage Layouts
 

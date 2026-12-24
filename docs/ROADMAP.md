@@ -74,6 +74,6 @@ Make Fossils approachable for writers, researchers, and artists who are not Git/
 
 ## Explicitly Deferred
 
-- **Frozen cross-version golden corpus**: Freeze a canonical encrypted remote + records + exported proof fixture for permanent backward-compatibility CI *immediately after* Priority 2 finalizes the Merkle Tree proof format.
+- **Frozen cross-version golden corpus**: Freeze a canonical `merkle-v1` encrypted remote + records + exported proof fixture for permanent backward-compatibility CI (now that Priority 1 has finalized the `merkle-v1` Merkle Tree format).
 - **Scale profiling & OS-level crash/fault injection**: Benchmarking 1,000+ deltas / 10,000+ proofs and testing hard `SIGKILL` / ENOSPC scenarios prior to `v1.0`.
 - **macOS native support**: Deferred until hardware/need arises; expected to follow naturally once Windows + Linux portability is in place.
