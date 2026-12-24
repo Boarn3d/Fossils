@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import IO
 
 _CHUNK_SIZE = 65536
+_HASH_OBJECT_BATCH_SIZE = 256
 _OID_RE = re.compile(r"\A(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
 _URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/]*@")
 _ISOLATED_GIT_ENV_KEYS = (
@@ -385,10 +386,21 @@ class Repo:
         proc = self._git(["hash-object", "-w", "--stdin"], input_bytes=data)
         return proc.stdout.strip().decode("ascii")
 
-    def hash_file_write(self, file_path: Path) -> str:
-        """Stream a raw file directly into Git's object store (`--no-filters`) and return its OID."""
-        proc = self._git(["hash-object", "-w", "--no-filters", "--", str(file_path)])
-        return proc.stdout.strip().decode("ascii")
+    def hash_files_write(self, file_paths: Sequence[Path]) -> list[str]:
+        """Stream raw files into Git's object store (`--no-filters`) in batches and return OIDs."""
+        if not file_paths:
+            return []
+        oids: list[str] = []
+        for start in range(0, len(file_paths), _HASH_OBJECT_BATCH_SIZE):
+            batch = file_paths[start : start + _HASH_OBJECT_BATCH_SIZE]
+            proc = self._git(["hash-object", "-w", "--no-filters", "--", *(str(p) for p in batch)])
+            chunk_oids = [line.decode("ascii") for line in proc.stdout.splitlines() if line]
+            if len(chunk_oids) != len(batch):
+                raise FossilsError(
+                    f"git hash-object returned {len(chunk_oids)} OIDs for {len(batch)} files"
+                )
+            oids.extend(chunk_oids)
+        return oids
 
     def commit_tree(
         self,

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 import re
+import stat
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TypeVar
 
 from fossils.config import Config
@@ -56,6 +59,46 @@ class ProofMaterials:
     @property
     def signed_bytes(self) -> bytes:
         return self.digest_h1 + self.work_sig
+
+
+def _read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
+    if path.is_symlink():
+        raise VerificationError(f"symlink not allowed in proof directory: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise VerificationError(f"missing or unreadable proof file: {path}") from exc
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise VerificationError(f"proof file must be a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise VerificationError(
+                f"proof file {path.name!r} exceeds maximum allowed {max_bytes} bytes"
+            )
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise VerificationError(
+            f"proof file {path.name!r} exceeds maximum allowed {max_bytes} bytes"
+        )
+    return data
+
+
+def read_proof_dir(proof_dir: Path) -> ProofMaterials:
+    """Read and size-cap the 4 regular proof files from a non-symlink directory."""
+    if proof_dir.is_symlink() or not proof_dir.is_dir():
+        raise VerificationError(f"proof directory does not exist: {proof_dir}")
+    raw_files = {
+        fname: _read_bounded_regular_file(proof_dir / fname, PROOF_MAX_SIZES[fname])
+        for fname in PROOF_FILENAMES
+    }
+    return ProofMaterials(
+        digest_h1=raw_files["digest.h1"],
+        author_pub=raw_files["author.pub"],
+        work_sig=raw_files["work.sig"],
+        signed_ots=raw_files["signed.ots"],
+    )
 
 
 @dataclass(frozen=True)
@@ -777,6 +820,8 @@ def sync_pulled_records(
 ) -> tuple[str, tuple[str, ...], str | None]:
     """Verify and merge pulled `remote_records` into local `refs/fossils/records`."""
     local_records = repo.resolve_ref(RECORDS_REF)
+    if local_records is not None and local_records == remote_records:
+        return "synced", (), None
 
     try:
         remote_rmap = load_records_map(repo, remote_records)
@@ -829,7 +874,7 @@ def sync_pulled_records(
             remote_map=remote_rmap,
         )
         if merged_oid == local_records:
-            return ("synced" if local_records == remote_records else "ahead"), (), None
+            return "ahead", (), None
         repo.update_refs_atomic([(RECORDS_REF, merged_oid, local_records)])
         return ("fast_forwarded" if merged_oid == remote_records else "merged"), (), None
     except ConflictError:

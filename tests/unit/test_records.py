@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from fossils.records import (
     parse_version_selector,
     read_proofs_subtree_batch,
     select_earliest_proof,
+    sync_pulled_records,
     validate_digest_h1,
     validate_normalized_snapshot,
     validate_records_tree,
@@ -698,24 +700,41 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
     )
     assert write_proof_tree(repo, exact_ots)
 
-    # Oversized pending file fails fast and stays isolated from healthy pending requests.
+    # Oversized, symlinked, and FIFO pending files fail fast and stay isolated from healthy requests.
     rep1 = stamp(repo, cfg, ots_backend=backend)
     assert rep1.created_request_id is not None
-    bad_dir = repo.common_dir / "fossils" / "pending" / "000-oversized"
-    bad_dir.mkdir(parents=True)
-    (bad_dir / "meta.json").write_text('{"request_id": "000-oversized"}\n', encoding="utf-8")
-    (bad_dir / "digest.h1").write_bytes(mat.digest_h1)
-    (bad_dir / "author.pub").write_bytes(mat.author_pub)
-    (bad_dir / "work.sig").write_bytes(mat.work_sig)
-    (bad_dir / "signed.ots").write_bytes(b"\x00" * (PROOF_MAX_SIZES["signed.ots"] + 1))
+    pending_root = repo.common_dir / "fossils" / "pending"
+
+    def _seed_pending(name: str) -> Path:
+        pdir = pending_root / name
+        pdir.mkdir(parents=True)
+        (pdir / "meta.json").write_text(f'{{"request_id": "{name}"}}\n', encoding="utf-8")
+        (pdir / "digest.h1").write_bytes(mat.digest_h1)
+        (pdir / "author.pub").write_bytes(mat.author_pub)
+        (pdir / "work.sig").write_bytes(mat.work_sig)
+        (pdir / "signed.ots").write_bytes(mat.signed_ots)
+        return pdir
+
+    oversized_dir = _seed_pending("000-oversized")
+    (oversized_dir / "signed.ots").write_bytes(b"\x00" * (PROOF_MAX_SIZES["signed.ots"] + 1))
+
+    symlink_dir = _seed_pending("001-symlink")
+    (symlink_dir / "digest.h1").unlink()
+    (symlink_dir / "digest.h1").symlink_to(oversized_dir / "digest.h1")
+
+    fifo_dir = _seed_pending("002-fifo")
+    (fifo_dir / "digest.h1").unlink()
+    os.mkfifo(fifo_dir / "digest.h1")
 
     backend.confirmed = True
     rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert len(rep2.admitted) == 1
-    assert rep2.pending_remaining == ("000-oversized",)
-    assert len(rep2.upgrade_errors) == 1
-    assert rep2.upgrade_errors[0][0] == "000-oversized"
-    assert "exceeds maximum allowed" in rep2.upgrade_errors[0][1]
+    assert rep2.pending_remaining == ("000-oversized", "001-symlink", "002-fifo")
+    errors = dict(rep2.upgrade_errors)
+    assert set(errors) == {"000-oversized", "001-symlink", "002-fifo"}
+    assert "exceeds maximum allowed" in errors["000-oversized"]
+    assert "symlink" in errors["001-symlink"]
+    assert "regular file" in errors["002-fifo"]
 
 
 def test_batch_validate_merge_and_only_keys_fail_closed(
@@ -947,3 +966,27 @@ def test_select_earliest_proof_picks_earliest_and_fails_closed(
             select_earliest_proof(
                 repo, bad_tree, h_hex, trusted_fps=trusted, ots_backend=backend, strict_ots=True
             )
+
+
+def test_sync_pulled_records_returns_synced_when_oids_match(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"chapter 1\n"})
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=800010)
+    trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
+
+    admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=800010),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    records_oid = repo.resolve_ref(RECORDS_REF)
+    assert records_oid is not None
+
+    assert sync_pulled_records(repo, cfg, records_oid, ots_backend=backend) == ("synced", (), None)
+    assert repo.resolve_ref(RECORDS_REF) == records_oid

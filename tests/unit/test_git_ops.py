@@ -107,6 +107,27 @@ def test_hash_blobs_batch_edge_cases(tmp_git_repo: Path) -> None:
         repo.hash_blobs_batch(["0" * 40])  # missing object
 
 
+def test_hash_files_write_batch_and_errors(tmp_git_repo: Path, tmp_path: Path) -> None:
+    repo = Repo.open(tmp_git_repo)
+
+    assert repo.hash_files_write([]) == []
+
+    files = [
+        (tmp_path / "first.bin", b"alpha\r\n"),
+        (tmp_path / "-leading-dash.bin", b"beta\x00bytes"),
+        (tmp_path / "third.bin", b"gamma"),
+    ]
+    for path, payload in files:
+        path.write_bytes(payload)
+
+    oids = repo.hash_files_write([path for path, _ in files])
+    assert oids == [repo.hash_object_write(payload) for _, payload in files]
+    assert repo.objects_exist(oids)
+
+    with pytest.raises(FossilsError):
+        repo.hash_files_write([files[0][0], tmp_path / "missing.bin"])
+
+
 def test_iter_blob_chunks() -> None:
     oid = "a" * 40
 
