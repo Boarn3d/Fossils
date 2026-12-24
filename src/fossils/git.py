@@ -608,10 +608,20 @@ def bundle_list_heads(repo: Repo, bundle_path: Path) -> list[tuple[str, str]]:
     for line in proc.stdout.splitlines():
         if not line:
             continue
-        raw_oid, raw_ref = line.split(b" ", 1)
-        oid = raw_oid.decode("ascii")
-        _validate_oid(oid, "bundle head")
-        heads.append((oid, raw_ref.decode("utf-8")))
+        try:
+            raw_oid, raw_ref = line.split(b" ", 1)
+        except ValueError as exc:
+            raise VerificationError(f"malformed bundle head line: {line!r}") from exc
+        try:
+            oid = raw_oid.decode("ascii")
+            refname = raw_ref.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise VerificationError(f"non-UTF-8 bundle head line: {line!r}") from exc
+        if not _OID_RE.fullmatch(oid):
+            raise VerificationError(f"invalid bundle head OID: {oid!r}")
+        if not refname:
+            raise VerificationError(f"empty bundle head refname in line: {line!r}")
+        heads.append((oid, refname))
     return heads
 
 

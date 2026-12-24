@@ -10,7 +10,10 @@ import pytest
 from fossils.git import (
     ConflictError,
     FossilsError,
+    VerificationError,
     ahead_behind,
+    bundle_list_heads,
+    bundle_verify,
     find_repo,
     hash_blobs_batch,
     resolve_ref,
@@ -216,3 +219,72 @@ def test_remote_url_rejects_option_injection(tmp_git_repo: Path) -> None:
             resolve_sync_remote_url(repo, bad_url)
         with pytest.raises(ConfigError):
             ls_remote_head(bad_url, "main")
+
+
+def test_bundle_list_heads_valid_utf8_and_rejects_non_utf8_ref(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """Valid UTF-8 bundle heads parse normally; non-UTF-8 refnames fail closed with exit code 3."""
+    c1 = _commit(tmp_git_repo, "a.txt", "1", "c1")
+    repo = find_repo(tmp_git_repo)
+
+    utf8_ref = "refs/heads/café"
+    _git(tmp_git_repo, "update-ref", utf8_ref, c1)
+    valid_bundle = tmp_path / "valid.bundle"
+    _git(tmp_git_repo, "bundle", "create", str(valid_bundle), "refs/heads/main", utf8_ref)
+    bundle_verify(repo, valid_bundle)
+    assert set(bundle_list_heads(repo, valid_bundle)) == {
+        (c1, "refs/heads/main"),
+        (c1, utf8_ref),
+    }
+
+    bad_ref = b"refs/heads/bad-\xff-ref"
+    subprocess.run(
+        [b"git", b"update-ref", bad_ref, c1.encode("ascii")],
+        cwd=tmp_git_repo,
+        check=True,
+        capture_output=True,
+    )
+    bad_bundle = tmp_path / "bad.bundle"
+    subprocess.run(
+        [b"git", b"bundle", b"create", str(bad_bundle).encode("utf-8"), bad_ref],
+        cwd=tmp_git_repo,
+        check=True,
+        capture_output=True,
+    )
+    bundle_verify(repo, bad_bundle)
+    with pytest.raises(VerificationError) as exc_info:
+        bundle_list_heads(repo, bad_bundle)
+    assert exc_info.value.exit_code == 3
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        b"deadbeef\n",
+        b"\xff" * 40 + b" refs/heads/main\n",
+        b"a" * 40 + b" refs/heads/bad-\xff-ref\n",
+        b"not-a-hex-oid refs/heads/main\n",
+        b"a" * 40 + b" \n",
+    ],
+)
+def test_bundle_list_heads_rejects_malformed_lines(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: bytes,
+) -> None:
+    """Malformed list-heads lines must raise VerificationError (exit code 3)."""
+    from fossils import git as git_mod
+
+    repo = find_repo(tmp_git_repo)
+    monkeypatch.setattr(
+        git_mod,
+        "run_git",
+        lambda args, **kwargs: subprocess.CompletedProcess(args, 0, stdout, b""),
+    )
+    with pytest.raises(VerificationError) as exc_info:
+        bundle_list_heads(repo, tmp_path / "dummy.bundle")
+    assert exc_info.value.exit_code == 3
+
