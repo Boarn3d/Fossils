@@ -112,7 +112,7 @@ def export_proof(
     dest_resolved.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=".fossils-export-", dir=dest_resolved.parent))
     try:
-        os.chmod(stage_dir, 0o755 & ~_current_umask())
+        stage_dir.chmod(0o755 & ~_current_umask())
         work_dir = stage_dir / "work"
         work_dir.mkdir()
         extract_blobs_batch(
@@ -129,7 +129,7 @@ def export_proof(
         _write_file(stage_dir / "VERIFY.md", VERIFY_MD.encode("utf-8"))
 
         try:
-            os.replace(stage_dir, dest_resolved)
+            stage_dir.replace(dest_resolved)
         except OSError as exc:
             raise ConfigError(
                 f"export destination became non-empty or unavailable: {dest} ({exc})"

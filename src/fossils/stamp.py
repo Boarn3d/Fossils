@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import os
 import secrets
 import shutil
 import tempfile
@@ -290,7 +289,7 @@ def _stamp_locked(
         (stage_dir / "work.sig").write_bytes(work_sig)
         (stage_dir / "signed.ots").write_bytes(signed_ots)
 
-        os.replace(stage_dir, pending_root / request_id)
+        stage_dir.replace(pending_root / request_id)
         stage_dir = None
     except BaseException:
         if stage_dir is not None and stage_dir.exists():
