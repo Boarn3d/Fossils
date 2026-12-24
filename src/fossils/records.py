@@ -564,7 +564,6 @@ def validate_records_tree(
     trusted_fps: frozenset[str],
     ots_backend: OtsBackend | None = None,
     ots_bin: str = "ots",
-    strict_ots: bool = True,
 ) -> RecordsMap:
     """Enforce all Fossils admission rules on a records tree and return its `RecordsMap`."""
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(ots_bin)
@@ -582,7 +581,7 @@ def validate_records_tree(
                 pid,
                 trusted_fps=trusted_fps,
                 ots_backend=backend,
-                strict_ots=strict_ots,
+                strict_ots=True,
             )
     return rmap
 
@@ -641,7 +640,6 @@ def merge_records_commits(
     trusted_fps: frozenset[str],
     ots_backend: OtsBackend | None = None,
     ots_bin: str = "ots",
-    strict_ots: bool = True,
     local_map: RecordsMap | None = None,
     remote_map: RecordsMap | None = None,
 ) -> str:
@@ -697,7 +695,7 @@ def merge_records_commits(
                 pid,
                 trusted_fps=trusted_fps,
                 ots_backend=backend,
-                strict_ots=strict_ots,
+                strict_ots=True,
             )
 
     if remote_is_ff:
@@ -753,7 +751,6 @@ def sync_pulled_records(
                 trusted_fps=trusted_fps,
                 ots_backend=ots_backend,
                 ots_bin=config.ots_bin,
-                strict_ots=True,
             )
             repo.update_refs_atomic([(RECORDS_REF, remote_records, None)])
             return "initialized", (), None
@@ -765,7 +762,6 @@ def sync_pulled_records(
             trusted_fps=trusted_fps,
             ots_backend=ots_backend,
             ots_bin=config.ots_bin,
-            strict_ots=True,
             local_map=local_rmap,
             remote_map=remote_rmap,
         )
