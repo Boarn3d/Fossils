@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import io
 import subprocess
 from pathlib import Path
@@ -18,6 +19,7 @@ from fossils.git import (
     find_repo,
     hash_blobs_batch,
     iter_blob_chunks,
+    repo_lock,
     resolve_ref,
     update_refs_atomic,
 )
@@ -311,4 +313,32 @@ def test_bundle_list_heads_rejects_malformed_lines(
     with pytest.raises(VerificationError) as exc_info:
         bundle_list_heads(repo, tmp_path / "dummy.bundle")
     assert exc_info.value.exit_code == 3
+
+
+def test_repo_lock_creates_lockfile_and_releases_on_exit_and_exception(tmp_git_repo: Path) -> None:
+    """repo_lock creates `<common_dir>/fossils/<filename>` and releases the flock on exit/error."""
+    repo = find_repo(tmp_git_repo)
+    lock_path = repo.common_dir / "fossils" / "test.lock"
+    assert not lock_path.exists()
+
+    def _try_nonblocking_lock() -> bool:
+        with lock_path.open("a+", encoding="utf-8") as probe:
+            try:
+                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+            return True
+
+    with repo_lock(repo, "test.lock"):
+        assert lock_path.is_file()
+        assert not _try_nonblocking_lock()
+    assert _try_nonblocking_lock()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with repo_lock(repo, "test.lock"):
+            assert not _try_nonblocking_lock()
+            raise RuntimeError("boom")
+    assert _try_nonblocking_lock()
+
 

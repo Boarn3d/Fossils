@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import os
 import re
@@ -165,6 +167,19 @@ def find_repo(cwd: Path | None = None) -> Repo:
         toplevel=Path(os.fsdecode(top_proc.stdout.rstrip(b"\r\n"))),
         common_dir=Path(os.fsdecode(common_proc.stdout.rstrip(b"\r\n"))),
     )
+
+
+@contextlib.contextmanager
+def repo_lock(repo: Repo, filename: str) -> Iterator[None]:
+    """Acquire an exclusive advisory lock file under `<common_dir>/fossils/<filename>`."""
+    lock_path = repo.common_dir / "fossils" / filename
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _parse_positive_int(raw: str, key: str) -> int:
