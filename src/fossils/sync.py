@@ -7,11 +7,9 @@ or read local `pending/`.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import re
 import shutil
 import tempfile
-from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +37,7 @@ from fossils.git import (
     merge_ff_only,
     mktree,
     redact_url,
+    repo_lock,
     resolve_commit,
     resolve_ref,
     resolve_sync_remote_url,
@@ -99,19 +98,6 @@ class _OuterLayout:
 
 def _outer_cache_dir(repo: Repo) -> Path:
     return repo.common_dir / "fossils" / "outer_cache.git"
-
-
-@contextlib.contextmanager
-def _sync_lock(repo: Repo) -> Iterator[None]:
-    """Serialize concurrent `epush`/`epull` processes sharing one repository's outer cache."""
-    lock_path = repo.common_dir / "fossils" / "sync.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _oid_object_format(oid: str | None) -> str | None:
@@ -366,7 +352,7 @@ def epush(
     if not config.age_recipients:
         raise ConfigError("fossils.ageRecipient is not configured")
 
-    with _sync_lock(repo):
+    with repo_lock(repo, "sync.lock"):
         return _epush_locked(
             repo,
             config,
@@ -690,7 +676,7 @@ def epull(
         raise ConfigError("no remote specified and fossils.remote is not configured")
     identity_paths = _resolve_identity_paths(repo, config.age_identities)
 
-    with _sync_lock(repo):
+    with repo_lock(repo, "sync.lock"):
         return _epull_locked(
             repo,
             config,
