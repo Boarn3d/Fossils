@@ -86,6 +86,9 @@ def validate_path(raw_path: bytes, seen_casefold: set[str]) -> bytes:
     except UnicodeDecodeError as exc:
         raise VerificationError(f"path is not valid UTF-8: {raw_path!r}") from exc
 
+    if "\\" in text:
+        raise VerificationError(f"backslash not allowed in path: {text!r}")
+
     if text.startswith("/") or text.endswith("/"):
         raise VerificationError(f"leading or trailing '/' not allowed in path: {text!r}")
 
@@ -393,7 +396,7 @@ def select_snapshot_indices(all_paths: Sequence[bytes], selectors: Sequence[str]
     selected: set[int] = set()
     for raw_sel in selectors:
         trimmed = raw_sel.rstrip("/")
-        if not trimmed or "\\" in trimmed:
+        if not trimmed:
             raise ConfigError(f"invalid --only path selector: {raw_sel!r}")
         try:
             sel_bytes = validate_path(trimmed.encode("utf-8"), set())
