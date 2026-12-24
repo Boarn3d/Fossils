@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -13,9 +17,12 @@ from fossils.git import (
     ahead_behind,
     find_repo,
     hash_blobs_batch,
+    hash_object_write,
     resolve_ref,
+    stream_blobs_batch,
     update_refs_atomic,
 )
+from fossils.subproc import DEFAULT_MAX_STDERR_BYTES, CancelToken, StreamingSubprocess
 
 
 def _git(repo_dir: Path, *args: str) -> str:
@@ -216,3 +223,151 @@ def test_remote_url_rejects_option_injection(tmp_git_repo: Path) -> None:
             resolve_sync_remote_url(repo, bad_url)
         with pytest.raises(ConfigError):
             ls_remote_head(bad_url, "main")
+
+
+def _write_executable(path: Path, script: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable}\n{script}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _wait_process_gone(pid: int, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_stream_blobs_batch_large_stderr_does_not_deadlock_and_redacts_on_error(
+    tmp_path: Path,
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stream_blobs_batch must drain >128 KiB stderr without hanging and redact URLs on failure."""
+    repo = find_repo(tmp_git_repo)
+    payload = b"blob content under heavy stderr\n"
+    oid = hash_object_write(repo, payload)
+
+    mock_bin = tmp_path / "bin"
+    _write_executable(
+        mock_bin / "git",
+        f"""
+import os, sys
+
+if sys.argv[1:3] != ["cat-file", "--batch"]:
+    sys.exit(2)
+
+# Emit >128 KiB to stderr (with a credential URL prefix) before responding on stdout.
+sys.stderr.buffer.write(
+    b"warning: https://alice:topsecret@example.com/repo.git\\n" + b"G" * (256 * 1024)
+)
+sys.stderr.buffer.flush()
+
+payload = {payload!r}
+for raw_line in sys.stdin.buffer:
+    req_oid = raw_line.strip()
+    if not req_oid:
+        continue
+    sys.stdout.buffer.write(req_oid + b" blob " + str(len(payload)).encode("ascii") + b"\\n")
+    sys.stdout.buffer.write(payload + b"\\n")
+    sys.stdout.buffer.flush()
+
+if os.environ.get("MOCK_GIT_FAIL") == "1":
+    sys.exit(1)
+""",
+    )
+
+    monkeypatch.setenv("PATH", f"{mock_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    seen: list[tuple[int, str, bytes]] = []
+
+    def _on_blob(idx: int, blob_oid: str, size: int, stream) -> None:
+        seen.append((idx, blob_oid, stream.read(size)))
+
+    start = time.monotonic()
+    stream_blobs_batch(repo, [oid], _on_blob)
+    assert time.monotonic() - start < 5.0
+    assert seen == [(0, oid, payload)]
+
+    # Non-zero exit must surface redacted, bounded stderr.
+    monkeypatch.setenv("MOCK_GIT_FAIL", "1")
+    with pytest.raises(FossilsError, match=r"git cat-file --batch failed \(exit 1\):") as exc_info:
+        stream_blobs_batch(repo, [oid], lambda _i, _o, size, stream: stream.read(size))
+    msg = str(exc_info.value)
+    assert "https://***@example.com/repo.git" in msg
+    assert "alice:topsecret" not in msg
+    assert len(msg.encode("utf-8")) <= DEFAULT_MAX_STDERR_BYTES + 256
+
+
+def test_stream_blobs_batch_cooperative_cancel_kills_stalled_git(
+    tmp_path: Path,
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Triggering CancelToken must kill a stalled git cat-file --batch and unblock promptly."""
+    repo = find_repo(tmp_git_repo)
+    oid = hash_object_write(repo, b"data")
+    git_pid_file = tmp_path / "stalled_git.pid"
+
+    mock_bin = tmp_path / "bin"
+    _write_executable(
+        mock_bin / "git",
+        f"""
+import os, sys, time
+from pathlib import Path
+
+if sys.argv[1:3] == ["cat-file", "--batch"]:
+    Path({str(git_pid_file)!r}).write_text(str(os.getpid()), encoding="ascii")
+    time.sleep(60)
+sys.exit(2)
+""",
+    )
+    monkeypatch.setenv("PATH", f"{mock_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    cancel = CancelToken()
+
+    def _cancel_once_started() -> None:
+        deadline = time.monotonic() + 2.0
+        while not git_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        cancel.cancel()
+
+    canceller = threading.Thread(target=_cancel_once_started, daemon=True)
+    canceller.start()
+
+    start = time.monotonic()
+    with pytest.raises(FossilsError, match="cancelled"):
+        stream_blobs_batch(
+            repo,
+            [oid],
+            lambda _i, _o, size, stream: stream.read(size),
+            cancel=cancel,
+        )
+    elapsed = time.monotonic() - start
+    canceller.join(timeout=2.0)
+
+    assert elapsed < 1.5
+    assert git_pid_file.exists()
+    git_pid = int(git_pid_file.read_text(encoding="ascii").strip())
+    assert _wait_process_gone(git_pid), f"stalled git process {git_pid} still alive"
+
+
+def test_streaming_subprocess_bounds_stderr_memory() -> None:
+    """StreamingSubprocess must drain excess stderr to EOF while capping retained bytes."""
+    cmd = [
+        sys.executable,
+        "-c",
+        "import sys; sys.stderr.buffer.write(b'X' * (256 * 1024)); sys.stderr.buffer.flush()",
+    ]
+    with StreamingSubprocess(cmd, max_stderr_bytes=1024) as runner:
+        runner.stdin.close()
+        assert runner.stdout.read() == b""
+        rc = runner.wait()
+        assert rc == 0
+        assert len(runner.stderr_bytes()) == 1024
+        assert runner.stderr_truncated is True

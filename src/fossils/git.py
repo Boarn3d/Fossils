@@ -11,9 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from fossils.subproc import CancelToken, StreamingSubprocess
+
 _CHUNK_SIZE = 65536
 _OID_RE = re.compile(r"\A(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
-_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/]*@")
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*+://)[^\s/]*@")
 _ISOLATED_GIT_ENV_KEYS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -452,33 +454,38 @@ def stream_blobs_batch(
     repo: Repo,
     oids: Sequence[str],
     on_blob: Callable[[int, str, int, BinaryIO], None],
+    *,
+    cancel: CancelToken | None = None,
 ) -> None:
     """Single-process `git cat-file --batch` reader shared by hashing, export, proof read & age."""
     if not oids:
         return
     for oid in oids:
         _validate_oid(oid, "blob")
+    if cancel is not None and cancel.cancelled:
+        raise FossilsError("git cat-file --batch cancelled")
 
     try:
-        proc = subprocess.Popen(
+        runner = StreamingSubprocess(
             ["git", "cat-file", "--batch"],
             cwd=repo.toplevel,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
             env=_git_env(None),
+            cancel=cancel,
         )
     except FileNotFoundError as exc:
         raise FossilsError("git executable not found in PATH") from exc
 
-    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-    try:
+    with runner:
         for idx, oid in enumerate(oids):
-            proc.stdin.write(oid.encode("ascii") + b"\n")
-            proc.stdin.flush()
+            if cancel is not None and cancel.cancelled:
+                raise FossilsError("git cat-file --batch cancelled")
+            runner.stdin.write(oid.encode("ascii") + b"\n")
+            runner.stdin.flush()
 
-            header = proc.stdout.readline()
+            header = runner.stdout.readline()
             if not header:
+                if cancel is not None and cancel.cancelled:
+                    raise FossilsError("git cat-file --batch cancelled")
                 raise FossilsError(f"unexpected EOF from git cat-file --batch for {oid}")
             parts = header.rstrip(b"\r\n").split(b" ")
             if len(parts) < 2 or parts[1] == b"missing":
@@ -486,28 +493,19 @@ def stream_blobs_batch(
             if len(parts) != 3 or parts[1] != b"blob":
                 raise FossilsError(f"expected blob object for {oid}, got header: {header!r}")
 
-            on_blob(idx, oid, int(parts[2]), proc.stdout)
+            on_blob(idx, oid, int(parts[2]), runner.stdout)
 
-            trailing = proc.stdout.read(1)
+            trailing = runner.stdout.read(1)
             if trailing != b"\n":
+                if cancel is not None and cancel.cancelled:
+                    raise FossilsError("git cat-file --batch cancelled")
                 raise FossilsError(f"malformed trailing delimiter after blob {oid}: {trailing!r}")
 
-        proc.stdin.close()
-        stderr_bytes = proc.stderr.read()
-        rc = proc.wait()
+        runner.stdin.close()
+        rc = runner.wait()
         if rc != 0:
-            stderr = redact_url(stderr_bytes.decode("utf-8", errors="replace").strip())
+            stderr = redact_url(runner.stderr_text())
             raise FossilsError(f"git cat-file --batch failed (exit {rc}): {stderr}")
-    except BaseException:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        raise
-    finally:
-        if not proc.stdin.closed:
-            proc.stdin.close()
-        proc.stdout.close()
-        proc.stderr.close()
 
 
 def read_blobs_batch(
