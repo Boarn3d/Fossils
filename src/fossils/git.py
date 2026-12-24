@@ -358,11 +358,13 @@ class Repo:
         proc = self._git(
             [
                 "log",
-                "-m",
+                "--diff-merges=separate",
                 "-t",
                 "--raw",
                 "--no-renames",
                 "--no-abbrev",
+                "--no-relative",
+                "--ignore-submodules=none",
                 "--diff-filter=a",
                 "-z",
                 "--format=tformat:",

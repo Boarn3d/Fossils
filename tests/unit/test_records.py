@@ -1147,6 +1147,13 @@ def test_validate_records_history_rejects_gset_violations(
         with pytest.raises(VerificationError, match="G-Set violation"):
             validate_records_history(repo, bad_merge)
 
+    # Host log.diffMerges config must not hide parent-2 drops in merge commits.
+    for diff_merges in ("first-parent", "off", "combined"):
+        git(repo.toplevel, "config", "log.diffMerges", diff_merges)
+        with pytest.raises(VerificationError, match="G-Set violation"):
+            validate_records_history(repo, merge_drop_p2)
+    git(repo.toplevel, "config", "--unset", "log.diffMerges")
+
     # 3. Added or mutated file inside an existing snapshot subtree.
     extra_blob = repo.hash_object_write(b"tampered\n")
     snap_entries = repo.ls_tree(rmap.snapshots[h1])
