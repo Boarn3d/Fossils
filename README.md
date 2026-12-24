@@ -150,7 +150,7 @@ For multi-device signing keys, append extra fingerprints to `[keys].trusted_fing
 ```sh
 pip install -e ".[dev]"
 ruff check src tests
-pytest -m "not live_ots"
+pytest
 ```
 
 ## License
