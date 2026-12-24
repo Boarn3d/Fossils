@@ -69,8 +69,8 @@ class RecordsMap:
     proofs: dict[str, dict[str, str]]
 
 
-def validate_digest_h1(data: bytes) -> tuple[bytes, str]:
-    """Validate 48-byte `digest.h1` wire format and return `(raw_32_bytes, H_hex)`."""
+def validate_digest_h1(data: bytes) -> str:
+    """Validate 48-byte `digest.h1` wire format and return lowercase hex digest `H`."""
     if not _DIGEST_H1_RE.fullmatch(data):
         raise VerificationError("invalid digest.h1 format")
     b64_part = data[3:-1]
@@ -80,7 +80,7 @@ def validate_digest_h1(data: bytes) -> tuple[bytes, str]:
         raise VerificationError("invalid digest.h1 base64 encoding") from exc
     if len(raw) != 32 or base64.b64encode(raw) != b64_part:
         raise VerificationError("invalid digest.h1 decoded length or non-canonical base64")
-    return raw, raw.hex()
+    return raw.hex()
 
 
 def _frame(data: bytes) -> bytes:
@@ -99,22 +99,22 @@ def compute_proof_id(materials: ProofMaterials) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def parse_version_selector(repo: Repo, selector: str) -> tuple[str | None, str]:
-    """Resolve `h1:<base64>` or a Git commit ref into `(commit_oid, H)`."""
+def parse_version_selector(repo: Repo, selector: str) -> str:
+    """Resolve `h1:<base64>` or a Git commit ref into lowercase hex digest `H`."""
     if not selector:
         raise ConfigError("empty version selector")
 
     if selector.startswith("h1:"):
         try:
-            _, h_hex = validate_digest_h1(selector.encode("ascii") + b"\n")
+            h_hex = validate_digest_h1(selector.encode("ascii") + b"\n")
         except (UnicodeEncodeError, VerificationError) as exc:
             raise ConfigError(f"invalid h1 version selector: {selector!r}") from exc
-        return None, h_hex
+        return h_hex
 
     commit_oid = resolve_commit(repo, selector)
     if commit_oid is None:
         raise ConfigError(f"cannot resolve Git commit for version selector: {selector!r}")
-    return commit_oid, digest_hex(hash_tree(repo, commit_oid))
+    return digest_hex(hash_tree(repo, commit_oid))
 
 
 def _normalize_tree_recursive(repo: Repo, tree_oid: str, empty_oid: str) -> str:
@@ -167,7 +167,7 @@ def verify_proof_materials(
     strict_ots: bool,
 ) -> tuple[str, str, int]:
     """Verify digest, public key format/trust, OpenSSH signature, and OTS attestation."""
-    _, h_hex = validate_digest_h1(materials.digest_h1)
+    h_hex = validate_digest_h1(materials.digest_h1)
     if materials.author_pub != normalize_public_key(materials.author_pub):
         raise VerificationError("author.pub must be strictly normalized without comments")
 

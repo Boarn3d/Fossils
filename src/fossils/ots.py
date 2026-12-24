@@ -38,7 +38,7 @@ class OtsBackend(Protocol):
 
     def stamp(self, signed_bytes: bytes) -> bytes: ...
 
-    def upgrade(self, ots_bytes: bytes) -> tuple[bytes, bool]: ...
+    def upgrade(self, ots_bytes: bytes) -> bytes: ...
 
     def verify_strict(self, signed_bytes: bytes, ots_bytes: bytes) -> OtsResult: ...
 
@@ -138,7 +138,7 @@ class CliOtsBackend:
                 raise FossilsError("ots stamp did not create signed.ots")
             return ots_path.read_bytes()
 
-    def upgrade(self, ots_bytes: bytes) -> tuple[bytes, bool]:
+    def upgrade(self, ots_bytes: bytes) -> bytes:
         with tempfile.TemporaryDirectory(prefix="fossils-ots-upgrade-") as tmpdir:
             tmp_path = Path(tmpdir)
             copy_path = tmp_path / "copy.ots"
@@ -147,8 +147,7 @@ class CliOtsBackend:
             if proc.returncode != 0:
                 stderr = proc.stderr.decode("utf-8", errors="replace").strip()
                 raise FossilsError(f"ots upgrade failed (exit {proc.returncode}): {stderr}")
-            upgraded = copy_path.read_bytes()
-            return upgraded, upgraded != ots_bytes
+            return copy_path.read_bytes()
 
     def verify_strict(self, signed_bytes: bytes, ots_bytes: bytes) -> OtsResult:
         if not ots_bytes:

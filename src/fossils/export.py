@@ -89,7 +89,7 @@ def export_proof(
     if records_oid is None:
         raise VerificationError("no formal records found in refs/fossils/records")
 
-    _, h_hex = parse_version_selector(repo, version)
+    h_hex = parse_version_selector(repo, version)
     snap_oid = resolve_ref(repo, f"{records_oid}:snapshots/h1/{h_hex}")
     h_proof_oid = resolve_ref(repo, f"{records_oid}:proofs/h1/{h_hex}")
     if snap_oid is None or h_proof_oid is None:
