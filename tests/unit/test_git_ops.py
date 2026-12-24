@@ -258,6 +258,8 @@ def test_repo_factories_open_bare_and_temporary_lifecycle(
         assert type(temp_repo) is Repo
         temp_path = temp_repo.toplevel
         assert temp_path.is_dir()
+        assert git(temp_path, "config", "--local", "gc.auto") == "0"
+        assert git(temp_path, "config", "--local", "maintenance.auto") == "false"
         oid = temp_repo.hash_object_write(b"ephemeral")
         assert temp_repo.objects_exist([oid]) is True
     assert temp_path is not None and not temp_path.exists()

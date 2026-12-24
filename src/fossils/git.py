@@ -28,6 +28,7 @@ _ISOLATED_GIT_ENV_KEYS = (
     "GIT_NAMESPACE",
 )
 _PUSH_CONFLICT_TOKENS = ("rejected", "non-fast-forward", "fetch first", "stale info")
+_NO_AUTO_MAINTENANCE_ARGS = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
 
 
 class FossilsError(Exception):
@@ -253,6 +254,7 @@ class Repo:
             yield cls.open_bare(
                 Path(tmpdir) / "repo.git",
                 object_format=object_format,
+                git_config={"gc.auto": "0", "maintenance.auto": "false"},
                 rebuild=True,
             )
 
@@ -581,7 +583,15 @@ class Repo:
     ) -> bool:
         """Fetch a single refspec from `remote_url` without importing tags."""
         _validate_remote_url(remote_url)
-        args = ["fetch", f"--depth={depth}", "--no-tags", "--", remote_url, refspec]
+        args = [
+            *_NO_AUTO_MAINTENANCE_ARGS,
+            "fetch",
+            f"--depth={depth}",
+            "--no-tags",
+            "--",
+            remote_url,
+            refspec,
+        ]
         proc = self._git(args, check=check)
         return proc.returncode == 0
 
@@ -663,7 +673,16 @@ class Repo:
     def bundle_fetch(self, bundle_path: Path, refspecs: Sequence[str]) -> None:
         """Fetch selected refspecs from a Git bundle without importing tags."""
         if refspecs:
-            self._git(["fetch", "--no-tags", "--", str(bundle_path.resolve()), *refspecs])
+            self._git(
+                [
+                    *_NO_AUTO_MAINTENANCE_ARGS,
+                    "fetch",
+                    "--no-tags",
+                    "--",
+                    str(bundle_path.resolve()),
+                    *refspecs,
+                ]
+            )
 
     def prune_now(self) -> None:
         """Best-effort immediate prune of unreachable loose objects (for rebuildable caches)."""
