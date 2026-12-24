@@ -24,9 +24,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
-markers = [
-    "live_ots: tests hitting live OTS calendars",
-]
 
 [tool.ruff]
 target-version = "py312"

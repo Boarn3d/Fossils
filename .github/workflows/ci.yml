@@ -64,7 +64,7 @@ jobs:
         run: pip install -e ".[dev]" opentimestamps-client
 
       - name: Run unit, guardrail, and integration tests (offline)
-        run: pytest -v -m "not live_ots"
+        run: pytest -v
 
       - name: Run CLI smoke check
         run: |
