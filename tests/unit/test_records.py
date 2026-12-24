@@ -611,3 +611,134 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     )
     with pytest.raises(VerificationError, match="too deep"):
         normalize_snapshot_tree(repo, c1)
+
+
+def test_untrusted_key_error_and_select_earliest_proof_trust_filtering(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    from fossils.git import UntrustedKeyError
+    from fossils.records import select_earliest_proof, verify_proof_materials, write_proof_tree
+
+    c1 = _commit_files(tmp_git_repo, {"doc.md": b"key rotation\n"})
+    repo = find_repo(tmp_git_repo)
+    backend = FakeOtsBackend(confirmed=True)
+
+    key_a = ssh_ed25519_key
+    key_b = tmp_path / "key_b_ed25519"
+    key_c = tmp_path / "key_c_ed25519"
+    for key_path in (key_b, key_c):
+        subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-q"],
+            check=True,
+            capture_output=True,
+        )
+
+    fp_a = public_key_fingerprint(derive_public_key(key_a))
+    fp_b = public_key_fingerprint(derive_public_key(key_b))
+    fp_c = public_key_fingerprint(derive_public_key(key_c))
+
+    mat_a = _make_materials(tmp_git_repo, c1, key_a, block_height=800001)
+    mat_b = _make_materials(tmp_git_repo, c1, key_b, block_height=800010)
+
+    # verify_proof_materials raises typed UntrustedKeyError with .fingerprint set.
+    with pytest.raises(UntrustedKeyError) as exc_info:
+        verify_proof_materials(
+            mat_a,
+            trusted_fps=frozenset({fp_b}),
+            ots_backend=backend,
+            strict_ots=True,
+        )
+    assert isinstance(exc_info.value, VerificationError)
+    assert exc_info.value.exit_code == 3
+    assert exc_info.value.fingerprint == fp_a
+
+    # Admit both proofs into refs/fossils/records.
+    h_hex, pid_a, _ = admit_proof_for_test(
+        repo, commit_oid=c1, materials=mat_a, trusted_fps=frozenset({fp_a}), ots_backend=backend
+    )
+    _, pid_b, _ = admit_proof_for_test(
+        repo, commit_oid=c1, materials=mat_b, trusted_fps=frozenset({fp_b}), ots_backend=backend
+    )
+    records_oid = resolve_ref(repo, RECORDS_REF)
+    assert records_oid is not None
+    pid_map = load_records_map(repo, records_oid).proofs[h_hex]
+
+    # Removing key_a while keeping key_b skips key_a's earlier proof and selects key_b.
+    chosen_pid, chosen_mat, chosen_height = select_earliest_proof(
+        repo,
+        pid_map,
+        h_hex,
+        trusted_fps=frozenset({fp_b}),
+        ots_backend=backend,
+        strict_ots=True,
+    )
+    assert chosen_pid == pid_b
+    assert chosen_mat == mat_b
+    assert chosen_height == 800010
+
+    # When zero proofs match trusted_fps, raise VerificationError listing untrusted fingerprints.
+    with pytest.raises(VerificationError) as exc_none:
+        select_earliest_proof(
+            repo,
+            pid_map,
+            h_hex,
+            trusted_fps=frozenset({fp_c}),
+            ots_backend=backend,
+            strict_ots=True,
+        )
+    assert fp_a in str(exc_none.value)
+    assert fp_b in str(exc_none.value)
+
+    # Corrupted signature on a trusted proof still raises VerificationError.
+    mid = len(mat_b.work_sig) // 2
+    bad_sig_mat = ProofMaterials(
+        digest_h1=mat_b.digest_h1,
+        author_pub=mat_b.author_pub,
+        work_sig=mat_b.work_sig[:mid]
+        + bytes([mat_b.work_sig[mid] ^ 0x01])
+        + mat_b.work_sig[mid + 1 :],
+        signed_ots=mat_b.signed_ots,
+    )
+    bad_sig_pid = compute_proof_id(bad_sig_mat)
+    bad_sig_tree = write_proof_tree(repo, bad_sig_mat)
+    with pytest.raises(VerificationError):
+        select_earliest_proof(
+            repo,
+            {pid_a: pid_map[pid_a], bad_sig_pid: bad_sig_tree},
+            h_hex,
+            trusted_fps=frozenset({fp_b}),
+            ots_backend=backend,
+            strict_ots=True,
+        )
+
+    # Non-normalized author.pub on an untrusted proof raises VerificationError (never skipped).
+    unnorm_mat = ProofMaterials(
+        digest_h1=mat_a.digest_h1,
+        author_pub=mat_a.author_pub.rstrip(b"\n") + b" comment\n",
+        work_sig=mat_a.work_sig,
+        signed_ots=mat_a.signed_ots,
+    )
+    unnorm_pid = compute_proof_id(unnorm_mat)
+    unnorm_tree = write_proof_tree(repo, unnorm_mat)
+    with pytest.raises(VerificationError, match="strictly normalized"):
+        select_earliest_proof(
+            repo,
+            {unnorm_pid: unnorm_tree, pid_b: pid_map[pid_b]},
+            h_hex,
+            trusted_fps=frozenset({fp_b}),
+            ots_backend=backend,
+            strict_ots=True,
+        )
+
+    # Mismatched proof-id directory name on an untrusted proof raises VerificationError.
+    with pytest.raises(VerificationError, match="proof-id"):
+        select_earliest_proof(
+            repo,
+            {"0" * 64: pid_map[pid_a], pid_b: pid_map[pid_b]},
+            h_hex,
+            trusted_fps=frozenset({fp_b}),
+            ots_backend=backend,
+            strict_ots=True,
+        )

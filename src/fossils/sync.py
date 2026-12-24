@@ -590,23 +590,28 @@ def _merge_pulled_records(
         update_refs_atomic(repo, [(RECORDS_REF, remote_records, None)])
         return "initialized", (), None
 
-    has_new_proofs = any(
-        pid not in (local_rmap.proofs.get(h, {}) if local_rmap is not None else {})
+    new_proof_keys = {
+        (h, pid)
         for h, pid_map in remote_rmap.proofs.items()
         for pid in pid_map
-    )
+        if pid not in (local_rmap.proofs.get(h, {}) if local_rmap is not None else {})
+    }
 
     trusted_fps: frozenset[str] = frozenset()
-    if has_new_proofs:
+    if new_proof_keys:
         try:
             trusted_fps = trusted_fingerprint_set(repo, config)
         except (ConfigError, VerificationError, FossilsError) as exc:
             return "deferred", (), str(exc)
-        if not trusted_fps:
-            try:
-                return "untrusted_pending", collect_records_fingerprints(repo, remote_records), None
-            except (VerificationError, FossilsError) as exc:
-                return "deferred", (), str(exc)
+        try:
+            new_fps = collect_records_fingerprints(
+                repo, remote_records, only_keys=new_proof_keys
+            )
+        except (VerificationError, FossilsError) as exc:
+            return "deferred", (), str(exc)
+        untrusted_fps = tuple(fp for fp in new_fps if fp not in trusted_fps)
+        if untrusted_fps:
+            return "untrusted_pending", untrusted_fps, None
 
     try:
         if local_records is None:

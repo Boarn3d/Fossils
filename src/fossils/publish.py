@@ -14,6 +14,7 @@ from fossils.git import (
     FossilsError,
     Repo,
     TreeEntry,
+    UntrustedKeyError,
     VerificationError,
     commit_tree,
     detect_remote_object_format,
@@ -58,6 +59,8 @@ class PublishResult:
     published_paths: tuple[str, ...]
     nothing_to_publish: bool = False
     remote_display: str = ""
+    skipped_untrusted_count: int = 0
+    skipped_untrusted_fingerprints: tuple[str, ...] = ()
 
 
 def _strip_git_suffix(path: str) -> str:
@@ -161,7 +164,7 @@ def _select_and_verify_proofs(
     publish_all: bool,
     trusted_fps: frozenset[str],
     backend: OtsBackend,
-) -> dict[tuple[str, str], ProofMaterials]:
+) -> tuple[dict[tuple[str, str], ProofMaterials], int, tuple[str, ...]]:
     """Read ONLY `proofs/` from `records_oid` (never touching `snapshots/`) and strictly verify."""
     if publish_all:
         proofs_tree = resolve_ref(repo, f"{records_oid}:proofs")
@@ -171,19 +174,33 @@ def _select_and_verify_proofs(
         if not all_proofs:
             raise VerificationError("no formal proofs found in refs/fossils/records")
         selected: dict[tuple[str, str], ProofMaterials] = {}
+        skipped_count = 0
+        skipped_fps: list[str] = []
         for h_hex, pid_map in sorted(all_proofs.items()):
             for pid, ptree_oid in sorted(pid_map.items()):
-                materials, _ = verify_proof_tree_entry(
-                    repo,
-                    ptree_oid,
-                    h_hex,
-                    pid,
-                    trusted_fps=trusted_fps,
-                    ots_backend=backend,
-                    strict_ots=True,
-                )
+                try:
+                    materials, _ = verify_proof_tree_entry(
+                        repo,
+                        ptree_oid,
+                        h_hex,
+                        pid,
+                        trusted_fps=trusted_fps,
+                        ots_backend=backend,
+                        strict_ots=True,
+                    )
+                except UntrustedKeyError as exc:
+                    skipped_count += 1
+                    if exc.fingerprint not in skipped_fps:
+                        skipped_fps.append(exc.fingerprint)
+                    continue
                 selected[(h_hex, pid)] = materials
-        return selected
+        if not selected:
+            fps_str = ", ".join(skipped_fps)
+            raise VerificationError(
+                "no trusted formal proofs found in refs/fossils/records; "
+                f"found untrusted author fingerprint(s): {fps_str}"
+            )
+        return selected, skipped_count, tuple(skipped_fps)
 
     assert version is not None
     _, h_hex = parse_version_selector(repo, version)
@@ -200,7 +217,7 @@ def _select_and_verify_proofs(
         ots_backend=backend,
         strict_ots=True,
     )
-    return {(h_hex, chosen_pid): chosen_materials}
+    return {(h_hex, chosen_pid): chosen_materials}, 0, ()
 
 
 def _parse_public_tip(
@@ -300,7 +317,7 @@ def publish_proofs(
         raise VerificationError("no formal records found in refs/fossils/records")
 
     backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(config.ots_bin)
-    selected = _select_and_verify_proofs(
+    selected, skipped_count, skipped_fps = _select_and_verify_proofs(
         repo,
         records_oid,
         version=version,
@@ -362,6 +379,8 @@ def publish_proofs(
                 published_paths=(),
                 nothing_to_publish=True,
                 remote_display=remote_display,
+                skipped_untrusted_count=skipped_count,
+                skipped_untrusted_fingerprints=skipped_fps,
             )
 
         parents = [remote_head] if remote_head is not None else []
@@ -379,6 +398,8 @@ def publish_proofs(
                 published_paths=tuple(newly_added),
                 nothing_to_publish=False,
                 remote_display=remote_display,
+                skipped_untrusted_count=skipped_count,
+                skipped_untrusted_fingerprints=skipped_fps,
             )
 
         stderr = redact_url(push_proc.stderr.decode("utf-8", errors="replace").strip())

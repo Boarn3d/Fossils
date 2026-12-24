@@ -642,3 +642,115 @@ def test_switching_remote_branch_and_sha256_remote_and_git_dir_hook_isolation(
     repo_b = find_repo(dev_b)
     epull(repo_b, load_config(repo_b), remote=str(sha256_bare))
     assert (dev_b / "book.md").read_bytes() == b"main-v1\n"
+
+
+def test_epull_multi_device_with_local_signing_key_reports_untrusted_peer_only(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Device B with its own signingKey still gets untrusted_pending + CLI guidance for peer A."""
+    import subprocess
+
+    recipient, identity = age_keypair
+    backend = FakeOtsBackend(block_height=830000, confirmed=True)
+
+    key_a = ssh_ed25519_key
+    key_b = tmp_path / "device_b_ed25519"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_b), "-q"],
+        check=True,
+        capture_output=True,
+    )
+    fp_a = public_key_fingerprint(derive_public_key(key_a))
+    fp_b = public_key_fingerprint(derive_public_key(key_b))
+    assert fp_a != fp_b
+
+    # Device A stamps with key_a and pushes.
+    dev_a = _init_device(tmp_path / "dev_a")
+    _git(dev_a, "config", "--local", "fossils.remote", str(bare_git_repo))
+    _git(dev_a, "config", "--local", "fossils.ageRecipient", recipient)
+    _git(dev_a, "config", "--local", "fossils.ageIdentity", str(identity))
+    _git(dev_a, "config", "--local", "fossils.signingKey", str(key_a))
+    c1 = _commit_file(dev_a, "manuscript.md", b"chapter 1 from A\n", "c1")
+    h1, _pid1 = _admit_commit(dev_a, c1, key_a, backend, block_height=830001)
+    epush(find_repo(dev_a), load_config(find_repo(dev_a)))
+
+    # Device B already has its own fossils.signingKey = key_b (trusted_fps is non-empty!).
+    dev_b = _init_device(tmp_path / "dev_b")
+    _git(dev_b, "config", "--local", "fossils.remote", str(bare_git_repo))
+    _git(dev_b, "config", "--local", "fossils.ageRecipient", recipient)
+    _git(dev_b, "config", "--local", "fossils.ageIdentity", str(identity))
+    _git(dev_b, "config", "--local", "fossils.signingKey", str(key_b))
+    repo_b = find_repo(dev_b)
+
+    res = epull(repo_b, load_config(repo_b), ots_backend=backend)
+    assert res.work_status == "checked_out"
+    assert res.records_status == "untrusted_pending"
+    assert res.untrusted_fingerprints == (fp_a,)
+    assert res.deferred_reason is None
+    assert resolve_ref(repo_b, RECORDS_REF) is None
+    assert (dev_b / "manuscript.md").read_bytes() == b"chapter 1 from A\n"
+
+    # CLI `fossils epull` prints the exact peer fingerprint and trustedFingerprint command.
+    monkeypatch.chdir(dev_b)
+    assert main(["epull"]) == 0
+    cli_out = capsys.readouterr().out
+    assert "records: untrusted_pending" in cli_out
+    assert fp_a in cli_out
+    assert fp_b not in cli_out
+    assert "git config --local --add fossils.trustedFingerprint" in cli_out
+
+    # After trusting fp_a, re-running epull merges formal records cleanly.
+    _git(dev_b, "config", "--local", "--add", "fossils.trustedFingerprint", fp_a)
+    res_ok = epull(repo_b, load_config(repo_b), ots_backend=backend)
+    assert res_ok.skipped_download is True
+    assert res_ok.records_status == "initialized"
+    assert res_ok.untrusted_fingerprints == ()
+    b_records = resolve_ref(repo_b, RECORDS_REF)
+    assert b_records is not None
+    assert h1 in load_records_map(repo_b, b_records).proofs
+
+    # Corrupted signature on a trusted proof still returns deferred (never merges).
+    c2 = _commit_file(dev_a, "manuscript.md", b"chapter 2\n", "c2")
+    repo_a = find_repo(dev_a)
+    d2 = format_h1(hash_tree(repo_a, c2))
+    pub_a = derive_public_key(key_a)
+    sig2 = sign_digest(d2, key_a)
+    mid = len(sig2) // 2
+    bad_sig2 = sig2[:mid] + bytes([sig2[mid] ^ 0x01]) + sig2[mid + 1 :]
+    ots2 = make_fake_ots_proof(d2 + bad_sig2, block_height=830002)
+    bad_mat = ProofMaterials(d2, pub_a, bad_sig2, ots2)
+    from fossils.dirhash import digest_hex
+    from fossils.records import (
+        RecordsMap,
+        _build_records_tree,
+        _merge_rmaps,
+        compute_proof_id,
+        normalize_snapshot_tree,
+        write_proof_tree,
+    )
+
+    h2 = digest_hex(hash_tree(repo_a, c2))
+    bad_pid = compute_proof_id(bad_mat)
+    old_a_rec = resolve_ref(repo_a, RECORDS_REF)
+    assert old_a_rec is not None
+    merged_bad, _ = _merge_rmaps(
+        load_records_map(repo_a, old_a_rec),
+        RecordsMap(
+            snapshots={h2: normalize_snapshot_tree(repo_a, c2)},
+            proofs={h2: {bad_pid: write_proof_tree(repo_a, bad_mat)}},
+        ),
+    )
+    bad_commit = commit_tree(repo_a, _build_records_tree(repo_a, merged_bad), [old_a_rec], "bad sig")
+    update_refs_atomic(repo_a, [(RECORDS_REF, bad_commit, old_a_rec)])
+    epush(repo_a, load_config(repo_a))
+
+    res_bad = epull(repo_b, load_config(repo_b), ots_backend=backend)
+    assert res_bad.records_status == "deferred"
+    assert res_bad.untrusted_fingerprints == ()
+    assert res_bad.deferred_reason is not None
+    assert resolve_ref(repo_b, RECORDS_REF) == b_records

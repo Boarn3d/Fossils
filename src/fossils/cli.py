@@ -207,12 +207,17 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     )
     display_target = result.remote_display or result.remote_url
     if result.nothing_to_publish:
-        print(f"up to date: {display_target} ({result.branch} @ {result.commit_oid[:12]})")
-        return 0
-    lines = [f"published to {display_target} ({result.branch} @ {result.commit_oid[:12]}):"]
-    lines.extend(f"  - {path}" for path in result.published_paths)
-    if not result.published_paths:
-        lines.append("  (templates updated)")
+        lines = [f"up to date: {display_target} ({result.branch} @ {result.commit_oid[:12]})"]
+    else:
+        lines = [f"published to {display_target} ({result.branch} @ {result.commit_oid[:12]}):"]
+        lines.extend(f"  - {path}" for path in result.published_paths)
+        if not result.published_paths:
+            lines.append("  (templates updated)")
+    if result.skipped_untrusted_count:
+        fps_str = ", ".join(result.skipped_untrusted_fingerprints)
+        lines.append(
+            f"notice: skipped {result.skipped_untrusted_count} untrusted proof(s) ({fps_str})."
+        )
     print("\n".join(lines))
     return 0
 

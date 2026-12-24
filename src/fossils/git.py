@@ -43,6 +43,18 @@ class VerificationError(FossilsError):
     exit_code: int = 3
 
 
+class UntrustedKeyError(VerificationError):
+    """Proof signed by a valid key whose fingerprint is not in the local trust set."""
+
+    def __init__(self, fingerprint: str, message: str | None = None) -> None:
+        self.fingerprint = fingerprint
+        super().__init__(
+            message
+            if message is not None
+            else f"untrusted author public key fingerprint: {fingerprint}"
+        )
+
+
 class ConflictError(FossilsError):
     """Divergence, concurrent ref/remote update, or dirty worktree conflict."""
 

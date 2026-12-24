@@ -14,6 +14,7 @@ from fossils.git import (
     ConflictError,
     Repo,
     TreeEntry,
+    UntrustedKeyError,
     VerificationError,
     commit_tree,
     empty_tree_oid,
@@ -174,7 +175,7 @@ def verify_proof_materials(
     if trusted_fps is not None:
         fp = public_key_fingerprint(materials.author_pub)
         if fp not in trusted_fps:
-            raise VerificationError(f"untrusted author public key fingerprint: {fp}")
+            raise UntrustedKeyError(fp)
 
     verify_signature(materials.digest_h1, materials.author_pub, materials.work_sig)
 
@@ -409,25 +410,47 @@ def write_proof_tree(repo: Repo, materials: ProofMaterials) -> str:
     return mktree(repo, entries)
 
 
-def collect_records_fingerprints(repo: Repo, treeish: str) -> tuple[str, ...]:
+def collect_records_fingerprints(
+    repo: Repo,
+    treeish: str,
+    *,
+    only_keys: set[tuple[str, str]] | None = None,
+) -> tuple[str, ...]:
     """Collect deduplicated author public key fingerprints present in a records tree (batched)."""
+    if only_keys is not None and not only_keys:
+        return ()
     proofs_oid = resolve_ref(repo, f"{treeish}:proofs")
     if proofs_oid is None:
+        if only_keys:
+            raise VerificationError("missing proofs/ tree in records")
         return ()
-    pub_oids = [
-        entry.oid
-        for entry in ls_tree_recursive(repo, proofs_oid)
-        if entry.mode == "100644"
-        and entry.obj_type == "blob"
-        and entry.path.endswith(b"/author.pub")
-    ]
+    pub_oids: list[str] = []
+    for entry in ls_tree_recursive(repo, proofs_oid):
+        if entry.mode != "100644" or entry.obj_type != "blob":
+            continue
+        parts = entry.path.split(b"/")
+        if len(parts) != 4 or parts[0] != b"h1" or parts[3] != b"author.pub":
+            continue
+        if only_keys is not None:
+            try:
+                key = (parts[1].decode("ascii"), parts[2].decode("ascii"))
+            except UnicodeDecodeError as exc:
+                raise VerificationError(f"non-ASCII proof path under proofs/: {entry.path!r}") from exc
+            if key not in only_keys:
+                continue
+        pub_oids.append(entry.oid)
+    if only_keys is not None and len(pub_oids) != len(only_keys):
+        raise VerificationError("missing author.pub in one or more proof directories")
     if not pub_oids:
         return ()
     cap = PROOF_MAX_SIZES["author.pub"]
     blobs = read_blobs_batch(repo, pub_oids, max_sizes={oid: cap for oid in pub_oids})
     fps: list[str] = []
     for oid in pub_oids:
-        fp = public_key_fingerprint(blobs[oid])
+        raw_pub = blobs[oid]
+        if raw_pub != normalize_public_key(raw_pub):
+            raise VerificationError("author.pub must be strictly normalized without comments")
+        fp = public_key_fingerprint(raw_pub)
         if fp not in fps:
             fps.append(fp)
     return tuple(fps)
@@ -445,20 +468,22 @@ def verify_proof_tree_entry(
 ) -> tuple[ProofMaterials, int]:
     """Read, verify, and check path-key integrity for a single proof tree entry."""
     materials = read_proof_tree(repo, proof_tree_oid)
-    verified_h, computed_pid, block_height = verify_proof_materials(
+    _, verified_h = validate_digest_h1(materials.digest_h1)
+    if verified_h != expected_h:
+        raise VerificationError(
+            f"proof digest {verified_h} does not match directory key {expected_h}"
+        )
+    computed_pid = compute_proof_id(materials)
+    if computed_pid != expected_pid:
+        raise VerificationError(
+            f"proof-id {computed_pid} does not match directory name {expected_pid}"
+        )
+    _, _, block_height = verify_proof_materials(
         materials,
         trusted_fps=trusted_fps,
         ots_backend=ots_backend,
         strict_ots=strict_ots,
     )
-    if verified_h != expected_h:
-        raise VerificationError(
-            f"proof digest {verified_h} does not match directory key {expected_h}"
-        )
-    if computed_pid != expected_pid:
-        raise VerificationError(
-            f"proof-id {computed_pid} does not match directory name {expected_pid}"
-        )
     return materials, block_height
 
 
@@ -471,19 +496,35 @@ def select_earliest_proof(
     ots_backend: OtsBackend,
     strict_ots: bool,
 ) -> tuple[str, ProofMaterials, int]:
-    """Verify all proofs for `h_hex` and return `(proof_id, materials, earliest_block_height)`."""
+    """Verify trusted proofs for `h_hex` and return `(proof_id, materials, earliest_block_height)`."""
     candidates: list[tuple[int, str, ProofMaterials]] = []
+    untrusted_fps: list[str] = []
     for pid in sorted(pid_map):
-        materials, block_height = verify_proof_tree_entry(
-            repo,
-            pid_map[pid],
-            h_hex,
-            pid,
-            trusted_fps=trusted_fps,
-            ots_backend=ots_backend,
-            strict_ots=strict_ots,
-        )
+        try:
+            materials, block_height = verify_proof_tree_entry(
+                repo,
+                pid_map[pid],
+                h_hex,
+                pid,
+                trusted_fps=trusted_fps,
+                ots_backend=ots_backend,
+                strict_ots=strict_ots,
+            )
+        except UntrustedKeyError as exc:
+            if exc.fingerprint not in untrusted_fps:
+                untrusted_fps.append(exc.fingerprint)
+            continue
         candidates.append((block_height, pid, materials))
+
+    if not candidates:
+        if untrusted_fps:
+            fps_str = ", ".join(untrusted_fps)
+            raise VerificationError(
+                f"no trusted proof found for h1/{h_hex}; "
+                f"found untrusted author fingerprint(s): {fps_str}"
+            )
+        raise VerificationError(f"no formal proof found for h1/{h_hex}")
+
     candidates.sort(key=lambda item: (item[0], item[1]))
     height, chosen_pid, chosen_materials = candidates[0]
     return chosen_pid, chosen_materials, height

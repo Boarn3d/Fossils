@@ -306,3 +306,75 @@ def test_cli_stamp_export_verify_and_arg_validation(
     os.mkfifo(bad_proof / "digest.h1")
     with pytest.raises(VerificationError, match="regular file"):
         verify_proof_dir(bad_proof, ots_backend=backend)
+
+
+def test_export_after_key_rotation_selects_trusted_proof_and_fails_when_none_trusted(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    key_a = ssh_ed25519_key
+    key_b = tmp_path / "key_b_ed25519"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_b), "-q"],
+        check=True,
+        capture_output=True,
+    )
+    fp_a = public_key_fingerprint(derive_public_key(key_a))
+    fp_b = public_key_fingerprint(derive_public_key(key_b))
+
+    (tmp_git_repo / "work.md").write_bytes(b"v1\n")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "v1")
+    c1 = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    (tmp_git_repo / "work.md").write_bytes(b"v2\n")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "v2")
+    c2 = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    repo = find_repo(tmp_git_repo)
+    backend = FakeOtsBackend(confirmed=True)
+
+    # Stamp c1 with both key_a (earlier) and key_b (later), and c2 with key_a only.
+    for commit_oid, key_path, height in (
+        (c1, key_a, 810001),
+        (c1, key_b, 810010),
+        (c2, key_a, 810002),
+    ):
+        d = format_h1(hash_tree(repo, commit_oid))
+        pub = derive_public_key(key_path)
+        sig = sign_digest(d, key_path)
+        ots = make_fake_ots_proof(d + sig, block_height=height)
+        admit_proof_for_test(
+            repo,
+            commit_oid=commit_oid,
+            materials=ProofMaterials(d, pub, sig, ots),
+            trusted_fps=frozenset({public_key_fingerprint(pub)}),
+            ots_backend=backend,
+        )
+
+    # Rotate away from key_a: only key_b is trusted now.
+    _git(tmp_git_repo, "config", "--local", "fossils.signingKey", str(key_b))
+    cfg = load_config(repo)
+
+    out_c1 = tmp_path / "export_c1"
+    res = export_proof(
+        repo,
+        cfg,
+        version=c1,
+        dest=out_c1,
+        ots_backend=FakeOtsBackend(no_bitcoin_node=True),
+    )
+    assert res.block_height == 810010
+    assert public_key_fingerprint((out_c1 / "proof" / "author.pub").read_bytes()) == fp_b
+
+    # Exporting c2 (which only has key_a's untrusted proof) raises VerificationError listing fp_a.
+    with pytest.raises(VerificationError, match=re.escape(fp_a)):
+        export_proof(
+            repo,
+            cfg,
+            version=c2,
+            dest=tmp_path / "export_c2",
+            ots_backend=FakeOtsBackend(no_bitcoin_node=True),
+        )

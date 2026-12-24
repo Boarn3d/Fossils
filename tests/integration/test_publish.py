@@ -616,3 +616,111 @@ def test_single_version_publish_rejects_stray_file_under_proofs_hash_dir(
             branch="proofs",
             ots_backend=backend,
         )
+
+
+def test_publish_after_key_rotation_single_version_and_all_with_skipped_notice(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fossils.signing import derive_public_key, public_key_fingerprint
+
+    backend = FakeOtsBackend(confirmed=True)
+    key_a = ssh_ed25519_key
+    key_b = tmp_path / "key_b_ed25519"
+    key_c = tmp_path / "key_c_ed25519"
+    for kp in (key_b, key_c):
+        subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(kp), "-q"],
+            check=True,
+            capture_output=True,
+        )
+    fp_a = public_key_fingerprint(derive_public_key(key_a))
+
+    dev = _init_repo(tmp_path / "dev")
+    c1 = _commit_file(dev, "doc.md", b"v1\n", "v1")
+    c2 = _commit_file(dev, "doc.md", b"v2\n", "v2")
+    c3 = _commit_file(dev, "doc.md", b"v3\n", "v3")
+
+    # c1 has key_a (earlier) + key_b (later); c2 has key_a only; c3 has key_b only.
+    h1, pid1_a = _admit_commit(dev, c1, key_a, backend, block_height=860001)
+    _, pid1_b = _admit_commit(dev, c1, key_b, backend, block_height=860010)
+    h2, pid2_a = _admit_commit(dev, c2, key_a, backend, block_height=860002)
+    h3, pid3_b = _admit_commit(dev, c3, key_b, backend, block_height=860020)
+
+    # Rotate trust to key_b only (key_a removed from trust set).
+    _git(dev, "config", "--local", "fossils.signingKey", str(key_b))
+    repo = find_repo(dev)
+    cfg = load_config(repo)
+
+    # 1. Single-version publish for c1 selects key_b's proof.
+    res_single = publish_proofs(
+        repo,
+        cfg,
+        version=c1,
+        remote=str(bare_git_repo),
+        branch="proofs",
+        ots_backend=backend,
+    )
+    assert res_single.published_paths == (f"proofs/h1/{h1}/{pid1_b}/",)
+    assert res_single.skipped_untrusted_count == 0
+
+    # 2. Single-version publish for c2 (only untrusted proof) fails with VerificationError.
+    with pytest.raises(VerificationError) as exc_c2:
+        publish_proofs(
+            repo,
+            cfg,
+            version=c2,
+            remote=str(bare_git_repo),
+            branch="proofs",
+            ots_backend=backend,
+        )
+    assert fp_a in str(exc_c2.value)
+
+    # 3. publish --all publishes all key_b proofs, skips key_a proofs, and reports count in CLI.
+    pub_all_bare = tmp_path / "pub_all.git"
+    pub_all_bare.mkdir()
+    _git(pub_all_bare, "init", "--bare")
+
+    res_all = publish_proofs(
+        repo,
+        cfg,
+        publish_all=True,
+        remote=str(pub_all_bare),
+        branch="proofs",
+        ots_backend=backend,
+    )
+    assert set(res_all.published_paths) == {
+        f"proofs/h1/{h1}/{pid1_b}/",
+        f"proofs/h1/{h3}/{pid3_b}/",
+    }
+    assert res_all.skipped_untrusted_count == 2
+    assert res_all.skipped_untrusted_fingerprints == (fp_a,)
+
+    bare_repo = Repo(toplevel=pub_all_bare, common_dir=pub_all_bare)
+    tip_paths = {e.path.decode() for e in ls_tree_recursive(bare_repo, res_all.commit_oid)}
+    assert f"proofs/h1/{h1}/{pid1_b}/digest.h1" in tip_paths
+    assert f"proofs/h1/{h3}/{pid3_b}/digest.h1" in tip_paths
+    assert not any(pid1_a in p or pid2_a in p or h2 in p for p in tip_paths)
+
+    # CLI output reports skipped untrusted proofs clearly (both on publish and up-to-date).
+    monkeypatch.setattr("fossils.publish.CliOtsBackend", lambda *_a, **_k: backend)
+    monkeypatch.chdir(dev)
+    assert main(["publish", "--all", "--remote", str(pub_all_bare)]) == 0
+    cli_out = capsys.readouterr().out
+    assert "skipped 2 untrusted proof(s)" in cli_out
+    assert fp_a in cli_out
+
+    # 4. If zero proofs match trusted_fps, publish --all raises VerificationError (never empty).
+    _git(dev, "config", "--local", "fossils.signingKey", str(key_c))
+    with pytest.raises(VerificationError, match="no trusted formal proofs"):
+        publish_proofs(
+            repo,
+            load_config(repo),
+            publish_all=True,
+            remote=str(pub_all_bare),
+            branch="proofs",
+            ots_backend=backend,
+        )
