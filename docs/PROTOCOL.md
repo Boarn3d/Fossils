@@ -139,39 +139,94 @@ The encrypted remote branch stores only `age`-encrypted Git bundles—no plainte
 
 ### 4.1 Decrypting an Encrypted Sync Remote Manually
 
-All you need is `git`, `age`, and your `age` identity key (`age.key`):
+All you need is `git`, `age`, `bash`, and your `age` identity key (`age.key`). Set the four variables at the top to match your remote URL, encrypted branch name, work branch name, and key path:
 
-```sh
-# 1. Clone the encrypted outer repository
-git clone <encrypted-remote-url> outer
-cd outer
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
 
-# 2. Helper: decrypt a single-file or chunked .age entry into a .bundle
+REMOTE_URL="${REMOTE_URL:?set REMOTE_URL}"
+REMOTE_BRANCH="${REMOTE_BRANCH:-main}"
+WORK_BRANCH="${WORK_BRANCH:-main}"
+AGE_KEY="${AGE_KEY:?set AGE_KEY}"
+
+# 1. Clone the specific encrypted outer branch
+git clone --single-branch --branch "$REMOTE_BRANCH" -- "$REMOTE_URL" outer
+
+# 2. Helper: decrypt a single-file or .part-chunked .age entry into a .bundle
 decrypt_pkg() {
-  if [ -d "$1" ]; then
-    cat "$1"/*.part | age -d -i /path/to/age.key > "$2"
+  local src="$1" dst="$2"
+  if [ -d "$src" ]; then
+    local parts=()
+    shopt -s nullglob
+    for p in "$src"/*; do
+      [[ "$(basename "$p")" =~ ^[0-9]{6}\.part$ ]] || { echo "unexpected part: $p" >&2; exit 1; }
+      parts+=("$p")
+    done
+    shopt -u nullglob
+    [ "${#parts[@]}" -gt 0 ] || { echo "empty chunk dir: $src" >&2; exit 1; }
+    cat -- "${parts[@]}" | age -d -i "$AGE_KEY" > "$dst"
+  elif [ -f "$src" ]; then
+    age -d -i "$AGE_KEY" "$src" > "$dst"
   else
-    age -d -i /path/to/age.key "$1" > "$2"
+    echo "missing encrypted package: $src" >&2
+    exit 1
   fi
 }
 
-# 3. Decrypt base.age and any delta/*.age bundles in order
-mkdir -p ../recovered_bundles
-decrypt_pkg base.age ../recovered_bundles/base.bundle
-for d in delta/*.age; do
-  [ -e "$d" ] || break
-  decrypt_pkg "$d" "../recovered_bundles/$(basename "$d" .age).bundle"
+# 3. Decrypt base.age and any delta/*.age bundles in numeric order
+mkdir -p recovered_bundles
+decrypt_pkg outer/base.age recovered_bundles/base.bundle
+shopt -s nullglob
+for d in outer/delta/*.age; do
+  [[ "$(basename "$d")" =~ ^[0-9]{6}\.age$ ]] || { echo "unexpected delta: $d" >&2; exit 1; }
+  decrypt_pkg "$d" "recovered_bundles/$(basename "$d" .age).bundle"
 done
+shopt -u nullglob
 
-# 4. Restore the Git repository from the bundles
-cd ..
-git clone recovered_bundles/base.bundle restored-repo
-cd restored-repo
-for b in ../recovered_bundles/[0-9]*.bundle; do
-  [ -e "$b" ] || break
-  git fetch "$b" 'refs/heads/*:refs/heads/*' 'refs/fossils/records:refs/fossils/records'
-done
+# 4. Initialize an empty repository matching the bundle's object format (sha1 or sha256)
+OBJ_FMT=sha1
+while IFS= read -r line; do
+  [ -z "$line" ] && break
+  [ "$line" = "@object-format=sha256" ] && OBJ_FMT=sha256
+done < recovered_bundles/base.bundle
+git init -b "$WORK_BRANCH" --object-format="$OBJ_FMT" restored-repo
+
+# 5. Replay base.bundle and all delta bundles into temporary refs (handles partial deltas safely)
+WORK_REF="refs/heads/$WORK_BRANCH"
+RECORDS_REF="refs/fossils/records"
+(
+  cd restored-repo
+  shopt -s nullglob
+  bundles=(../recovered_bundles/base.bundle ../recovered_bundles/[0-9][0-9][0-9][0-9][0-9][0-9].bundle)
+  shopt -u nullglob
+  for b in "${bundles[@]}"; do
+    git bundle verify "$b" >/dev/null
+    specs=()
+    while read -r oid ref; do
+      case "$ref" in
+        "$WORK_REF")    specs+=("$WORK_REF:refs/recover/work") ;;
+        "$RECORDS_REF") specs+=("$RECORDS_REF:refs/recover/records") ;;
+        *) echo "unexpected ref in bundle $b: $ref" >&2; exit 1 ;;
+      esac
+    done < <(git bundle list-heads "$b")
+    [ "${#specs[@]}" -gt 0 ] || { echo "empty bundle: $b" >&2; exit 1; }
+    git fetch --no-tags -- "$b" "${specs[@]}"
+  done
+
+  # 6. Verify object integrity and materialize final refs + working tree
+  git rev-parse --verify refs/recover/work >/dev/null
+  git rev-parse --verify refs/recover/records >/dev/null
+  git fsck --full
+  git update-ref "$RECORDS_REF" "$(git rev-parse refs/recover/records)"
+  git -c core.autocrlf=false checkout -B "$WORK_BRANCH" refs/recover/work
+  git update-ref -d refs/recover/work
+  git update-ref -d refs/recover/records
+)
 ```
+
+> **Retrieving vs. verifying records**: The script above recovers your working tree (`refs/heads/<workBranch>`) and retrieves the stored formal records commit (`refs/fossils/records`) with full Git object integrity (`git fsck --full`). Retrieving `refs/fossils/records` does **not** by itself cryptographically verify the proofs inside it. To independently verify a recovered proof without Fossils, inspect `git ls-tree -r --name-only refs/fossils/records`, extract `proofs/h1/<H>/<proof-id>/` and `snapshots/h1/<H>/`, and follow §4.2 (`VERIFY.md`) to verify `digest.h1`, `author.pub` (against your trusted key fingerprint), `work.sig`, and `signed.ots`.
 
 ### 4.2 Verifying a Proof Manually
 

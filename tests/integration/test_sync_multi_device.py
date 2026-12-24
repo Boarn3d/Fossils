@@ -897,3 +897,118 @@ def test_shallow_repo_rejected_by_epush_and_full_bundle_standalone_verified(
     assert pull_res.work_status == "checked_out"
     assert (empty_dev / "doc.md").read_bytes() == b"v2\n"
     empty_repo.fsck_full()
+
+
+def test_protocol_manual_recovery_script_end_to_end(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+) -> None:
+    """Execute the exact bash recovery script in docs/PROTOCOL.md §4.1 across base, deltas & chunks."""
+    import re
+    import subprocess
+
+    from fossils.records import verify_proof_tree_entry
+
+    protocol_md = (Path(__file__).resolve().parents[2] / "docs" / "PROTOCOL.md").read_text(
+        encoding="utf-8"
+    )
+    sec_match = re.search(
+        r"### 4\.1 .*?```bash\n(.*?)\n```",
+        protocol_md,
+        flags=re.DOTALL,
+    )
+    assert sec_match is not None, "could not locate §4.1 bash recovery block in docs/PROTOCOL.md"
+    script_path = tmp_path / "recover.sh"
+    script_path.write_text(sec_match.group(1) + "\n", encoding="utf-8")
+
+    _recipient, identity = age_keypair
+    author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    backend = FakeOtsBackend(block_height=840000, confirmed=True)
+
+    # Non-default remote branch ("vault-enc" while bare HEAD is "main") & non-default work branch.
+    src = _init_device(tmp_path / "src")
+    _git(src, "checkout", "-b", "book")
+    payload = os.urandom(90 * 1024)
+    c1 = _commit_file(src, "blob.bin", payload, "c1")
+    h1, pid1 = _admit_commit(src, c1, ssh_ed25519_key, backend, block_height=840001)
+    write_config(
+        src,
+        signing_key=ssh_ed25519_key,
+        work_branch="book",
+        remote=bare_git_repo,
+        remote_branch="vault-enc",
+        age_identities=[identity],
+    )
+    src_repo = Repo.open(src)
+
+    def _run_manual_recovery(run_dir: Path, remote_dir: Path, remote_br: str, work_br: str) -> Path:
+        run_dir.mkdir()
+        env = os.environ.copy()
+        env.update(
+            {
+                "REMOTE_URL": str(remote_dir),
+                "REMOTE_BRANCH": remote_br,
+                "WORK_BRANCH": work_br,
+                "AGE_KEY": str(identity),
+            }
+        )
+        subprocess.run(["bash", str(script_path)], cwd=run_dir, env=env, check=True)
+        return run_dir / "restored-repo"
+
+    # 1. Base-only (chunked .part directory) recovery.
+    epush(src_repo, Config.from_repo(src_repo), chunk_size_bytes=32 * 1024)
+    r_base = _run_manual_recovery(tmp_path / "rec_base", bare_git_repo, "vault-enc", "book")
+    assert _git(r_base, "rev-parse", "refs/heads/book") == c1
+    assert _git(r_base, "rev-parse", RECORDS_REF) == src_repo.resolve_ref(RECORDS_REF)
+    assert (r_base / "blob.bin").read_bytes() == payload
+
+    # 2. Add all three delta kinds: work-only, records-only, and both work + records.
+    c2 = _commit_file(src, "story.md", b"ch2\n", "c2")
+    epush(src_repo, Config.from_repo(src_repo))  # delta/000001 (work only)
+    _admit_commit(src, c2, ssh_ed25519_key, backend, block_height=840002)
+    epush(src_repo, Config.from_repo(src_repo))  # delta/000002 (records only)
+    c3 = _commit_file(src, "story.md", b"ch3\n", "c3")
+    h3, pid3 = _admit_commit(src, c3, ssh_ed25519_key, backend, block_height=840003)
+    epush(src_repo, Config.from_repo(src_repo))  # delta/000003 (both)
+
+    r_full = _run_manual_recovery(tmp_path / "rec_all", bare_git_repo, "vault-enc", "book")
+    assert _git(r_full, "rev-parse", "refs/heads/book") == c3
+    assert _git(r_full, "rev-parse", RECORDS_REF) == src_repo.resolve_ref(RECORDS_REF)
+    assert (r_full / "story.md").read_bytes() == b"ch3\n"
+    assert (r_full / "blob.bin").read_bytes() == payload
+
+    # Verify formal proof recovered in refs/fossils/records (distinct from merely fetching the ref).
+    rec_repo = Repo.open(r_full)
+    rmap = load_records_map(rec_repo, rec_repo.resolve_ref(RECORDS_REF) or "")
+    assert set(rmap.proofs) >= {h1, h3}
+    _, height = verify_proof_tree_entry(
+        rec_repo,
+        rmap.proofs[h3][pid3],
+        h3,
+        pid3,
+        trusted_fps=frozenset({author_fp}),
+        ots_backend=backend,
+        strict_ots=True,
+    )
+    assert height == 840003
+    assert pid1 in rmap.proofs[h1]
+
+    # 3. SHA-256 work repository manual recovery.
+    src256 = _init_device(tmp_path / "src256", object_format="sha256")
+    c256 = _commit_file(src256, "note.md", b"sha256 work\n", "c1")
+    bare256 = tmp_path / "bare256.git"
+    bare256.mkdir()
+    _git(bare256, "init", "--bare")
+    write_config(
+        src256,
+        work_branch="main",
+        remote=bare256,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    epush(Repo.open(src256), Config.from_repo(Repo.open(src256)))
+    r_256 = _run_manual_recovery(tmp_path / "rec_256", bare256, "main", "main")
+    assert _git(r_256, "rev-parse", "refs/heads/main") == c256
+    assert (r_256 / "note.md").read_bytes() == b"sha256 work\n"
