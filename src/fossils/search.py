@@ -5,13 +5,12 @@ from __future__ import annotations
 import contextlib
 import csv
 import io
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from fossils.git import CommitSummary, ConfigError, FossilsError, Repo, VerificationError
-from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, digest_hex, format_merkle_v1, merkle_from_tree
+from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, format_merkle_v1
 from fossils.ots.wire import parse_ots_proof
 from fossils.records import (
     PROOF_FILENAMES,
@@ -20,6 +19,9 @@ from fossils.records import (
     ProofMaterials,
     align_digests_to_commits,
     compute_proof_id,
+    list_record_digests,
+    load_snapshot_tree_oids,
+    parse_version_selector,
     read_bounded_regular_file,
     read_proofs_subtree_batch,
     validate_digest_merkle_v1,
@@ -28,7 +30,6 @@ from fossils.signing import public_key_fingerprint
 from fossils.stamp import list_pending_entries
 from fossils.status import format_aligned_commit
 
-_PINNED_HEX_RE = re.compile(r"\A[0-9a-fA-F]{8,64}\Z")
 _CSV_COLUMNS = (
     "digest_hex",
     "digest_merkle_v1",
@@ -181,7 +182,13 @@ def _discover_external_proofs(path: Path) -> tuple[bool, dict[str, list[ProofInf
 
     # Public proofs branch checkout or `proofs/` subtree: `<root>[/proofs]/merkle-v1/<M>/<pid>/`.
     scheme_dir: Path | None = None
-    for candidate in (path / "proofs" / DIGEST_SCHEME, path / DIGEST_SCHEME):
+    proofs_dir = path / "proofs"
+    candidates = (
+        (proofs_dir / DIGEST_SCHEME, path / DIGEST_SCHEME)
+        if not proofs_dir.is_symlink()
+        else (path / DIGEST_SCHEME,)
+    )
+    for candidate in candidates:
         if not candidate.is_symlink() and candidate.is_dir():
             scheme_dir = candidate
             break
@@ -275,49 +282,17 @@ def _load_local_proofs(
     return grouped
 
 
-def _list_local_digest_keys(repo: Repo) -> set[str]:
-    keys: set[str] = set()
-    records_oid = repo.resolve_ref(RECORDS_REF)
-    if records_oid is not None:
-        scheme_oid = repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}")
-        if scheme_oid is not None:
-            for entry in repo.ls_tree(scheme_oid):
-                if entry.obj_type == "tree":
-                    keys.add(entry.path.decode("ascii", errors="replace"))
-    for pending in list_pending_entries(repo):
-        if pending.digest_hex is not None:
-            keys.add(pending.digest_hex)
-    return keys
-
-
-def _match_hex_prefix(candidates: set[str], hex_prefix: str) -> str | None:
-    low = hex_prefix.lower()
-    hits = sorted(key for key in candidates if key.startswith(low))
-    if len(hits) > 1:
-        raise ConfigError(f"ambiguous merkle-v1 digest prefix: {hex_prefix!r}")
-    return hits[0] if hits else None
-
-
 def _build_entries(
     repo: Repo,
     target_digests: Sequence[str],
     proofs_by_digest: dict[str, list[ProofInfo]],
 ) -> tuple[SearchEntry, ...]:
-    snapshot_tree_oids: dict[str, str] = {}
-    records_oid = repo.resolve_ref(RECORDS_REF)
-    if records_oid is not None:
-        snaps_oid = repo.resolve_ref(f"{records_oid}:snapshots/{DIGEST_SCHEME}")
-        if snaps_oid is not None:
-            for entry in repo.ls_tree(snaps_oid):
-                if entry.obj_type == "tree":
-                    snapshot_tree_oids[entry.path.decode("ascii", errors="replace")] = entry.oid
-
     work_commits = repo.list_work_commits()
     commit_rank = {commit.oid: idx for idx, commit in enumerate(work_commits)}
     aligned = align_digests_to_commits(
         repo,
         set(target_digests),
-        snapshot_tree_oids=snapshot_tree_oids,
+        snapshot_tree_oids=load_snapshot_tree_oids(repo),
         commits=work_commits,
     )
 
@@ -365,35 +340,13 @@ def search_repo(
     if proofs_dir is not None:
         _, ext_pool = _discover_external_proofs(proofs_dir)
 
-    tag_commit = repo.resolve_tag_commit(target)
-    if tag_commit is not None:
-        m_hex = digest_hex(merkle_from_tree(repo, tag_commit).root)
-    else:
-        if not _PINNED_HEX_RE.fullmatch(target):
-            raise ConfigError(
-                f"invalid search target {target!r}: pass an existing proof path, a Git tag, "
-                "or an 8+ character commit/digest hex prefix "
-                "(moving refs like HEAD/main and merkle-v1:... are not accepted)"
-            )
-        commit_oid = repo.resolve_commit_prefix(target)
-        commit_m = (
-            digest_hex(merkle_from_tree(repo, commit_oid).root) if commit_oid is not None else None
-        )
-        known_digests = set(ext_pool) if ext_pool is not None else _list_local_digest_keys(repo)
-        digest_m = _match_hex_prefix(known_digests, target)
-
-        if commit_m is not None and digest_m is not None and commit_m != digest_m:
-            assert commit_oid is not None
-            raise ConfigError(
-                f"ambiguous search target {target!r}: matches both commit {commit_oid[:8]} "
-                f"and proof digest {digest_m[:8]}"
-            )
-        resolved = commit_m or digest_m
-        if resolved is None:
-            raise ConfigError(
-                f"no matching Git commit or proof digest found for {target!r}"
-            )
-        m_hex = resolved
+    digest_candidates = (
+        ext_pool
+        if ext_pool is not None
+        else list_record_digests(repo)
+        | {entry.digest_hex for entry in list_pending_entries(repo) if entry.digest_hex}
+    )
+    m_hex = parse_version_selector(repo, target, digest_candidates=digest_candidates)
 
     proofs_by_digest = (
         {m_hex: ext_pool.get(m_hex, [])}

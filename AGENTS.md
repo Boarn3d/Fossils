@@ -72,3 +72,7 @@ Before writing code, verify that your change stays strictly inside these boundar
     - Extend behavior by adding cohesive implementations behind small, real boundaries (e.g., `OtsBackend` protocol, `Repo` / `WorkRepo` capability hierarchy) rather than modifying unrelated callers or piling up `if kind == ...` branches.
     - Never invent speculative registries, stateless factory classes, multi-layer mixin hierarchies, or abstract base classes for a single implementation.
     - Keep `Repo` / `WorkRepo` as the sole gateway to Git commands; production modules outside `git.py` must never invoke raw `git` directly (enforced by `tests/unit/test_guardrails.py`).
+
+14. **Avoid mode-toggling boolean flags that couple unrelated behaviors.**
+    - Simple, single-responsibility boolean options are fine (e.g., `strict_ots: bool`), but do not bolt mode switches onto a shared helper (`include_records: bool`, `only_requested: bool`) to multiplex different data sources or lifecycles through one function.
+    - Such flags snowball into parameter creep, combinatoric `if` branches, and coupled callers. Prefer passing explicit data/candidates directly (e.g., `digest_candidates: Iterable[str] | None = None`) or composing small single-purpose helpers at the call site.

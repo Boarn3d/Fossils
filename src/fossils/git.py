@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import os
 import re
 import shutil
@@ -185,6 +186,70 @@ def _parse_ls_tree_output(data: bytes) -> list[TreeEntry]:
             )
         )
     return entries
+
+
+def _hash_raw_tree(entries: Sequence[tuple[str, str, bytes]], oid_len: int) -> str:
+    body = b"".join(
+        f"{mode.lstrip('0')} ".encode("ascii") + name + b"\x00" + bytes.fromhex(child_oid)
+        for mode, child_oid, name in entries
+    )
+    hasher = hashlib.sha1() if oid_len == 20 else hashlib.sha256()
+    hasher.update(f"tree {len(body)}\x00".encode("ascii"))
+    hasher.update(body)
+    return hasher.hexdigest()
+
+
+def normalize_tree_dag_oids(
+    tree_oids: Sequence[str],
+    dag: Mapping[str, Sequence[tuple[str, str, str, bytes]]],
+) -> dict[str, str | None]:
+    """Compute canonical all-`100644` Git tree OIDs from a preloaded tree DAG (zero blob I/O).
+
+    Returns `None` for any tree containing unsupported entries (symlinks, submodules, etc.).
+    """
+    unique = list(dict.fromkeys(tree_oids))
+    if not unique:
+        return {}
+    oid_len = len(unique[0]) // 2
+    empty_oid = _hash_raw_tree((), oid_len)
+    memo: dict[str, str | None] = {}
+
+    def _norm(tid: str) -> str | None:
+        if tid in memo:
+            return memo[tid]
+        changed = False
+        normalized: list[tuple[str, str, bytes]] = []
+        for mode, obj_type, child_oid, name in dag[tid]:
+            if mode == "040000" and obj_type == "tree":
+                sub_oid = _norm(child_oid)
+                if sub_oid is None:
+                    memo[tid] = None
+                    return None
+                if sub_oid == empty_oid:
+                    changed = True
+                    continue
+                if sub_oid != child_oid:
+                    changed = True
+                normalized.append(("040000", sub_oid, name))
+            elif mode == "100644" and obj_type == "blob":
+                normalized.append(("100644", child_oid, name))
+            elif mode == "100755" and obj_type == "blob":
+                changed = True
+                normalized.append(("100644", child_oid, name))
+            else:
+                memo[tid] = None
+                return None
+        result = tid if not changed else _hash_raw_tree(normalized, oid_len)
+        memo[tid] = result
+        return result
+
+    out: dict[str, str | None] = {}
+    for tid in unique:
+        try:
+            out[tid] = _norm(tid)
+        except RecursionError:
+            out[tid] = None
+    return out
 
 
 def _parse_raw_tree_object(data: bytes, oid_len: int) -> list[tuple[str, str, str, bytes]]:
@@ -591,8 +656,8 @@ class Repo:
         proc = self._git(["ls-tree", "-r", "-t", "-z", "--", treeish])
         return _parse_ls_tree_output(proc.stdout)
 
-    def ls_trees_recursive_batch(self, tree_oids: Sequence[str]) -> dict[str, list[TreeEntry]]:
-        """Recursively list leaf entries for many tree OIDs in one `cat-file --batch` process."""
+    def read_tree_dag(self, tree_oids: Sequence[str]) -> dict[str, list[tuple[str, str, str, bytes]]]:
+        """Load deduplicated raw Git tree objects for `tree_oids` in one `cat-file --batch` process."""
         unique = list(dict.fromkeys(tree_oids))
         if not unique:
             return {}
@@ -655,23 +720,7 @@ class Repo:
             proc.stdout.close()
             proc.stderr.close()
 
-        flat_cache: dict[str, list[TreeEntry]] = {}
-
-        def _flatten(tid: str) -> list[TreeEntry]:
-            if tid in flat_cache:
-                return flat_cache[tid]
-            out: list[TreeEntry] = []
-            for mode, obj_type, child_oid, name in direct[tid]:
-                if obj_type == "tree":
-                    prefix = name + b"/"
-                    for sub in _flatten(child_oid):
-                        out.append(TreeEntry(sub.mode, sub.obj_type, sub.oid, prefix + sub.path))
-                else:
-                    out.append(TreeEntry(mode, obj_type, child_oid, name))
-            flat_cache[tid] = out
-            return out
-
-        return {tid: _flatten(tid) for tid in unique}
+        return direct
 
     def mktree(self, entries: Sequence[TreeEntry]) -> str:
         """Create a Git tree object from direct entries via `git mktree -z`."""

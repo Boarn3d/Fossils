@@ -133,6 +133,17 @@ def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
         with pytest.raises(ConfigError):
             parse_version_selector(repo, bad)
 
+    # Explicit `digest_candidates` scopes lookup to the caller's pool, filters non-64-hex, and rejects ambiguity.
+    extra_m = "b" * 64
+    ambig_m = "b" * 8 + "c" * 56
+    assert parse_version_selector(repo, extra_m[:8], digest_candidates=[extra_m]) == extra_m
+    with pytest.raises(ConfigError):
+        parse_version_selector(repo, expected_m[:8], digest_candidates=[extra_m])
+    with pytest.raises(ConfigError):
+        parse_version_selector(repo, "deadbeef", digest_candidates=["deadbeef", "deadbeefzz"])
+    with pytest.raises(ConfigError, match="ambiguous"):
+        parse_version_selector(repo, extra_m[:8], digest_candidates=[extra_m, ambig_m])
+
 
 def test_normalize_snapshot_tree_reuses_unchanged_and_rebuilds_only_affected(
     tmp_git_repo: Path,

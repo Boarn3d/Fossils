@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 from pathlib import Path
 
 import pytest
@@ -12,9 +13,10 @@ from conftest import FakeOtsBackend, commit_file, commit_files, git, write_confi
 from fossils.cli import main
 from fossils.config import Config
 from fossils.export import export_proof
-from fossils.git import ConfigError, Repo
-from fossils.merkle import digest_hex, merkle_from_tree
+from fossils.git import ConfigError, Repo, TreeEntry
+from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.publish import publish_proofs
+from fossils.records import RECORDS_REF
 from fossils.search import format_search_csv, format_search_report, search_repo
 from fossils.stamp import stamp
 
@@ -201,13 +203,94 @@ def test_search_external_proofs_batch_plain_repo_and_csv(
     assert "--proofs" in capsys.readouterr().err
 
 
+def test_search_rejects_symlinked_intermediate_proofs_dir_and_malformed_digests(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """`fossils search` refuses symlinked intermediate `proofs/` and malformed hex candidates."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
+    c1 = commit_file(tmp_git_repo, "doc.md", b"hello\n", "initial")
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    m1 = digest_hex(merkle_from_tree(repo, c1).root)
+
+    backend = FakeOtsBackend(block_height=930001, confirmed=True)
+    stamp(repo, cfg, target=c1, ots_backend=backend)
+    stamp(repo, cfg, update_only=True, ots_backend=backend)
+
+    # 1. Symlinked intermediate `proofs/` directory is rejected; real `proofs/merkle-v1/` works.
+    ext_bytes = b"\xab" * 32
+    ext_hex = digest_hex(ext_bytes)
+    pid_hex = "cd" * 32
+
+    external_store = tmp_path / "external_store"
+    ext_pid_dir = external_store / DIGEST_SCHEME / ext_hex / pid_hex
+    ext_pid_dir.mkdir(parents=True)
+    (ext_pid_dir / DIGEST_FILENAME).write_bytes(format_merkle_v1(ext_bytes))
+
+    untrusted = tmp_path / "untrusted_bundle"
+    untrusted.mkdir()
+    (untrusted / "proofs").symlink_to(external_store)
+    with pytest.raises(ConfigError):
+        search_repo(repo, str(untrusted))
+    with pytest.raises(ConfigError):
+        search_repo(repo, c1[:8], proofs_dir=untrusted)
+
+    valid_bundle = tmp_path / "valid_bundle"
+    valid_pid_dir = valid_bundle / "proofs" / DIGEST_SCHEME / ext_hex / pid_hex
+    valid_pid_dir.mkdir(parents=True)
+    (valid_pid_dir / DIGEST_FILENAME).write_bytes(format_merkle_v1(ext_bytes))
+    assert [e.digest_hex for e in search_repo(repo, str(valid_bundle)).entries] == [ext_hex]
+    # External `--proofs` lookup stays isolated from local `refs/fossils/records`.
+    assert search_repo(repo, ext_hex[:8], proofs_dir=valid_bundle).entries[0].digest_hex == ext_hex
+    with pytest.raises(ConfigError):
+        search_repo(repo, m1[:8], proofs_dir=valid_bundle)
+
+    # 2. Malformed pending digest_hex and non-hex records tree entries fail closed with ConfigError.
+    pending_root = repo.common_dir / "fossils" / "pending"
+    bad_pending = pending_root / "bad-pending"
+    bad_pending.mkdir(parents=True)
+    (bad_pending / "meta.json").write_text(
+        json.dumps({"request_id": "bad-pending", "digest_hex": "deadbeef"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError):
+        search_repo(repo, "deadbeef")
+
+    # Duplicate digest across records and local pending resolves without ambiguity.
+    dup_pending = pending_root / "dup-pending"
+    dup_pending.mkdir(parents=True)
+    (dup_pending / "meta.json").write_text(
+        json.dumps({"request_id": "dup-pending", "digest_hex": m1}),
+        encoding="utf-8",
+    )
+    dup_report = search_repo(repo, m1[:8])
+    assert dup_report.entries[0].digest_hex == m1
+    assert {p.status for p in dup_report.entries[0].proofs} == {"confirmed", "pending"}
+
+    # Non-hex `refs/fossils/records:proofs/merkle-v1` tree name never crashes with ValueError.
+    (bad_pending / "meta.json").unlink()
+    blob_oid = repo.hash_object_write(b"stub")
+    leaf = repo.mktree([TreeEntry("100644", "blob", blob_oid, b"digest.merkle-v1")])
+    bad_dir = repo.mktree([TreeEntry("040000", "tree", leaf, ("0" * 64).encode("ascii"))])
+    scheme = repo.mktree([TreeEntry("040000", "tree", bad_dir, b"deadbeefzz")])
+    proofs = repo.mktree([TreeEntry("040000", "tree", scheme, b"merkle-v1")])
+    rec_root = repo.mktree([TreeEntry("040000", "tree", proofs, b"proofs")])
+    old_rec = repo.resolve_ref(RECORDS_REF)
+    rec_commit = repo.commit_tree(rec_root, [], "malformed records")
+    repo.update_refs_atomic([(RECORDS_REF, rec_commit, old_rec)])
+    with pytest.raises(ConfigError):
+        search_repo(repo, "deadbeef")
+
+
 def test_search_snapshot_fast_path_and_fallbacks(
     tmp_git_repo: Path,
     tmp_path: Path,
     ssh_ed25519_key: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Confirmed snapshots use tree-OID fast path; 100755 and plain repos fall back cleanly."""
+    """Confirmed snapshots use tree-OID fast path; 100755 and plain repos align cleanly."""
     import fossils.records as records_mod
 
     write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
@@ -232,7 +315,7 @@ def test_search_snapshot_fast_path_and_fallbacks(
         stamp(repo, cfg, target=target, ots_backend=backend)
         stamp(repo, cfg, update_only=True, ots_backend=backend)
 
-    # 1. Confirmed 100644 lookup resolves via snapshot tree OID without hashing all commit trees.
+    # 1. Confirmed 100644 and 100755 lookups resolve via snapshot tree OIDs without hashing all blobs.
     def _fail_merkle_roots(*_args: object, **_kwargs: object) -> dict[str, str]:
         raise AssertionError("merkle_roots_for_trees should not be called on snapshot fast path")
 
@@ -244,13 +327,12 @@ def test_search_snapshot_fast_path_and_fallbacks(
             assert [c.oid for c in report.entries[0].commits] == [c_norm]
             assert report.entries[0].proofs[0].status == "confirmed"
 
-    # 2. Confirmed 100755 commit differs from normalized 100644 snapshot tree -> falls back cleanly.
-    r_exec = search_repo(repo, m_exec[:8])
-    assert r_exec.entries[0].digest_hex == m_exec
-    assert [c.oid for c in r_exec.entries[0].commits] == [c_exec]
-    assert r_exec.entries[0].proofs[0].status == "confirmed"
+        r_exec = search_repo(repo, m_exec[:8])
+        assert r_exec.entries[0].digest_hex == m_exec
+        assert [c.oid for c in r_exec.entries[0].commits] == [c_exec]
+        assert r_exec.entries[0].proofs[0].status == "confirmed"
 
-    # 3. Plain repo without refs/fossils/records falls back cleanly.
+    # 2. Plain repo without refs/fossils/records falls back cleanly.
     plain_clone = tmp_path / "plain"
     git(tmp_path, "clone", str(tmp_git_repo), str(plain_clone))
     plain_repo = Repo.open(plain_clone)
