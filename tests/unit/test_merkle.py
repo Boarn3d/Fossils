@@ -541,3 +541,57 @@ def test_format_helpers_reject_wrong_length() -> None:
         format_merkle_v1(b"short")
     with pytest.raises(VerificationError):
         digest_hex(b"short")
+
+
+def test_frozen_merkle_v1_and_proof_v2_golden_vectors() -> None:
+    """Frozen cross-version golden vectors for merkle-v1, inclusion-v2, and proof-id."""
+    from fossils.records import ProofMaterials, compute_proof_id
+
+    # Empty tree uses domain-separated SHA256(0x02), distinct from RFC 6962 Section 2.1 SHA256("").
+    empty_tree = build_merkle_tree([])
+    assert empty_tree.root == EMPTY_TREE_ROOT
+    assert empty_tree.root != hashlib.sha256(b"").digest()
+    assert format_merkle_v1(empty_tree.root) == (
+        b"merkle-v1:28G0yQD/5I1XW12lxjgEASX2XbD+PiRJS3bqmGRX2YY=\n"
+    )
+    assert digest_hex(empty_tree.root) == (
+        "dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986"
+    )
+
+    # Non-power-of-2 5-file snapshot (including nested dirs, binary bytes, empty file).
+    files = [
+        (b"alpha.txt", b"hello\n"),
+        (b"chapters/ch01.md", b"# Chapter 1\nBody\n"),
+        (b"chapters/ch02.md", b"# Chapter 2\n"),
+        (b"img/pic.bin", b"\x89PNG\r\n\x1a\n\x00\x01\x02"),
+        (b"z.txt", b""),
+    ]
+    tree5 = build_merkle_tree([(p, hashlib.sha256(c).digest()) for p, c in files])
+    d5 = format_merkle_v1(tree5.root)
+    assert d5 == b"merkle-v1:7LoFrQT1W7IZxyHzQzA280i8bQZi2OJ4DOxH7ryp8gg=\n"
+    assert digest_hex(tree5.root) == (
+        "ecba05ad04f55bb219c721f3433036f348bc6d0662d8e2780cec47eebca9f208"
+    )
+
+    inc5 = encode_inclusion_json(build_inclusion_proof(tree5, [1, 3]))
+    assert hashlib.sha256(inc5).hexdigest() == (
+        "aa2165713d465bc604a273756c952190917ca9d67a2e4cbfd4128d576d28021a"
+    )
+    parsed = parse_inclusion_json(inc5, expected_digest=d5)
+    assert parsed.tree_size == 5
+    assert [(e.path, e.index) for e in parsed.files] == [
+        (b"chapters/ch01.md", 1),
+        (b"img/pic.bin", 3),
+    ]
+
+    mat = ProofMaterials(
+        digest_merkle_v1=d5,
+        author_pub=(
+            b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGoldenTestKey000000000000000000000000000000\n"
+        ),
+        work_sig=b"-----BEGIN SSH SIGNATURE-----\nGOLDEN\n-----END SSH SIGNATURE-----\n",
+        signed_ots=b"golden-ots-bytes",
+    )
+    assert compute_proof_id(mat) == (
+        "f8be88f85564d4de76d4129152582141895198cacfd0486536f7383412beb517"
+    )

@@ -809,3 +809,227 @@ def test_export_signer_selects_requested_proof_for_multi_signer_snapshot(
         == 2
     )
     assert "cannot be combined" in capsys.readouterr().err
+
+
+def test_verify_and_standalone_verify_md_conformance_matrix(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Main `verify_proof_dir` and standalone `VERIFY.md` script must agree on all positive & adversarial cases."""
+    import json
+    import shutil
+    import sys
+
+    from fossils.templates import VERIFY_MD
+
+    sh_blocks = re.findall(r"```sh\n(.*?)```", VERIFY_MD, flags=re.DOTALL)
+    assert len(sh_blocks) == 2
+    verify_py = sh_blocks[1].split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+    def _run_standalone(bundle_dir: Path) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [sys.executable, "-c", verify_py],
+            cwd=bundle_dir,
+            env=clean_env,
+            capture_output=True,
+            check=False,
+        )
+
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=898000, confirmed=True)
+
+    # 1. Positive conformance matrix: empty snapshot (0 files), 1 file, 5-file full, 5-file selective.
+    _git(tmp_git_repo, "commit", "--allow-empty", "-m", "empty")
+    c_empty = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    (tmp_git_repo / "solo.txt").write_bytes(b"only one\n")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "one")
+    c_one = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    (tmp_git_repo / "chapters").mkdir()
+    (tmp_git_repo / "chapters" / "ch01.md").write_bytes(b"ch1\n")
+    (tmp_git_repo / "chapters" / "ch02.md").write_bytes(b"ch2\n")
+    (tmp_git_repo / "img").mkdir()
+    (tmp_git_repo / "img" / "a.bin").write_bytes(b"\x00\x01\x02")
+    (tmp_git_repo / "z.txt").write_bytes(b"")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "five")
+    c_five = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    for rev in (c_empty, c_one, c_five):
+        stamp(repo, cfg, target=rev, ots_backend=backend)
+    stamp(repo, cfg, update_only=True, ots_backend=backend)
+
+    pos_bundles: list[tuple[str, Path, list[str] | None, str]] = [
+        ("empty", tmp_path / "pos_empty", None, c_empty),
+        ("one", tmp_path / "pos_one", None, c_one),
+        ("five_full", tmp_path / "pos_five_full", None, c_five),
+        ("five_sel_one", tmp_path / "pos_sel_one", ["chapters/ch01.md"], c_five),
+        ("five_sel_multi", tmp_path / "pos_sel_multi", ["chapters/", "z.txt"], c_five),
+    ]
+    for label, dest, only_sel, rev in pos_bundles:
+        export_proof(repo, cfg, version=rev, dest=dest, only=only_sel, ots_backend=backend)
+        vr = verify_proof_dir(dest / "proof", work_dir=dest / "work", ots_backend=backend)
+        assert vr.work_verified is True, label
+        proc = _run_standalone(dest)
+        assert proc.returncode == 0, (label, proc.stdout, proc.stderr)
+
+    # 2. Adversarial conformance matrix: both verifiers must reject every single case.
+    base_full = tmp_path / "pos_five_full"
+    base_sel = tmp_path / "pos_sel_multi"
+    lfs_stub = (
+        b"version https://git-lfs.github.com/spec/v1\n"
+        b"oid sha256:" + b"a" * 64 + b"\n"
+        b"size 42\n"
+    )
+
+    def _mutate_inc(bundle: Path, fn) -> None:
+        inc_p = bundle / "proof" / "inclusion.json"
+        obj = json.loads(inc_p.read_text(encoding="utf-8"))
+        fn(obj)
+        inc_p.write_text(json.dumps(obj), encoding="utf-8")
+
+    adversarial_cases: list[tuple[str, Path, object]] = [
+        (
+            "full_tampered_byte",
+            base_full,
+            lambda d: (d / "work" / "solo.txt").write_bytes(b"only ONE\n"),
+        ),
+        (
+            "full_extra_file",
+            base_full,
+            lambda d: (d / "work" / "extra.txt").write_bytes(b"x"),
+        ),
+        (
+            "full_symlink_in_work",
+            base_full,
+            lambda d: (d / "work" / "link.txt").symlink_to(d / "work" / "solo.txt"),
+        ),
+        (
+            "full_lfs_pointer_in_work",
+            base_full,
+            lambda d: (d / "work" / "solo.txt").write_bytes(lfs_stub),
+        ),
+        (
+            "full_dotgit_component",
+            base_full,
+            lambda d: ((d / "work" / ".git").mkdir(), (d / "work" / ".git" / "x").write_bytes(b"1")),
+        ),
+        (
+            "full_windows_reserved_name",
+            base_full,
+            lambda d: (d / "work" / "CON.txt").write_bytes(b"bad"),
+        ),
+        (
+            "full_casefold_collision",
+            base_full,
+            lambda d: (d / "work" / "SOLO.TXT").write_bytes(b"dup"),
+        ),
+        (
+            "full_malformed_digest",
+            base_full,
+            lambda d: (d / "proof" / "digest.merkle-v1").write_bytes(b"merkle-v1:bad\n"),
+        ),
+        (
+            "sel_empty_files_list_and_empty_work",
+            base_sel,
+            lambda d: (
+                shutil.rmtree(d / "work"),
+                (d / "work").mkdir(),
+                _mutate_inc(d, lambda o: o.__setitem__("files", [])),
+            ),
+        ),
+        (
+            "sel_bool_tree_size",
+            base_sel,
+            lambda d: _mutate_inc(d, lambda o: o.__setitem__("tree_size", True)),
+        ),
+        (
+            "sel_bool_index",
+            base_sel,
+            lambda d: _mutate_inc(d, lambda o: o["files"][0].__setitem__("index", True)),
+        ),
+        (
+            "sel_zero_tree_size",
+            base_sel,
+            lambda d: _mutate_inc(d, lambda o: o.__setitem__("tree_size", 0)),
+        ),
+        (
+            "sel_duplicate_index",
+            base_sel,
+            lambda d: _mutate_inc(
+                d, lambda o: o["files"][1].__setitem__("index", o["files"][0]["index"])
+            ),
+        ),
+        (
+            "sel_extra_top_level_key",
+            base_sel,
+            lambda d: _mutate_inc(d, lambda o: o.__setitem__("extra", 1)),
+        ),
+        (
+            "sel_extra_entry_key",
+            base_sel,
+            lambda d: _mutate_inc(d, lambda o: o["files"][0].__setitem__("extra", 1)),
+        ),
+        (
+            "sel_uppercase_audit_hex",
+            base_sel,
+            lambda d: _mutate_inc(
+                d,
+                lambda o: o["files"][0].__setitem__(
+                    "audit_path", [h.upper() for h in o["files"][0]["audit_path"]]
+                ),
+            ),
+        ),
+        (
+            "sel_wrong_format",
+            base_sel,
+            lambda d: _mutate_inc(d, lambda o: o.__setitem__("format", "fossils-inclusion-v1")),
+        ),
+        (
+            "sel_mismatched_digest",
+            base_sel,
+            lambda d: _mutate_inc(
+                d, lambda o: o.__setitem__("digest", "merkle-v1:" + "A" * 43 + "=")
+            ),
+        ),
+        (
+            "sel_inclusion_symlink",
+            base_sel,
+            lambda d: (
+                (d / "proof" / "inc_real.json").write_bytes(
+                    (d / "proof" / "inclusion.json").read_bytes()
+                ),
+                (d / "proof" / "inclusion.json").unlink(),
+                (d / "proof" / "inclusion.json").symlink_to(d / "proof" / "inc_real.json"),
+            ),
+        ),
+        (
+            "sel_tampered_disclosed_file",
+            base_sel,
+            lambda d: (d / "work" / "chapters" / "ch01.md").write_bytes(b"CH1!\n"),
+        ),
+        (
+            "sel_extra_work_file",
+            base_sel,
+            lambda d: (d / "work" / "unverified.txt").write_bytes(b"sneak"),
+        ),
+    ]
+
+    for idx, (label, src, mutate) in enumerate(adversarial_cases):
+        case_dir = tmp_path / f"adv_{idx}_{label}"
+        shutil.copytree(src, case_dir)
+        mutate(case_dir)
+
+        with pytest.raises(VerificationError):
+            verify_proof_dir(case_dir / "proof", work_dir=case_dir / "work", ots_backend=backend)
+        proc = _run_standalone(case_dir)
+        assert proc.returncode != 0, (
+            f"standalone VERIFY.md unexpectedly ACCEPTED adversarial case {label!r}: "
+            f"{proc.stdout!r} {proc.stderr!r}"
+        )

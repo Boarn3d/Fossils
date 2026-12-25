@@ -15,7 +15,7 @@ no private work snapshots, filenames, commit histories, or encryption keys.
 README.md                                 This guide
 VERIFY.md                                 Independent verification instructions
 proofs/merkle-v1/<M>/<proof-id>/
-├── digest.merkle-v1                      RFC 6962 Merkle root: merkle-v1:<base64>\\n
+├── digest.merkle-v1                      Merkle root (RFC 6962 variant): merkle-v1:<base64>\\n
 ├── author.pub                            Normalized OpenSSH Ed25519 public key
 ├── work.sig                              Detached OpenSSH signature (namespace fossils-v2)
 └── signed.ots                            Complete OpenTimestamps Bitcoin proof
@@ -24,9 +24,8 @@ proofs/merkle-v1/<M>/<proof-id>/
 ## Locating a Proof
 
 Each proof directory is keyed by `<M>`, the 64-character lowercase hexadecimal
-encoding of the 32-byte RFC 6962 Merkle Tree root (`merkle-v1:`) of the work
-snapshot. A single `<M>` may contain one or more independent `<proof-id>`
-subdirectories.
+encoding of the 32-byte `merkle-v1` Merkle Tree root of the work snapshot. A
+single `<M>` may contain one or more independent `<proof-id>` subdirectories.
 
 See [`VERIFY.md`](./VERIFY.md) to verify a proof and match it against either a
 complete snapshot or selectively disclosed files using only standard tools
@@ -42,8 +41,9 @@ full snapshot directory or selectively disclosed files using standard tools only
 
 ## 1. Signed Bytes & Merkle Tree Specification (`merkle-v1:`)
 
-A work snapshot is committed with a deterministic, unsalted RFC 6962 binary
-Merkle Tree over its regular files:
+A work snapshot is committed with a deterministic, unsalted binary Merkle Tree
+variant based on RFC 6962 (using a domain-separated empty root `SHA256(0x02)`
+instead of RFC 6962 Section 2.1's `SHA256("")`) over its regular files:
 
 - Read raw bytes of every regular file (no CRLF conversion, no Unicode normalization).
 - Ignore empty directories, file permissions, and timestamps.
@@ -57,7 +57,7 @@ Merkle Tree over its regular files:
 Domain-separated SHA-256 hashes prevent second-preimage attacks:
 
 ```text
-EmptyRoot         = SHA256(0x02)                                     # 0 files
+EmptyRoot         = SHA256(0x02)                                     # 0 files (domain-separated variant)
 Leaf(path, bytes) = SHA256(0x00 || SHA256(bytes) || UTF8(path))      # 32-byte file hash + path
 Node(L, R)        = SHA256(0x01 || L || R)                           # 32-byte L + 32-byte R
 
@@ -134,13 +134,87 @@ python3 - <<'PYTHON'
 import base64
 import hashlib
 import json
+import os
+import re
+import stat
 from pathlib import Path
 
+HEX64_RE = re.compile(r"\\A[0-9a-f]{64}\\Z")
+DIGEST_RE = re.compile(rb"\\Amerkle-v1:[A-Za-z0-9+/]{43}=\\n\\Z")
+LFS_OID_RE = re.compile(rb"\\Aoid sha256:[0-9a-f]{64}\\Z")
+LFS_SIZE_RE = re.compile(rb"\\Asize [0-9]+\\Z")
+LFS_EXT_RE = re.compile(rb"\\Aext-[0-9]+-[a-z0-9.-]+ [^\\r\\n]+\\Z")
+WIN_BAD = frozenset('<>:"|?*')
+WIN_RES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+def validate_path(raw: bytes, seen: set[str]) -> bytes:
+    if not raw or any(b < 0x20 or b == 0x7F for b in raw):
+        raise ValueError(f"invalid path bytes: {raw!r}")
+    text = raw.decode("utf-8", errors="strict")
+    if "\\\\" in text or text.startswith("/") or text.endswith("/"):
+        raise ValueError(f"invalid path: {text!r}")
+    segs = text.split("/")
+    for s in segs:
+        if s in ("", ".", "..") or s.casefold() == ".git":
+            raise ValueError(f"invalid path segment: {text!r}")
+        if any(c in WIN_BAD for c in s) or s.endswith((" ", ".")):
+            raise ValueError(f"disallowed path character: {text!r}")
+        if s.split(".", 1)[0].rstrip(" ").casefold() in WIN_RES:
+            raise ValueError(f"reserved path name: {text!r}")
+    parts = [s.casefold() for s in segs]
+    folded = "/".join(parts)
+    prefixes = ["/".join(parts[:i]) for i in range(1, len(parts))]
+    if folded in seen or f"{folded}/" in seen or any(p in seen for p in prefixes):
+        raise ValueError(f"case-folding path collision: {text!r}")
+    seen.add(folded)
+    seen.update(f"{p}/" for p in prefixes)
+    return raw
+
+def is_lfs_pointer(data: bytes) -> bool:
+    if len(data) > 1024 or not data.startswith(b"version https://git-lfs.github.com/spec/v1\\n"):
+        return False
+    lines = data.splitlines()
+    if len(lines) < 3 or lines[0] != b"version https://git-lfs.github.com/spec/v1":
+        return False
+    has_oid = has_size = False
+    for line in lines[1:]:
+        if LFS_OID_RE.fullmatch(line):
+            if has_oid:
+                return False
+            has_oid = True
+        elif LFS_SIZE_RE.fullmatch(line):
+            if has_size:
+                return False
+            has_size = True
+        elif not LFS_EXT_RE.fullmatch(line):
+            return False
+    return has_oid and has_size
+
+def read_regular_bounded(path: Path, max_bytes: int) -> bytes:
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        raise ValueError(f"invalid or oversized regular file: {path}")
+    data = path.read_bytes()
+    if len(data) > max_bytes:
+        raise ValueError(f"oversized file: {path}")
+    return data
+
 def file_sha256(path: Path) -> bytes:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"non-regular file: {path}")
     h = hashlib.sha256()
+    small = bytearray()
     with path.open("rb") as f:
         while chunk := f.read(65536):
+            if len(small) <= 1024:
+                small.extend(chunk[: 1025 - len(small)])
             h.update(chunk)
+    if len(small) <= 1024 and is_lfs_pointer(bytes(small)):
+        raise ValueError(f"Git LFS pointer not allowed: {path}")
     return h.digest()
 
 def leaf_hash(rel_bytes: bytes, content_sha256: bytes) -> bytes:
@@ -159,6 +233,8 @@ def mth(leaves: list[bytes]) -> bytes:
     return node_hash(mth(leaves[:k]), mth(leaves[k:]))
 
 def verify_inclusion(leaf: bytes, idx: int, size: int, audit: list[bytes]) -> bytes:
+    if size <= 0 or not (0 <= idx < size):
+        raise ValueError("invalid leaf index or tree_size")
     sides = []
     lo, hi = 0, size
     while hi - lo > 1:
@@ -181,40 +257,69 @@ if not root_dir.is_dir() or root_dir.is_symlink():
     raise ValueError("expected work directory")
 
 files = {}
+seen_work: set[str] = set()
 pending = [root_dir]
 while pending:
     for path in pending.pop().iterdir():
-        if path.is_symlink():
-            raise ValueError(path)
-        if path.is_dir():
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"symlink not allowed: {path}")
+        if stat.S_ISDIR(st.st_mode):
             pending.append(path)
-        elif path.is_file():
-            rel = path.relative_to(root_dir).as_posix()
-            files[rel.encode("utf-8")] = path
+        elif stat.S_ISREG(st.st_mode):
+            rel = validate_path(os.fsencode(path.relative_to(root_dir).as_posix()), seen_work)
+            files[rel] = path
         else:
-            raise ValueError(path)
+            raise ValueError(f"unsupported file type: {path}")
 
-expected_digest = Path("proof/digest.merkle-v1").read_bytes()
+expected_digest = read_regular_bounded(Path("proof/digest.merkle-v1"), 128)
+if not DIGEST_RE.fullmatch(expected_digest):
+    raise ValueError("invalid digest.merkle-v1 format")
 expected_root = base64.b64decode(expected_digest[10:-1], validate=True)
-inc_path = Path("proof/inclusion.json")
+if len(expected_root) != 32:
+    raise ValueError("invalid digest length")
 
-if inc_path.is_file():
-    inc = json.loads(inc_path.read_text(encoding="utf-8"))
+inc_path = Path("proof/inclusion.json")
+if inc_path.exists() or inc_path.is_symlink():
+    inc = json.loads(read_regular_bounded(inc_path, 16 * 1024 * 1024).decode("utf-8"))
+    if not isinstance(inc, dict) or set(inc) != {"format", "digest", "tree_size", "files"}:
+        raise ValueError("invalid inclusion.json structure")
     if inc["format"] != "fossils-inclusion-v2":
         raise ValueError("unsupported inclusion format")
-    if inc["digest"].encode("ascii") + b"\\n" != expected_digest:
+    if not isinstance(inc["digest"], str) or inc["digest"] != expected_digest.decode("ascii").rstrip("\\n"):
         raise ValueError("inclusion.json digest mismatch")
-    expected_paths = {item["path"].encode("utf-8") for item in inc["files"]}
-    if set(files) != expected_paths:
+    tree_size = inc["tree_size"]
+    if type(tree_size) is not int or tree_size < 1:
+        raise ValueError("invalid tree_size")
+    raw_files = inc["files"]
+    if not isinstance(raw_files, list) or not raw_files:
+        raise ValueError("inclusion.json files must be a non-empty list")
+    seen_inc: set[str] = set()
+    seen_idx: set[int] = set()
+    entries = []
+    for item in raw_files:
+        if not isinstance(item, dict) or set(item) != {"path", "index", "audit_path"}:
+            raise ValueError("invalid file entry in inclusion.json")
+        if not isinstance(item["path"], str):
+            raise ValueError("invalid path type")
+        rel_b = validate_path(item["path"].encode("utf-8"), seen_inc)
+        idx = item["index"]
+        if type(idx) is not int or not (0 <= idx < tree_size) or idx in seen_idx:
+            raise ValueError(f"invalid or duplicate leaf index: {idx!r}")
+        seen_idx.add(idx)
+        raw_audit = item["audit_path"]
+        if not isinstance(raw_audit, list) or any(
+            not isinstance(h, str) or not HEX64_RE.fullmatch(h) for h in raw_audit
+        ):
+            raise ValueError(f"invalid audit_path for {item['path']!r}")
+        entries.append((rel_b, idx, [bytes.fromhex(h) for h in raw_audit]))
+    if set(files) != {rel_b for rel_b, _, _ in entries}:
         raise ValueError("work/ files do not match inclusion.json paths")
-    for item in inc["files"]:
-        rel_b = item["path"].encode("utf-8")
-        leaf = leaf_hash(rel_b, file_sha256(files[rel_b]))
-        audit = [bytes.fromhex(h) for h in item["audit_path"]]
-        got = verify_inclusion(leaf, item["index"], inc["tree_size"], audit)
+    for rel_b, idx, audit in entries:
+        got = verify_inclusion(leaf_hash(rel_b, file_sha256(files[rel_b])), idx, tree_size, audit)
         if got != expected_root:
-            raise ValueError(f"Merkle inclusion mismatch for {item['path']}")
-    print(f"Verified {len(inc['files'])} of {inc['tree_size']} files against Merkle root (merkle-v1).")
+            raise ValueError(f"Merkle inclusion mismatch for {rel_b.decode('utf-8')!r}")
+    print(f"Verified {len(entries)} of {tree_size} files against Merkle root (merkle-v1).")
 else:
     leaves = [leaf_hash(rel_b, file_sha256(files[rel_b])) for rel_b in sorted(files)]
     if mth(leaves) != expected_root:

@@ -1221,6 +1221,50 @@ def test_cached_tls_context_enforces_tls12_and_tracks_cert_env(
     assert ctx_custom_dir is not ctx_default
 
 
+def test_frozen_ots_v1_wire_golden_vector_and_mainnet_block_358391() -> None:
+    """Frozen OTS v1 binary wire vector + immutable Bitcoin mainnet Block #358391 PoW header."""
+    # Real Bitcoin mainnet Block #358391 80-byte header (2015-05-28 15:41:18 UTC,
+    # the block referenced by OpenTimestamps' canonical hello-world.txt.ots example).
+    block358391_raw = bytes.fromhex(
+        "02000000"
+        "b96394585a281b7e5f438fd1c9ed492645a1fd61cb3802040000000000000000"
+        "007ee445d23ad061af4a36b809501fab1ac4f2d7e7a739817dd0cbb7ec661b8a"
+        "1e376755"
+        "f5861618"
+        "6272def6"
+    )
+    hdr = parse_raw_block_header(358391, block358391_raw, source="golden")
+    assert hdr.block_hash == "000000000000000003e892881a8cdcdc117c06d444057c98b6f04a9ee75a2319"
+    assert hdr.merkle_root[::-1].hex() == (
+        "8a1b66ecb7cbd07d8139a7e7d7f2c41aab1f5009b8364aaf61d03ad245e47e00"
+    )
+    assert hdr.block_time == 1432827678
+
+    # Frozen OTS v1 wire bytes: SHA256("fossils-golden-ots-v1\n") -> APPEND(01020304) -> SHA256
+    #   fork -> BitcoinAttestation(height=358391, LEB128 f7 ef 15)
+    #        -> PREPEND(aabb) -> RIPEMD160 -> PendingAttestation(https://a.pool.opentimestamps.org)
+    golden_ots = bytes.fromhex(
+        "004f70656e54696d657374616d7073000050726f6f6600bf89e2e884e8929401"
+        "083853cd5b2cf1edd0026586ff78e460cd18ea5d9a780c681566610b98dfddcc80"
+        "f0040102030408ff"
+        "000588960d73d7190103f7ef15"
+        "f102aabb030083dfe30d2ef90c8e2221"
+        "68747470733a2f2f612e706f6f6c2e6f70656e74696d657374616d70732e6f7267"
+    )
+    root_sha = hashlib.sha256(b"fossils-golden-ots-v1\n").digest()
+    parsed = parse_ots_proof(golden_ots, expected_signed_sha256=root_sha)
+    assert serialize_ots_proof(parsed) == golden_ots
+    assert parsed.bitcoin_attestations() == [
+        (358391, bytes.fromhex("3948139b19fb155ef152ac16291e063b4bc6c5d724ff01ba87cf2c3453406a98"))
+    ]
+    assert [(att.uri, node.msg) for node, att in parsed.iter_pending_nodes()] == [
+        (
+            "https://a.pool.opentimestamps.org",
+            bytes.fromhex("8ef052868293e1a521b46b3adc026d30f0859c98"),
+        )
+    ]
+
+
 @pytest.mark.live_ots
 @pytest.mark.skipif(
     not os.environ.get("FOSSILS_LIVE_OTS"),
