@@ -77,9 +77,16 @@ def _derive_recipients_cached(
             f"{age_keygen_bin} -y ({detail}); only native age identity files supported by "
             "`age-keygen -y` are allowed for encrypted sync"
         )
+    try:
+        stdout_text = proc.stdout.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(
+            f"cannot decode age recipient(s) from {resolved_path} via {age_keygen_bin} -y "
+            f"(non-UTF-8 output: {exc})"
+        ) from exc
     recipients = [
         line.strip()
-        for line in proc.stdout.decode("utf-8", errors="strict").splitlines()
+        for line in stdout_text.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
     if not recipients:

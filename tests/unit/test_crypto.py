@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -317,3 +318,26 @@ def test_age_recipient_targets_digest_supports_pq_via_age_keygen_and_fails_close
 
     with pytest.raises(ConfigError, match="age-keygen -y"):
         age_recipient_targets_digest([], [str(bad_id)])
+
+
+def test_age_recipient_targets_digest_rejects_non_utf8_keygen_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    id_file = tmp_path / "non_utf8_out.key"
+    id_file.write_text("AGE-SECRET-KEY-1FAKE\n", encoding="utf-8")
+
+    def _fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(
+            args=["age-keygen", "-y"],
+            returncode=0,
+            stdout=b"\xff\xfe\n",
+            stderr=b"",
+        )
+
+    monkeypatch.setattr("fossils.age.subprocess.run", _fake_run)
+    with pytest.raises(ConfigError, match="non-UTF-8") as exc_info:
+        age_recipient_targets_digest([], [str(id_file)])
+    msg = str(exc_info.value)
+    assert str(id_file.resolve()) in msg
+    assert "age-keygen -y" in msg

@@ -348,6 +348,21 @@ def test_bitcoin_core_rpc_verifier_cookie_env_and_validation(tmp_path: Path) -> 
         BitcoinCoreRpcVerifier(rpc_url="http://user:pass@127.0.0.1:8332", cookie_path=cookie_file)
 
 
+def test_bitcoin_core_rpc_verifier_rejects_non_utf8_cookie(tmp_path: Path) -> None:
+    cookie_file = tmp_path / ".cookie"
+    cookie_file.write_bytes(b"__cookie__:supersecret\xff\xfe\n")
+    verifier = BitcoinCoreRpcVerifier(
+        rpc_url="http://127.0.0.1:8332",
+        cookie_path=cookie_file,
+    )
+    with pytest.raises(ConfigError, match="UTF-8") as exc_info:
+        verifier._auth_header()
+    msg = str(exc_info.value)
+    assert str(cookie_file) in msg
+    assert "supersecret" not in msg
+    assert "__cookie__" not in msg
+
+
 def test_native_ots_backend_end_to_end_stamp_upgrade_verify_and_security_guards() -> None:
     """Full stamp -> pending -> upgrade -> strict verify cycle against local HTTP calendars."""
     state: dict[str, object] = {"confirmed": False, "commits": {}}
