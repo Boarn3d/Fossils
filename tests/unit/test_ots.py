@@ -9,17 +9,16 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import (
-    BITCOIN_ATTESTATION_TAG,
-    OTS_HEADER_MAGIC,
-    OTS_OP_SHA256,
-    encode_varuint,
-    make_fake_ots_proof,
-    make_pending_ots_proof,
-)
+from conftest import make_fake_ots_proof, make_pending_ots_proof
 
 from fossils.git import FossilsError, VerificationError
 from fossils.ots import MAX_OTS_BYTES, CliOtsBackend, OtsResult, PendingOtsError
+from fossils.ots.wire import (
+    OP_SHA256,
+    OTS_HEADER_MAGIC,
+    OTS_V1_SHA256_PREFIX,
+    BitcoinAttestation,
+)
 
 
 def _info_stdout(signed_bytes: bytes, *heights: int, include_pending: bool = False) -> bytes:
@@ -105,7 +104,7 @@ def test_cli_ots_backend_inspect_structure_via_ots_info(monkeypatch: pytest.Monk
     with pytest.raises(VerificationError, match="empty OTS proof"):
         backend.verify_strict(signed, b"")
 
-    truncated_ots = OTS_HEADER_MAGIC + b"\x01" + bytes([OTS_OP_SHA256]) + (b"\x00" * 31)
+    truncated_ots = OTS_V1_SHA256_PREFIX + (b"\x00" * 31)
     assert len(truncated_ots) == 64
     with pytest.raises(VerificationError, match="v1 SHA-256 header"):
         backend.inspect_structure(truncated_ots, expected_signed_sha256=expected_sha256)
@@ -313,15 +312,13 @@ def test_real_ots_binary_cli_contract() -> None:
         )
 
     # Malformed proof with duplicate OpSHA256 at the same timestamp node is rejected by real `ots`.
-    leaf = b"\x00" + BITCOIN_ATTESTATION_TAG + encode_varuint(3) + encode_varuint(800001)
+    leaf = BitcoinAttestation(800001).serialize()
     bad_ots = (
-        OTS_HEADER_MAGIC
-        + encode_varuint(1)
-        + bytes([OTS_OP_SHA256])
+        OTS_V1_SHA256_PREFIX
         + expected_sha256
-        + bytes([0xFF, OTS_OP_SHA256])
+        + bytes([0xFF, OP_SHA256])
         + leaf
-        + bytes([OTS_OP_SHA256])
+        + bytes([OP_SHA256])
         + leaf
     )
     with pytest.raises(VerificationError):
