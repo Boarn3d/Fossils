@@ -10,7 +10,7 @@ For wire/storage formats and manual disaster recovery, see [docs/PROTOCOL.md](./
 
 | Threat | How Fossils Defends Against It |
 | --- | --- |
-| **Proof forgery or backdating** | RFC 6962 `merkle-v1` root + OpenSSH Ed25519 signature (`fossils-v2`) + Bitcoin OpenTimestamps (`signed.ots`). Every Bitcoin attestation branch in `.ots` is verified; a proof cannot smuggle a fake earlier height. |
+| **Proof forgery or backdating** | RFC 6962-style `merkle-v1` root + OpenSSH Ed25519 signature (`fossils-v2`) + Bitcoin OpenTimestamps (`signed.ots`). Every Bitcoin attestation branch in `.ots` is verified; a proof cannot smuggle a fake earlier height. |
 | **Silent proof stripping across devices** | `refs/fossils/records` is a grow-only G-Set verified across full history (`validate_records_history`); pulling or pushing a history that drops admitted proofs fails closed. |
 | **Ciphertext eavesdropping / tampering on sync remote** | `age` AEAD encryption over Git bundles (`base.age`, `delta/*.age`). The inner `base.age` also seals `refs/fossils/recipients` so recipient-set drift is detected without leaking outer metadata. |
 | **Work leakage on public proof branch** | `publish` builds an isolated tree via Git plumbing (`hash-object` / `mktree` / `commit-tree`) containing only `README.md`, `VERIFY.md`, and `proofs/`—never work files, snapshots, `inclusion.json`, or private Git history. |
@@ -43,8 +43,11 @@ These are properties users often assume a timestamping or encrypted-backup tool 
 6. **Removing an `age` key does not revoke past ciphertext**
    Running `fossils epush --full` after removing a compromised or retired `age` recipient re-encrypts the new `base.age` so future backups exclude that key, but anyone who already copied earlier ciphertext from the remote or host backups can still decrypt those historical snapshots.
 
-7. **Crash atomicity vs. hardware power-loss durability**
-   Fossils uses staged directory renames (`pending/`, `export`), atomic Git ref updates, and non-destructive cache swaps so crashes, network drops, or aborted runs leave previously committed state intact. Fossils does not issue explicit `fsync` barriers or override Git's `core.fsync`; sudden hardware power-loss durability depends on the host OS, filesystem, and Git settings.
+7. **Atomicity boundaries vs. hardware power-loss durability**
+   Fossils separates three distinct guarantees:
+   - **Verify-before-apply**: Authoritative local state (`refs/heads/<work_branch>`, working tree, `refs/fossils/records`) is not modified when verification or worktree precondition checks fail (e.g. `epull --strict`).
+   - **Per-object atomic updates**: Individual Git ref moves use compare-and-swap (`old_oid`), and `pending/` / `export` / cache swaps use staged directory renames.
+   - **No cross-object transaction or explicit `fsync`**: Updating working-tree files, `refs/heads/<work_branch>`, and `refs/fossils/records` is not a single multi-object ACID transaction (a concurrent external Git lock on `refs/fossils/records` during apply reports the partial state and retries idempotently; see `E19` in [docs/SYNC_MATRIX.md](./SYNC_MATRIX.md)), and Fossils does not issue explicit `fsync` barriers or override Git's `core.fsync`. Sudden hardware power-loss durability depends on the host OS, filesystem, and Git settings.
 
 ---
 

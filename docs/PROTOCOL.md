@@ -6,7 +6,7 @@ This document specifies the exact on-disk formats, cryptographic constructions, 
 
 | Role | Standard / Tool | Notes |
 | --- | --- | --- |
-| Snapshot commitment | RFC 6962 binary Merkle Tree (`merkle-v1:`) | Deterministic unsalted SHA-256 Merkle tree over raw file bytes and sorted paths; enables both full and selective file-level verification |
+| Snapshot commitment | RFC 6962-style binary Merkle Tree variant (`merkle-v1:`) | Deterministic unsalted SHA-256 Merkle tree over raw file bytes and sorted paths (with domain-separated empty root `SHA256(0x02)`); enables both full and selective file-level verification |
 | Author signature | OpenSSH Ed25519 (`ssh-keygen -Y`) | Detached signature under namespace `fossils-v2` |
 | Timestamp anchor | OpenTimestamps v1 (built-in pure-Python client; optional `ots` CLI) | SHA-256 root hash anchored to Bitcoin block headers; verified via local Bitcoin Core RPC or a strict multi-source public API quorum (default 3-of-4 independent sources with 80-byte PoW header checks) |
 | Sync encryption | `age` v1 (`age -e` / `age -d`) | Streaming AEAD encryption of standard `git bundle` files |
@@ -22,10 +22,10 @@ Given a Git tree or exported `work/` directory:
 1. Walk all regular files (rejecting symlinks, submodules, Git LFS v1 pointers, FIFOs/devices, control characters, backslashes (`\`), Windows-forbidden characters `< > : " | ? *`, path segments ending with a space or period, Windows reserved device names `CON`/`PRN`/`AUX`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9` with or without extensions, empty/`.`/`..` segments, `.git` components, non-UTF-8 paths, and case-folding path collisions).
 2. Read each file's raw bytes as-is (no CRLF conversion, no Unicode normalization). Ignore empty directories, file permissions, and timestamps.
 3. Sort relative paths (using `/` separators, no leading `/`) by UTF-8 byte order ascending.
-4. Compute the RFC 6962 binary Merkle Tree root with domain-separated SHA-256 hashes (preventing second-preimage attacks):
+4. Compute the RFC 6962-style binary Merkle Tree root with domain-separated SHA-256 hashes (preventing second-preimage attacks; `EmptyRoot = SHA256(0x02)` is a deliberate domain-separated variant of RFC 6962 Section 2.1's `SHA256("")`):
 
 ```text
-EmptyRoot         = SHA256(0x02)                                     # 0 files
+EmptyRoot         = SHA256(0x02)                                     # 0 files (variant; RFC 6962 §2.1 uses SHA256(""))
 Leaf(path, bytes) = SHA256(0x00 || SHA256(bytes) || UTF8(path))      # 32-byte file hash + UTF-8 path
 Node(L, R)        = SHA256(0x01 || L || R)                           # 32-byte L + 32-byte R
 
@@ -83,7 +83,7 @@ Because the Merkle tree is deterministic and unsalted, any holder of the full sn
     ]
   }
   ```
-- Each `audit_path` lists the bottom-up sibling hashes along the RFC 6962 path from leaf `index` to the root (`(index, tree_size)` uniquely determines every left/right concatenation order and exact path length).
+- Each `audit_path` lists the bottom-up sibling hashes along the RFC 6962-style path from leaf `index` to the root (`(index, tree_size)` uniquely determines every left/right concatenation order and exact path length).
 - **Disclosure boundaries (inclusion vs. completeness)**: Selective disclosure proves *inclusion* (that each disclosed file existed with those exact bytes and path in the snapshot), not *completeness* (it does not prove that every file in a directory was disclosed or that no surrounding context was withheld; full context requires full-snapshot verification). It hides undisclosed filenames and contents, while revealing `tree_size` (total file count), each disclosed file's sorted `index`, and sibling hashes along the audit path (for an unsalted tree, a verifier who independently guesses an exact adjacent low-entropy file's path and contents could test that guess against a leaf-level sibling hash).
 - **Size bound**: `inclusion.json` stores one audit path per disclosed file and is capped at 16 MiB on both export and verify. It is intended for disclosing single files or moderate subsets; when disclosing nearly an entire large repository, use a full export instead. Because `inclusion.json` is generated offline on demand and never anchored on-chain, more compact formats (such as Merkle multiproofs) can be added later without affecting existing `merkle-v1` proofs.
 
@@ -166,7 +166,7 @@ The encrypted remote branch stores only `age`-encrypted Git bundles—no plainte
    - Record remote tracking refs (`refs/fossils/remote/work`, `refs/fossils/remote/records`).
    - Verify remote `refs/fossils/records` (G-Set monotonicity, normalized snapshots, Ed25519 signatures against trusted fingerprints, and strict Bitcoin OTS verification) before updating local `refs/fossils/records`. If keys are not yet trusted or OTS verification cannot run offline, work is still recovered while formal records remain deferred in `refs/fossils/remote/records`.
    - Fast-forward the local work branch only when checked out cleanly, passing `--no-overwrite-ignore` so ignored local files are never overwritten.
-   - By default, `epull` exits `0` after safely updating `refs/fossils/remote/*` even when formal records are `deferred`/`untrusted_pending` or the work branch is `dirty_skipped`/`diverged`/`branch_not_checked_out` (so work can still be recovered when an OTS node or trust entry is temporarily missing). Passing `--strict` is atomic with respect to local authoritative state: if either records verification fails (`VerificationError`, exit `3`) or the work branch cannot be cleanly updated (`ConflictError`, exit `4`), `epull --strict` leaves local `refs/heads/<workBranch>`, working-tree files, and local `refs/fossils/records` untouched.
+   - By default, `epull` exits `0` after safely updating `refs/fossils/remote/*` even when formal records are `deferred`/`untrusted_pending` or the work branch is `dirty_skipped`/`diverged`/`branch_not_checked_out` (so work can still be recovered when an OTS node or trust entry is temporarily missing). Passing `--strict` enforces **verify-before-apply** for local authoritative state: if either records verification fails (`VerificationError`, exit `3`) or the work branch cannot be cleanly updated (`ConflictError`, exit `4`), `epull --strict` leaves local `refs/heads/<workBranch>`, working-tree files, and local `refs/fossils/records` untouched. Individual Git ref updates use compare-and-swap (`old_oid`), not a single cross-object transaction spanning working-tree files and multiple refs: if an external Git lock races `refs/fossils/records` after `work_branch` advances (see Sync Matrix `E19`), `epull --strict` exits `4`, reports the partial state, and re-running `epull --strict` idempotently completes `refs/fossils/records`.
 
 ---
 
@@ -288,4 +288,4 @@ See [docs/SECURITY.md](./SECURITY.md) for the full threat model, network/HTTP cl
   - **Existence & signature ≠ legal authorship**: Proofs establish snapshot existence and signing-key possession no later than a Bitcoin block time; real-world identity and legal ownership require external evidence.
   - **Remote & network metadata**: The encrypted sync host observes ciphertext sizes, chunk counts, push timing, and outer commit history; published proofs expose digests, public keys, signatures, and timestamps.
   - **Sync scope, freshness & availability**: Encrypted sync covers only `work_branch` and `refs/fossils/records` (Git LFS v1 pointer blobs are refused fail-closed in `stamp`, `verify`, and `epush`). A single untrusted remote cannot prove rollback freshness if all local devices are lost.
-  - **Crash atomicity vs. hardware power-loss durability**: Fossils uses staged renames, atomic Git ref transactions, and non-destructive cache swaps, without issuing explicit `fsync` barriers or overriding Git's `core.fsync`.
+  - **Atomicity scope vs. power-loss durability**: Fossils verifies before modifying authoritative state and uses staged directory renames, per-ref Git CAS updates, and non-destructive cache swaps, rather than cross-object ACID transactions across the working tree and multiple refs or explicit `fsync` barriers.

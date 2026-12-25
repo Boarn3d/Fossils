@@ -195,7 +195,7 @@ ots_bin = "ots"
    - `[keys].signing_key` (and `[keys].trusted_fingerprints` if other devices use different Ed25519 keys),
    - `[keys].age_identities` (and `[keys].age_recipients` listing every other device's `age1...` public key),
    - `[sync]` (`work_branch`, `remote`, `remote_branch`).
-3. Pull and verify atomically:
+3. Pull with strict verify-before-apply checks:
    ```sh
    fossils epull --strict
    ```
