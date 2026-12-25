@@ -111,15 +111,18 @@ def _normalize_url_key(url: str) -> str:
                 else parsed.path
             )
             local_path = url2pathname(raw_path)
+            return _strip_git_suffix(os.path.normcase(str(Path(local_path).resolve())))
         except (ValueError, OSError) as exc:
             raise ConfigError(f"invalid URL: {redact_url(url)!r}") from exc
-        return _strip_git_suffix(os.path.normcase(str(Path(local_path).resolve())))
     if not is_local_path(text):
         host, port, path = _parse_network_url(text)
         host_fmt = f"[{host}]" if ":" in host else host
         netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
         return f"net://{netloc}/{path}"
-    return _strip_git_suffix(os.path.normcase(str(Path(text).expanduser().resolve())))
+    try:
+        return _strip_git_suffix(os.path.normcase(str(Path(text).expanduser().resolve())))
+    except (ValueError, OSError) as exc:
+        raise ConfigError(f"invalid path: {redact_url(url)!r}") from exc
 
 
 def _guard_publish_target(repo: WorkRepo, config: Config, target_url: str, branch: str) -> None:

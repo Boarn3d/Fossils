@@ -620,6 +620,7 @@ def test_is_local_path_distinguishes_windows_paths_from_urls() -> None:
         "ssh://git@example.com/org/repo.git",
         "file:///C:/Users/alice/vault.git",
         "git@github.com:org/repo.git",
+        "g:repo.git",
         "myhost:repos/vault.git",
         "[2001:db8::1]:repos/vault.git",
     ):

@@ -397,6 +397,11 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
     )
     assert _normalize_url_key(str(bare_git_repo)) == _normalize_url_key(bare_git_repo.as_uri())
     assert not _normalize_url_key(r"C:\Users\alice\vault.git").startswith("net://")
+    assert _normalize_url_key("g:org/repo.git") == _normalize_url_key("ssh://g/org/repo")
+    with pytest.raises(ConfigError):
+        _normalize_url_key("file:///%00")
+    with pytest.raises(ConfigError):
+        _normalize_url_key("bad\x00path")
     write_config(
         dev,
         signing_key=ssh_ed25519_key,

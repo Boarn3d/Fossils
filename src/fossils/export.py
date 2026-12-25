@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import tempfile
@@ -123,10 +124,15 @@ def _write_proof_and_commit_stage(
         # Windows refuses replacing an existing (even empty) directory via MoveFileExW.
         # `rmdir()` still fails closed if another writer populated `dest` concurrently.
         if dest_resolved.is_dir() and not dest_resolved.is_symlink():
+            removed_dest = False
             try:
                 dest_resolved.rmdir()
+                removed_dest = True
                 stage_dir.replace(dest_resolved)
             except OSError as retry_exc:
+                if removed_dest and not dest_resolved.exists():
+                    with contextlib.suppress(OSError):
+                        dest_resolved.mkdir(exist_ok=True)
                 raise ConfigError(
                     f"export destination became non-empty or unavailable: {dest} ({retry_exc})"
                 ) from retry_exc

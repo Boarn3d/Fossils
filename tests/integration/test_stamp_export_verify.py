@@ -158,6 +158,27 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     assert res_win.proof_id == pid_earlier
     assert (export_dir_win / "proof" / "digest.merkle-v1").is_file()
 
+    # If the retry replace also fails, the pre-existing empty destination dir must be restored.
+    export_dir_restore = tmp_path / "export_empty_restore"
+    export_dir_restore.mkdir()
+
+    def _always_fail_replace(self: Path, target: Path) -> Path:
+        if target == export_dir_restore.resolve():
+            raise PermissionError("simulated persistent ACL failure")
+        return orig_replace(self, target)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Path, "replace", _always_fail_replace)
+        with pytest.raises(ConfigError):
+            export_proof(
+                repo,
+                cfg,
+                version=v1_hex,
+                dest=export_dir_restore,
+                ots_backend=offline_backend,
+            )
+    assert export_dir_restore.is_dir() and not any(export_dir_restore.iterdir())
+
     # Exporting into non-empty directory must fail with ConfigError.
     with pytest.raises(ConfigError):
         export_proof(

@@ -240,7 +240,12 @@ def is_local_path(target: str) -> bool:
     """Return True if a Git target string is a local filesystem path rather than a URL or SCP spec."""
     if "://" in target:
         return False
-    if (len(target) >= 2 and target[0].isalpha() and target[1] == ":") or target.startswith("\\\\"):
+    if (
+        len(target) >= 2
+        and target[0].isalpha()
+        and target[1] == ":"
+        and (len(target) == 2 or target[2] in "/\\")
+    ) or target.startswith("\\\\"):
         return True
     return ":" not in target.split("/", 1)[0]
 
