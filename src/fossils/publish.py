@@ -139,42 +139,48 @@ def _guard_publish_target(repo: WorkRepo, config: Config, target_url: str, branc
         raise ConfigError(f"refusing to publish onto local work branch {branch!r}")
 
 
-def _select_and_verify_proofs(
+def _select_all_proofs(
     repo: Repo,
     records_oid: str,
     *,
-    version: str | None,
-    publish_all: bool,
     trusted_fps: frozenset[str],
     backend: OtsBackend,
     remote_proofs: dict[tuple[str, str], ProofMaterials],
 ) -> dict[tuple[str, str], ProofMaterials]:
-    """Read ONLY `proofs/` from `records_oid` (never touching `snapshots/`) and strictly verify."""
-    if publish_all:
-        proofs_tree = repo.resolve_ref(f"{records_oid}:proofs")
-        if proofs_tree is None:
-            raise VerificationError("no formal proofs found in refs/fossils/records")
-        _, local_proofs = read_proofs_subtree_batch(repo, proofs_tree)
-        if not local_proofs:
-            raise VerificationError("no formal proofs found in refs/fossils/records")
-        for (m_hex, pid), materials in sorted(local_proofs.items()):
-            if (m_hex, pid) in remote_proofs:
-                if remote_proofs[(m_hex, pid)] != materials:
-                    raise VerificationError(
-                        f"immutable proof path conflict at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
-                    )
-                continue
-            verify_proof_materials(
-                materials,
-                trusted_fps=trusted_fps,
-                ots_backend=backend,
-                strict_ots=True,
-                expected_m=m_hex,
-                expected_pid=pid,
-            )
-        return local_proofs
+    """Read ONLY `proofs/` from `records_oid` (never `snapshots/`) and strictly verify new proofs."""
+    proofs_tree = repo.resolve_ref(f"{records_oid}:proofs")
+    if proofs_tree is None:
+        raise VerificationError("no formal proofs found in refs/fossils/records")
+    _, local_proofs = read_proofs_subtree_batch(repo, proofs_tree)
+    if not local_proofs:
+        raise VerificationError("no formal proofs found in refs/fossils/records")
+    for (m_hex, pid), materials in sorted(local_proofs.items()):
+        if (m_hex, pid) in remote_proofs:
+            if remote_proofs[(m_hex, pid)] != materials:
+                raise VerificationError(
+                    f"immutable proof path conflict at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
+                )
+            continue
+        verify_proof_materials(
+            materials,
+            trusted_fps=trusted_fps,
+            ots_backend=backend,
+            strict_ots=True,
+            expected_m=m_hex,
+            expected_pid=pid,
+        )
+    return local_proofs
 
-    assert version is not None
+
+def _select_single_proof(
+    repo: Repo,
+    records_oid: str,
+    version: str,
+    *,
+    trusted_fps: frozenset[str],
+    backend: OtsBackend,
+) -> dict[tuple[str, str], ProofMaterials]:
+    """Read and strictly verify the earliest proof for one `version` from `records_oid:proofs/`."""
     m_hex = parse_version_selector(repo, version)
     m_tree = repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}/{m_hex}")
     if m_tree is None:
@@ -308,15 +314,22 @@ def publish_proofs(
                 pub_repo, remote_head
             )
 
-        selected = _select_and_verify_proofs(
-            repo,
-            records_oid,
-            version=version,
-            publish_all=publish_all,
-            trusted_fps=trusted_fps,
-            backend=backend,
-            remote_proofs=remote_proofs,
-        )
+        if version is not None:
+            selected = _select_single_proof(
+                repo,
+                records_oid,
+                version,
+                trusted_fps=trusted_fps,
+                backend=backend,
+            )
+        else:
+            selected = _select_all_proofs(
+                repo,
+                records_oid,
+                trusted_fps=trusted_fps,
+                backend=backend,
+                remote_proofs=remote_proofs,
+            )
 
         merged_proofs = dict(remote_proofs)
         newly_added: list[str] = []
