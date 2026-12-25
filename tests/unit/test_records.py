@@ -92,18 +92,39 @@ def test_validate_digest_merkle_v1_and_proof_id_framing() -> None:
 
 def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
     c1 = commit_files(tmp_git_repo, {"a.md": b"A\n", "b.md": b"B"})
+    git(tmp_git_repo, "tag", "v0.1.0", c1)
     repo = Repo.open(tmp_git_repo)
     expected_m = "bd49a2a4d85174a1c5f602e1f5f194623cae80adeb37f9b9d842e5b8dd8f76ed"
 
-    assert parse_version_selector(repo, "HEAD") == expected_m
-    assert parse_version_selector(repo, c1[:7]) == expected_m
-    assert (
-        parse_version_selector(repo, "merkle-v1:vUmipNhRdKHF9gLh9fGUYjyugK3rN/m52ELluN2Pdu0=")
-        == expected_m
-    )
+    # Accepts exact Git tags and >=8-char commit OID prefixes (or full OIDs).
+    assert parse_version_selector(repo, "v0.1.0") == expected_m
+    assert parse_version_selector(repo, c1[:8]) == expected_m
+    assert parse_version_selector(repo, c1) == expected_m
 
+    # Accepts >=8-char merkle-v1 digest hex prefixes when present in refs/fossils/records
+    # (even if no commit matches, e.g., after history rewrites).
+    blob_oid = repo.hash_object_write(b"stub")
+    leaf = repo.mktree([TreeEntry("100644", "blob", blob_oid, b"digest.merkle-v1")])
+    m_dir = repo.mktree([TreeEntry("040000", "tree", leaf, ("p" * 64).encode("ascii"))])
+    scheme = repo.mktree([TreeEntry("040000", "tree", m_dir, expected_m.encode("ascii"))])
+    proofs = repo.mktree([TreeEntry("040000", "tree", scheme, b"merkle-v1")])
+    rec_root = repo.mktree([TreeEntry("040000", "tree", proofs, b"proofs")])
+    rec_commit = repo.commit_tree(rec_root, [], "records")
+    repo.update_refs_atomic([("refs/fossils/records", rec_commit, None)])
+    assert parse_version_selector(repo, expected_m[:8]) == expected_m
+    assert parse_version_selector(repo, expected_m) == expected_m
+
+    # Rejects moving refs (HEAD/main/HEAD~1), merkle-v1:<base64>, <8-char prefixes, and branches.
+    git(tmp_git_repo, "branch", "deadbeef", c1)
     for bad in (
         "",
+        "HEAD",
+        "HEAD~0",
+        "main",
+        "deadbeef",
+        c1[:7],
+        expected_m[:7],
+        "merkle-v1:vUmipNhRdKHF9gLh9fGUYjyugK3rN/m52ELluN2Pdu0=",
         "merkle-v1:invalid",
         f"merkle-v1-hex:{expected_m}",
         "h1:d1qlo+v86jD69+vuMm3hwQ7M7YeHOQXvrFBgf8uzytM=",

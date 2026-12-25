@@ -65,6 +65,54 @@ class TreeEntry:
     path: bytes
 
 
+@dataclass(frozen=True)
+class CommitSummary:
+    """Read-only summary of a Git commit for status alignment and offline search."""
+
+    oid: str
+    tree_oid: str
+    date_iso: str
+    tags: tuple[str, ...]
+    subject: str
+
+
+_COMMIT_LOG_FORMAT = "%H%x1f%T%x1f%cI%x1f%D%x1f%s"
+
+
+def _sanitize_subject(text: str) -> str:
+    return "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in text).strip()
+
+
+def _parse_commit_summaries(data: bytes) -> list[CommitSummary]:
+    entries: list[CommitSummary] = []
+    for record in data.split(b"\x00"):
+        if not record:
+            continue
+        parts = record.split(b"\x1f", 4)
+        if len(parts) != 5:
+            continue
+        oid = parts[0].decode("ascii", errors="replace").strip()
+        tree_oid = parts[1].decode("ascii", errors="replace").strip()
+        date_iso = parts[2].decode("ascii", errors="replace").strip()
+        deco = parts[3].decode("utf-8", errors="replace").strip()
+        subject = _sanitize_subject(parts[4].decode("utf-8", errors="replace"))
+        tags: list[str] = []
+        if deco:
+            for item in deco.split(", "):
+                if item.startswith("tag: "):
+                    tags.append(item[5:])
+        entries.append(
+            CommitSummary(
+                oid=oid,
+                tree_oid=tree_oid,
+                date_iso=date_iso,
+                tags=tuple(tags),
+                subject=subject,
+            )
+        )
+    return entries
+
+
 def redact_url(text: str) -> str:
     """Mask embedded credentials (`scheme://userinfo@`) in URLs or error messages."""
     return _URL_CRED_RE.sub(r"\1***@", text)
@@ -322,6 +370,97 @@ class Repo:
         if not rev or any(ch in rev for ch in ("\x00", "\n", "\r")):
             return None
         return self.resolve_ref(f"{rev}^{{commit}}")
+
+    def resolve_tag_commit(self, tag: str) -> str | None:
+        """Resolve an exact Git tag (`refs/tags/<tag>`) to its commit OID, or None if absent."""
+        if not tag or any(ch in tag for ch in ("\x00", "\n", "\r")):
+            return None
+        full_ref = f"refs/tags/{tag}"
+        probe = self._git(["show-ref", "--verify", "--quiet", full_ref], check=False)
+        if probe.returncode != 0:
+            return None
+        return self.resolve_commit(full_ref)
+
+    def resolve_commit_prefix(self, hex_prefix: str) -> str | None:
+        """Resolve an 8..64-char hex OID prefix strictly against Git commits (never branch names)."""
+        low = hex_prefix.lower()
+        if len(low) in (40, 64):
+            candidates = [low]
+        else:
+            proc = self._git(["rev-parse", f"--disambiguate={low}"], check=False)
+            if proc.returncode != 0:
+                return None
+            candidates = [
+                line.decode("ascii", errors="replace").strip()
+                for line in proc.stdout.splitlines()
+                if line.strip()
+            ]
+        if not candidates:
+            return None
+        payload = ("\n".join(candidates) + "\n").encode("ascii")
+        chk = self._git(["cat-file", "--batch-check"], input_bytes=payload, check=False)
+        if chk.returncode != 0:
+            return None
+        commits = [
+            parts[0].decode("ascii")
+            for line in chk.stdout.splitlines()
+            if len(parts := line.split(b" ")) == 3 and parts[1] == b"commit"
+        ]
+        if len(commits) > 1:
+            raise ConfigError(f"ambiguous Git commit prefix: {hex_prefix!r}")
+        return commits[0] if commits else None
+
+    def commit_summaries(self, oids: Sequence[str]) -> dict[str, CommitSummary]:
+        """Fetch tag/subject/date summaries for existing commit OIDs in one batched Git call."""
+        unique = [oid for oid in dict.fromkeys(oids) if _OID_RE.fullmatch(oid)]
+        if not unique:
+            return {}
+        payload = ("\n".join(unique) + "\n").encode("ascii")
+        chk = self._git(["cat-file", "--batch-check"], input_bytes=payload, check=False)
+        if chk.returncode != 0:
+            return {}
+        existing = [
+            parts[0].decode("ascii")
+            for line in chk.stdout.splitlines()
+            if len(parts := line.split(b" ")) == 3 and parts[1] == b"commit"
+        ]
+        if not existing:
+            return {}
+        proc = self._git(
+            [
+                "log",
+                "--no-walk=unsorted",
+                "-z",
+                "--decorate=short",
+                "--decorate-refs=refs/tags/*",
+                f"--format={_COMMIT_LOG_FORMAT}",
+                "--end-of-options",
+                *existing,
+            ],
+            check=False,
+        )
+        if proc.returncode != 0:
+            return {}
+        return {summary.oid: summary for summary in _parse_commit_summaries(proc.stdout)}
+
+    def list_work_commits(self) -> list[CommitSummary]:
+        """List all reachable non-Fossils commits (newest first) in one Git call."""
+        args = [
+            "log",
+            "-z",
+            "--decorate=short",
+            "--decorate-refs=refs/tags/*",
+            f"--format={_COMMIT_LOG_FORMAT}",
+            "--exclude=refs/fossils/*",
+            "--all",
+        ]
+        head_oid = self.resolve_commit("HEAD")
+        if head_oid is not None:
+            args.append(head_oid)
+        proc = self._git(args, check=False)
+        if proc.returncode != 0:
+            return []
+        return _parse_commit_summaries(proc.stdout)
 
     def is_ancestor(self, ancestor: str, descendant: str) -> bool:
         """Return True if `ancestor` is an ancestor of `descendant`."""

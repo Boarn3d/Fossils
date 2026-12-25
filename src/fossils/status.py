@@ -9,14 +9,17 @@ from pathlib import Path
 
 from fossils import __version__
 from fossils.config import Config
-from fossils.git import ConfigError, FossilsError, Repo, redact_url
+from fossils.git import CommitSummary, ConfigError, FossilsError, Repo, redact_url
+from fossils.merkle import DIGEST_SCHEME
 from fossils.ots import describe_ots_verification
-from fossils.records import RECORDS_REF
+from fossils.records import RECORDS_REF, align_digests_to_commits
 from fossils.signing import derive_public_key, public_key_fingerprint, resolve_signing_key_path
-from fossils.stamp import list_pending_ids
+from fossils.stamp import list_pending_entries
 from fossils.sync import REMOTE_RECORDS_REF, REMOTE_WORK_REF
 
 _TOOL_TIMEOUT_SECONDS = 5
+_STATUS_CONFIRMED_LIMIT = 5
+_SUBJECT_MAX_CHARS = 60
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,17 @@ class SyncState:
 
 
 @dataclass(frozen=True)
+class AlignedProofItem:
+    """Display summary for one confirmed snapshot or pending request aligned to Git."""
+
+    short_id: str
+    commit: CommitSummary | None = None
+    commit_oid_hint: str | None = None
+    proof_count: int = 1
+    unreadable: bool = False
+
+
+@dataclass(frozen=True)
 class StatusReport:
     """Aggregated read-only status snapshot."""
 
@@ -52,7 +66,8 @@ class StatusReport:
     signing_key_fingerprint: str | None = None
     effective_trusted_fingerprints: tuple[str, ...] = ()
     proof_count: int = 0
-    pending_ids: tuple[str, ...] = ()
+    confirmed_items: tuple[AlignedProofItem, ...] = ()
+    pending_items: tuple[AlignedProofItem, ...] = ()
     work_sync: SyncState | None = None
     records_sync: SyncState | None = None
 
@@ -63,6 +78,26 @@ def _first_line(*streams: bytes) -> str | None:
             if stripped := line.strip():
                 return stripped
     return None
+
+
+def _truncate_subject(subject: str, limit: int = _SUBJECT_MAX_CHARS) -> str:
+    if len(subject) <= limit:
+        return subject
+    return subject[: limit - 3].rstrip() + "..."
+
+
+def format_aligned_commit(
+    short_id: str,
+    commit: CommitSummary,
+    *,
+    subject_limit: int = _SUBJECT_MAX_CHARS,
+) -> str:
+    """Format a Style-C aligned line: `<8hex>  [<8commit>] (tag)  <subject>`."""
+    head = f"{short_id}  [{commit.oid[:8]}]"
+    if commit.tags:
+        head += f" ({', '.join(commit.tags)})"
+    subj = _truncate_subject(commit.subject, subject_limit) if commit.subject else ""
+    return f"{head}  {subj}" if subj else head
 
 
 def _probe_tool(name: str, binary: str, version_args: tuple[str, ...]) -> ToolStatus:
@@ -114,19 +149,88 @@ def _probe_tools(config: Config | None = None) -> tuple[ToolStatus, ...]:
     )
 
 
-def _count_formal_proofs(repo: Repo) -> int:
+def _collect_confirmed_items(repo: Repo) -> tuple[int, tuple[AlignedProofItem, ...]]:
+    """Count formal proofs and align confirmed snapshots to local commits (newest first)."""
     records_oid = repo.resolve_ref(RECORDS_REF)
     if records_oid is None:
-        return 0
+        return 0, ()
     proofs_oid = repo.resolve_ref(f"{records_oid}:proofs")
     if proofs_oid is None:
-        return 0
-    proof_dirs = {
-        (parts[1], parts[2])
-        for entry in repo.ls_tree_recursive(proofs_oid)
-        if len(parts := entry.path.split(b"/")) >= 4 and parts[0] == b"merkle-v1"
-    }
-    return len(proof_dirs)
+        return 0, ()
+
+    scheme_b = DIGEST_SCHEME.encode("ascii")
+    pids_by_m: dict[str, set[str]] = {}
+    for entry in repo.ls_tree_recursive(proofs_oid):
+        parts = entry.path.split(b"/")
+        if len(parts) >= 4 and parts[0] == scheme_b:
+            m_hex = parts[1].decode("ascii", errors="replace")
+            pid = parts[2].decode("ascii", errors="replace")
+            pids_by_m.setdefault(m_hex, set()).add(pid)
+    if not pids_by_m:
+        return 0, ()
+
+    total_proofs = sum(len(pids) for pids in pids_by_m.values())
+    snapshot_tree_oids: dict[str, str] = {}
+    snaps_oid = repo.resolve_ref(f"{records_oid}:snapshots/{DIGEST_SCHEME}")
+    if snaps_oid is not None:
+        for entry in repo.ls_tree(snaps_oid):
+            if entry.obj_type == "tree":
+                snapshot_tree_oids[entry.path.decode("ascii", errors="replace")] = entry.oid
+
+    work_commits = repo.list_work_commits()
+    commit_rank = {commit.oid: idx for idx, commit in enumerate(work_commits)}
+    aligned = align_digests_to_commits(
+        repo,
+        set(pids_by_m),
+        snapshot_tree_oids=snapshot_tree_oids,
+        commits=work_commits,
+    )
+
+    ranked: list[tuple[int, str, AlignedProofItem]] = []
+    unmatched_rank = len(work_commits)
+    for m_hex, pids in pids_by_m.items():
+        commits = aligned.get(m_hex, ())
+        primary = commits[0] if commits else None
+        rank = commit_rank[primary.oid] if primary is not None else unmatched_rank
+        ranked.append(
+            (
+                rank,
+                m_hex,
+                AlignedProofItem(
+                    short_id=m_hex[:8],
+                    commit=primary,
+                    proof_count=len(pids),
+                ),
+            )
+        )
+    ranked.sort(key=lambda row: (row[0], row[1]))
+    return total_proofs, tuple(item for _, _, item in ranked)
+
+
+def _collect_pending_items(repo: Repo) -> tuple[AlignedProofItem, ...]:
+    """Read local pending directories and batch-resolve their anchored commits."""
+    entries = list_pending_entries(repo)
+    if not entries:
+        return ()
+    summaries = repo.commit_summaries(
+        [entry.commit_oid for entry in entries if entry.commit_oid is not None]
+    )
+    items: list[AlignedProofItem] = []
+    for entry in entries:
+        commit = summaries.get(entry.commit_oid) if entry.commit_oid is not None else None
+        if entry.unreadable and commit is None and entry.commit_oid is None:
+            items.append(AlignedProofItem(short_id=entry.request_id, unreadable=True))
+            continue
+        short_id = (entry.digest_hex or entry.request_id)[:8]
+        items.append(
+            AlignedProofItem(
+                short_id=short_id,
+                commit=commit,
+                commit_oid_hint=entry.commit_oid,
+                unreadable=entry.unreadable,
+            )
+        )
+    return tuple(items)
 
 
 def _compute_sync_state(repo: Repo, local_ref: str, remote_ref: str) -> SyncState:
@@ -185,6 +289,7 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
         if config.work_branch is not None
         else None
     )
+    proof_count, confirmed_items = _collect_confirmed_items(repo)
     return StatusReport(
         in_repo=True,
         tools=tools,
@@ -195,8 +300,9 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
         signing_key_exists=signing_key_exists,
         signing_key_fingerprint=signing_key_fp,
         effective_trusted_fingerprints=tuple(effective_trusted),
-        proof_count=_count_formal_proofs(repo),
-        pending_ids=list_pending_ids(repo),
+        proof_count=proof_count,
+        confirmed_items=confirmed_items,
+        pending_items=_collect_pending_items(repo),
         work_sync=work_sync,
         records_sync=_compute_sync_state(repo, RECORDS_REF, REMOTE_RECORDS_REF),
     )
@@ -218,6 +324,19 @@ def _format_sync(sync: SyncState) -> str:
             return f"diverged (+{sync.ahead}/-{sync.behind})"
         case _:
             return sync.state
+
+
+def _format_aligned_item(item: AlignedProofItem, *, is_pending: bool) -> str:
+    suffix = f"  ({item.proof_count} proofs)" if item.proof_count > 1 else ""
+    if item.commit is not None:
+        return f"    - {format_aligned_commit(item.short_id, item.commit)}{suffix}"
+    if item.unreadable:
+        return f"    - {item.short_id}  (unreadable metadata)"
+    if is_pending and item.commit_oid_hint is not None:
+        return f"    - {item.short_id}  [{item.commit_oid_hint[:8]}] (commit missing)"
+    if is_pending:
+        return f"    - {item.short_id}  (commit unknown)"
+    return f"    - {item.short_id}  (snapshot only; no matching commit){suffix}"
 
 
 def format_status(report: StatusReport) -> str:
@@ -273,23 +392,23 @@ def format_status(report: StatusReport) -> str:
     else:
         lines.append("  trusted:     (none)")
 
+    lines.extend(["", "Proofs (local):", f"  confirmed:   {report.proof_count}"])
+    for item in report.confirmed_items[:_STATUS_CONFIRMED_LIMIT]:
+        lines.append(_format_aligned_item(item, is_pending=False))
+    hidden_confirmed = len(report.confirmed_items) - _STATUS_CONFIRMED_LIMIT
+    if hidden_confirmed > 0:
+        lines.append(f"    ... and {hidden_confirmed} more (use `fossils search` to inspect)")
+
     pending_header = (
-        f"  pending:     {len(report.pending_ids)} "
+        f"  pending:     {len(report.pending_items)} "
         "(waiting for Bitcoin; run `fossils stamp --update`)"
-        if report.pending_ids
+        if report.pending_items
         else "  pending:     0"
     )
-    lines.extend(
-        [
-            "",
-            "Proofs (local):",
-            f"  confirmed:   {report.proof_count}",
-            pending_header,
-            *(f"    - {req_id}" for req_id in report.pending_ids),
-            "",
-            "Channels:",
-        ]
-    )
+    lines.append(pending_header)
+    for item in report.pending_items:
+        lines.append(_format_aligned_item(item, is_pending=True))
+    lines.extend(["", "Channels:"])
 
     has_sync_config = bool(cfg.remote or cfg.remote_branch)
     has_sync_refs = (

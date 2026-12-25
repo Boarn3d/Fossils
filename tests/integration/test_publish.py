@@ -89,9 +89,9 @@ def test_publish_same_repo_branch_and_independent_archive_with_zero_leakage(
     # Push encrypted backup onto vault's `main` branch first.
     epush(repo, cfg)
 
-    # 1. Single-proof publish by `merkle-v1:<base64>` onto vault's `proofs` branch:
+    # 1. Single-proof publish by 8-char merkle-v1 hex prefix onto vault's `proofs` branch:
     #    must select ONLY earliest proof for h1 (not pid1_later, not h2) and NEVER touch snapshots/.
-    h1_b64 = format_merkle_v1(merkle_from_tree(repo, c1).root).decode("ascii").strip()
+    h1_prefix = h1[:8]
 
     orig_resolve = Repo.resolve_ref
     touched_specs: list[str] = []
@@ -104,7 +104,7 @@ def test_publish_same_repo_branch_and_independent_archive_with_zero_leakage(
     res1 = publish_proofs(
         repo,
         cfg,
-        version=h1_b64,
+        version=h1_prefix,
         remote="vault",
         branch="proofs",
         ots_backend=backend,
@@ -125,7 +125,7 @@ def test_publish_same_repo_branch_and_independent_archive_with_zero_leakage(
     res_repeat = publish_proofs(
         repo,
         cfg,
-        version=h1_b64,
+        version=h1_prefix,
         remote="vault",
         branch="proofs",
         ots_backend=backend,
@@ -504,10 +504,9 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
         publish_remote="pub_alias",
         publish_branch="proofs",
     )
-    h1_b64 = format_merkle_v1(merkle_from_tree(repo, c1).root).decode("ascii").strip()
-    assert main(["publish", h1_b64]) == 0
+    assert main(["publish", h1[:8]]) == 0
     assert "published to pub_alias (proofs @" in capsys.readouterr().out
-    assert main(["publish", h1_b64]) == 0
+    assert main(["publish", h1[:8]]) == 0
     assert "up to date: pub_alias (proofs @" in capsys.readouterr().out
 
     # Credentialed remote URL passed to --remote must be redacted in CLI stdout.
@@ -521,7 +520,7 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
             nothing_to_publish=False,
         ),
     )
-    assert main(["publish", h1_b64, "--remote", "https://alice:secret@example.com/org/proofs.git"]) == 0
+    assert main(["publish", h1[:8], "--remote", "https://alice:secret@example.com/org/proofs.git"]) == 0
     redacted_out = capsys.readouterr().out
     assert "published to https://***@example.com/org/proofs.git (proofs @" in redacted_out
     assert "alice" not in redacted_out
@@ -532,7 +531,7 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
         "fossils.cli.export_proof",
         lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("permission denied")),
     )
-    assert main(["export", "HEAD", "/proc/nope/out"]) == 1
+    assert main(["export", c1[:8], "/proc/nope/out"]) == 1
     assert "error:" in capsys.readouterr().err
 
 

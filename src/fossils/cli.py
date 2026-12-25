@@ -103,7 +103,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "version",
         nargs="?",
         default=None,
-        help="Git commit ref or merkle-v1:<base64> (mutually exclusive with --all)",
+        help="Git tag or 8+ char commit/digest hex prefix (mutually exclusive with --all)",
     )
     pub_p.add_argument("--all", dest="publish_all", action="store_true", help="Publish all proofs")
     pub_p.add_argument("--remote", default=None, help="Target Git remote name or URL")
@@ -117,7 +117,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "args",
         nargs="+",
         metavar="ARG",
-        help="<version> <dir> (from Git repo) or <dir> (standalone with --work and --proof)",
+        help="<version> <dir> (Git tag or 8+ char commit/digest hex) or <dir> (with --work and --proof)",
     )
     export_p.add_argument(
         "--only",

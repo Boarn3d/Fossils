@@ -343,13 +343,11 @@ def merkle_from_directory(root: Path) -> MerkleTree:
     return build_merkle_tree(hashed)
 
 
-def merkle_from_tree(
+def _validate_tree_entries(
     repo: Repo,
     treeish: str,
-    *,
-    allowed_modes: frozenset[str] = _ALLOWED_BLOB_MODES,
-) -> MerkleTree:
-    """Compute the RFC 6962 Merkle Tree directly from a Git tree."""
+    allowed_modes: frozenset[str],
+) -> list[tuple[bytes, str]]:
     entries = repo.ls_tree_recursive(treeish)
     seen_casefold: set[str] = set()
     validated: list[tuple[bytes, str]] = []
@@ -368,12 +366,17 @@ def merkle_from_tree(
 
     # Re-sort explicitly by full relative path UTF-8 bytes rather than trusting Git tree order.
     validated.sort(key=lambda item: item[0])
+    return validated
 
-    unique_oids = list(dict.fromkeys(oid for _, oid in validated))
-    oid_to_path: dict[str, bytes] = {}
-    for rel_bytes, oid in validated:
-        oid_to_path.setdefault(oid, rel_bytes)
-    blob_hashes: dict[str, bytes] = {}
+
+def _hash_blobs_checked(
+    repo: Repo,
+    unique_oids: Sequence[str],
+    *,
+    raise_on_lfs_paths: dict[str, bytes] | None = None,
+) -> dict[str, bytes | None]:
+    """Hash `unique_oids` in one `cat-file --batch` pass, rejecting or marking LFS pointers."""
+    blob_hashes: dict[str, bytes | None] = {}
 
     def _hash_and_check(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
         hasher = hashlib.sha256()
@@ -383,14 +386,71 @@ def merkle_from_tree(
                 small_buf.extend(chunk)
             hasher.update(chunk)
         if small_buf is not None and is_git_lfs_pointer(bytes(small_buf)):
-            raise VerificationError(
-                f"Git LFS pointer not allowed in Git tree: {oid_to_path[oid]!r}; "
-                "Fossils only supports objects stored inside Git (not external Git LFS)"
-            )
+            if raise_on_lfs_paths is not None:
+                raise VerificationError(
+                    f"Git LFS pointer not allowed in Git tree: {raise_on_lfs_paths[oid]!r}; "
+                    "Fossils only supports objects stored inside Git (not external Git LFS)"
+                )
+            blob_hashes[oid] = None
+            return
         blob_hashes[oid] = hasher.digest()
 
     repo.stream_blobs_batch(unique_oids, _hash_and_check)
-    return build_merkle_tree([(rel_bytes, blob_hashes[oid]) for rel_bytes, oid in validated])
+    return blob_hashes
+
+
+def merkle_from_tree(
+    repo: Repo,
+    treeish: str,
+    *,
+    allowed_modes: frozenset[str] = _ALLOWED_BLOB_MODES,
+) -> MerkleTree:
+    """Compute the RFC 6962 Merkle Tree directly from a Git tree."""
+    validated = _validate_tree_entries(repo, treeish, allowed_modes)
+    unique_oids = list(dict.fromkeys(oid for _, oid in validated))
+    oid_to_path: dict[str, bytes] = {}
+    for rel_bytes, oid in validated:
+        oid_to_path.setdefault(oid, rel_bytes)
+    blob_hashes = _hash_blobs_checked(repo, unique_oids, raise_on_lfs_paths=oid_to_path)
+    return build_merkle_tree(
+        [(rel_bytes, blob_hashes[oid]) for rel_bytes, oid in validated if blob_hashes[oid] is not None]
+    )
+
+
+def merkle_roots_for_trees(repo: Repo, tree_oids: Sequence[str]) -> dict[str, str]:
+    """Compute `merkle-v1` hex roots for many trees, hashing each unique blob once.
+
+    Trees containing unsupported entries (symlinks, submodules, invalid paths, or LFS pointers)
+    are skipped cleanly rather than aborting reverse lookup.
+    """
+    valid_trees: dict[str, list[tuple[bytes, str]]] = {}
+    all_blob_oids: list[str] = []
+    seen_blobs: set[str] = set()
+
+    for tree_oid in dict.fromkeys(tree_oids):
+        try:
+            validated = _validate_tree_entries(repo, tree_oid, _ALLOWED_BLOB_MODES)
+        except VerificationError:
+            continue
+        valid_trees[tree_oid] = validated
+        for _, oid in validated:
+            if oid not in seen_blobs:
+                seen_blobs.add(oid)
+                all_blob_oids.append(oid)
+
+    if not valid_trees:
+        return {}
+
+    blob_hashes = _hash_blobs_checked(repo, all_blob_oids)
+    roots: dict[str, str] = {}
+    for tree_oid, validated in valid_trees.items():
+        if any(blob_hashes.get(oid) is None for _, oid in validated):
+            continue
+        tree = build_merkle_tree(
+            [(rel_bytes, blob_hashes[oid]) for rel_bytes, oid in validated]  # type: ignore[misc]
+        )
+        roots[tree_oid] = digest_hex(tree.root)
+    return roots
 
 
 def format_merkle_v1(raw_digest: bytes) -> bytes:

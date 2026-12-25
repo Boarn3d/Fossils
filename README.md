@@ -77,12 +77,12 @@ fossils epush
 # 6. Optionally publish proofs (without work text) to a public branch
 fossils publish --all
 
-# 7. Export a full or selectively disclosed evidence folder for any stamped commit or merkle-v1:<base64>
-fossils export HEAD ./evidence-v1
+# 7. Export a full or selectively disclosed evidence folder (pass a Git tag or 8+ char commit/digest hex)
+fossils export v0.1.0 ./evidence-v1
 fossils verify ./evidence-v1/proof ./evidence-v1/work
 
 # Or disclose only selected file(s) / directories without revealing the rest of the repo
-fossils export HEAD ./evidence-ch1 --only chapters/ch01.md --only figures/
+fossils export v0.1.0 ./evidence-ch1 --only chapters/ch01.md --only figures/
 fossils verify ./evidence-ch1/proof ./evidence-ch1/work
 ```
 

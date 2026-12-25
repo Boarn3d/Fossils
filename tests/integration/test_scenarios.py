@@ -111,7 +111,7 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
 
     # 1. A writes V1, starts stamp (stays pending), and epushes without being blocked.
     v1 = commit_file(dev_a, "novel.md", b"Chapter 1 draft\n", "v1")
-    v1_h1 = format_merkle_v1(merkle_from_tree(repo_a, v1).root).decode("ascii").strip()
+    v1_h1 = merkle_from_tree(repo_a, v1).root.hex()[:8]
 
     backend_a = FakeOtsBackend(block_height=860001, confirmed=False)
     st1 = stamp(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
@@ -315,7 +315,7 @@ def test_scenario_12_force_rewrite_full_baseline_and_old_device_recovery(
 
     # V1 stamped and synced to both A and B; then V2 synced too.
     v1 = commit_file(dev_a, "story.md", b"original v1\n", "v1")
-    v1_h1 = format_merkle_v1(merkle_from_tree(repo_a, v1).root).decode("ascii").strip()
+    v1_h1 = merkle_from_tree(repo_a, v1).root.hex()[:8]
     admit_commit_for_test(dev_a, v1, ssh_ed25519_key, backend, block_height=880001)
     epush(repo_a, Config.from_repo(repo_a))
     epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
@@ -726,12 +726,11 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
     # Export and strictly verify every admitted digest (including ones whose commit was amended!).
     rmap_final = load_records_map(repos["A"], repos["A"].resolve_ref(RECORDS_REF) or "")
     for idx, h_hex in enumerate(sorted(rmap_final.proofs)):
-        h1_selector = format_merkle_v1(bytes.fromhex(h_hex)).decode("ascii").strip()
         dest = tmp_path / f"final_export_{idx}"
         export_proof(
             repos["A"],
             Config.from_repo(repos["A"]),
-            version=h1_selector,
+            version=h_hex[:8],
             dest=dest,
             ots_backend=backend,
         )

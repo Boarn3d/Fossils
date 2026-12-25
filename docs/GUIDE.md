@@ -228,18 +228,18 @@ Fossils seals a digest of the intended recipient set inside `base.age` and recor
 ### Full snapshot export
 
 ```sh
-fossils export HEAD ./evidence-full
+fossils export v0.1.0 ./evidence-full
 fossils verify ./evidence-full/proof ./evidence-full/work
 ```
 
-`<version>` accepts any Git revision (`HEAD`, commit SHA, tag) or a canonical `merkle-v1:<base64>` digest.
+`<version>` in both `publish` and `export` requires a **pinned** selector: an exact Git tag (e.g. `v0.1.0`), an 8+ character Git commit SHA prefix, or an 8+ character `merkle-v1` digest hex prefix (shown in `fossils status`). Moving refs (`HEAD`, `HEAD~1`, branch names) and `merkle-v1:<base64>` are rejected to prevent accidentally targeting the wrong snapshot.
 
 ### Selective disclosure (`--only`)
 
 Export only specific files or subdirectories while hiding everything else in the snapshot:
 
 ```sh
-fossils export HEAD ./evidence-subset --only chapters/ch01.md --only figures/diagram.png
+fossils export v0.1.0 ./evidence-subset --only chapters/ch01.md --only figures/diagram.png
 fossils verify ./evidence-subset/proof ./evidence-subset/work
 ```
 

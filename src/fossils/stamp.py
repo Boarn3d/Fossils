@@ -67,6 +67,16 @@ class StampReport:
     target_digest_hex: str | None = None
 
 
+@dataclass(frozen=True)
+class PendingSummary:
+    """Read-only summary of one local pending entry for status and offline search."""
+
+    request_id: str
+    digest_hex: str | None
+    commit_oid: str | None
+    unreadable: bool = False
+
+
 def _pending_root(repo: Repo) -> Path:
     return repo.common_dir / "fossils" / "pending"
 
@@ -83,6 +93,53 @@ def _iter_pending_dirs(repo: Repo) -> list[Path]:
 def list_pending_ids(repo: Repo) -> tuple[str, ...]:
     """Return sorted local pending request IDs (excluding temporary dot-prefixed directories)."""
     return tuple(child.name for child in _iter_pending_dirs(repo))
+
+
+def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
+    """Return read-only summaries for local pending directories without failing on bad items."""
+    entries: list[PendingSummary] = []
+    for req_dir in _iter_pending_dirs(repo):
+        req_id = req_dir.name
+        ref_commit = repo.resolve_commit(f"{PENDING_REF_PREFIX}{req_id}")
+        meta_path = req_dir / "meta.json"
+        if not meta_path.is_file():
+            entries.append(
+                PendingSummary(
+                    request_id=req_id,
+                    digest_hex=None,
+                    commit_oid=ref_commit,
+                    unreadable=True,
+                )
+            )
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                raise ValueError("not a JSON object")
+            raw_digest = meta.get("digest_hex")
+            raw_commit = meta.get("commit_oid")
+            digest_val = raw_digest if isinstance(raw_digest, str) and raw_digest else None
+            commit_val = ref_commit or (
+                raw_commit if isinstance(raw_commit, str) and raw_commit else None
+            )
+            entries.append(
+                PendingSummary(
+                    request_id=req_id,
+                    digest_hex=digest_val,
+                    commit_oid=commit_val,
+                    unreadable=False,
+                )
+            )
+        except (OSError, UnicodeDecodeError, ValueError):
+            entries.append(
+                PendingSummary(
+                    request_id=req_id,
+                    digest_hex=None,
+                    commit_oid=ref_commit,
+                    unreadable=True,
+                )
+            )
+    return tuple(entries)
 
 
 def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:

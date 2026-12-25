@@ -74,7 +74,8 @@ def test_status_unconfigured_repo_is_strictly_readonly(tmp_git_repo: Path) -> No
     assert report.in_repo is True
     assert report.config_exists is False
     assert report.proof_count == 0
-    assert report.pending_ids == ()
+    assert report.confirmed_items == ()
+    assert report.pending_items == ()
     assert report.effective_trusted_fingerprints == ()
     assert report.work_sync is None
     assert report.records_sync is not None and report.records_sync.state == "not_synced"
@@ -171,17 +172,76 @@ def test_status_synthetic_records_pending_and_trusted_dedup(
     assert report.signing_key_fingerprint == key_fp
     assert report.effective_trusted_fingerprints == (key_fp, "SHA256:extra")
     assert report.proof_count == 3
-    assert report.pending_ids == ("req-1", "req-2")
+    assert [item.short_id for item in report.pending_items] == ["req-1", "req-2"]
+    assert len(report.confirmed_items) == 2
 
     rendered = format_status(report)
     assert key_fp in rendered
     assert "trusted:     2 key(s)" in rendered
     assert "    - SHA256:extra" in rendered
     assert "confirmed:   3" in rendered
+    assert "aaaaaaaa  (snapshot only; no matching commit)  (2 proofs)" in rendered
     assert "pending:     2 (waiting for Bitcoin; run `fossils stamp --update`)" in rendered
-    assert "req-1" in rendered and "req-2" in rendered
+    assert "req-1  (unreadable metadata)" in rendered
+    assert "req-2  (unreadable metadata)" in rendered
     assert "encrypted sync (epush/epull): not configured" in rendered
     assert "public publish (publish):     not configured" in rendered
+
+
+def test_status_aligns_pending_and_confirmed_commits_with_tag_and_truncation(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    import json
+    from fossils.merkle import digest_hex, merkle_from_tree
+
+    repo = Repo.open(tmp_git_repo)
+    long_msg = "feat: " + "x" * 80
+    c_tagged = commit_file(tmp_git_repo, "a.txt", b"v1\n", "release v1")
+    git(tmp_git_repo, "tag", "v0.1.0", c_tagged)
+    c_untagged = commit_file(tmp_git_repo, "a.txt", b"v2\n", long_msg)
+
+    # Create 6 confirmed commits (plus c_tagged/c_untagged) to verify the 5-item cap.
+    confirmed_commits: list[tuple[str, str]] = []
+    for idx in range(6):
+        c_oid = commit_file(tmp_git_repo, "seq.txt", f"s{idx}\n".encode(), f"snapshot {idx}")
+        m_hex = digest_hex(merkle_from_tree(repo, c_oid).root)
+        confirmed_commits.append((c_oid, m_hex))
+
+    # Build records commit with all 6 confirmed digests.
+    records_oid = _make_records_commit(
+        tmp_git_repo,
+        [(m_hex, f"{idx:064x}") for idx, (_, m_hex) in enumerate(confirmed_commits)],
+    )
+    repo.update_refs_atomic([("refs/fossils/records", records_oid, None)])
+
+    # Add two readable pending directories: one tagged, one untagged with >60-char subject.
+    pending_root = repo.common_dir / "fossils" / "pending"
+    m_tagged = digest_hex(merkle_from_tree(repo, c_tagged).root)
+    m_untagged = digest_hex(merkle_from_tree(repo, c_untagged).root)
+    for req_id, c_oid, m_hex in (
+        (f"{m_tagged[:16]}-111111111111", c_tagged, m_tagged),
+        (f"{m_untagged[:16]}-222222222222", c_untagged, m_untagged),
+    ):
+        d = pending_root / req_id
+        d.mkdir(parents=True)
+        (d / "meta.json").write_text(
+            json.dumps({"request_id": req_id, "commit_oid": c_oid, "digest_hex": m_hex}),
+            encoding="utf-8",
+        )
+
+    rendered = format_status(collect_status(tmp_git_repo))
+    # Pending: Style C with [8-char commit], (tag) when present, no empty () when absent, <=60 subject.
+    assert f"    - {m_tagged[:8]}  [{c_tagged[:8]}] (v0.1.0)  release v1" in rendered
+    expected_trunc = long_msg[:57] + "..."
+    assert f"    - {m_untagged[:8]}  [{c_untagged[:8]}]  {expected_trunc}" in rendered
+    assert "()" not in rendered
+
+    # Confirmed: shows 5 most recent and summarizes the hidden remainder.
+    assert "confirmed:   6" in rendered
+    newest_c, newest_m = confirmed_commits[-1]
+    assert f"    - {newest_m[:8]}  [{newest_c[:8]}]  snapshot 5" in rendered
+    assert "    ... and 1 more (use `fossils search` to inspect)" in rendered
 
 
 def test_status_missing_signing_key_file(tmp_git_repo: Path) -> None:

@@ -95,13 +95,13 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
         ots_backend=backend,
     )
 
-    # Step 4: Offline export (explicitly simulate NO Bitcoin node!) by merkle-v1:<base64>.
+    # Step 4: Offline export (explicitly simulate NO Bitcoin node!) by 8-char merkle-v1 hex prefix.
     offline_backend = FakeOtsBackend(no_bitcoin_node=True)
     export_dir_m1 = tmp_path / "export_m1"
     res_m1 = export_proof(
         repo,
         cfg,
-        version=v1_m1,
+        version=v1_hex[:8],
         dest=export_dir_m1,
         ots_backend=offline_backend,
     )
@@ -119,13 +119,13 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     assert (export_dir_m1 / "VERIFY.md").is_file()
     assert not (export_dir_m1 / "proof" / "inclusion.json").exists()
 
-    # Export into an existing empty directory using merkle-v1:<base64> also selects earliest proof.
+    # Export into an existing empty directory using full 64-char hex digest also selects earliest proof.
     export_dir_empty = tmp_path / "export_empty"
     export_dir_empty.mkdir()
     res_empty = export_proof(
         repo,
         cfg,
-        version=v1_m1,
+        version=v1_hex,
         dest=export_dir_empty,
         ots_backend=offline_backend,
     )
@@ -138,7 +138,7 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
         export_proof(
             repo,
             cfg,
-            version=v1_m1,
+            version=v1_hex[:8],
             dest=export_dir_m1,
             ots_backend=offline_backend,
         )
@@ -206,10 +206,12 @@ def test_independent_verification_from_exported_verify_md(
     assert repo.resolve_ref(RECORDS_REF) is not None
 
     export_dir = tmp_path / "standalone_delivery"
+    head_oid = repo.resolve_commit("HEAD")
+    assert head_oid is not None
     export_proof(
         repo,
         cfg,
-        version="HEAD",
+        version=head_oid[:8],
         dest=export_dir,
         ots_backend=FakeOtsBackend(no_bitcoin_node=True),
     )
@@ -290,9 +292,10 @@ def test_cli_stamp_export_verify_and_arg_validation(
     assert main(["stamp", "--update"]) == 0
     assert "admitted:" in capsys.readouterr().out
 
-    # export via CLI.
+    # export via CLI (using 8-char commit hash).
     out_dir = tmp_path / "cli_export"
-    assert main(["export", "HEAD", str(out_dir)]) == 0
+    head_oid = _git(tmp_git_repo, "rev-parse", "HEAD")
+    assert main(["export", head_oid[:8], str(out_dir)]) == 0
     assert "exported merkle-v1/" in capsys.readouterr().out
 
     # Mutual exclusion: verify <proof> <work> --work <work> -> exit 2.
@@ -416,11 +419,13 @@ def test_selective_disclosure_repo_and_standalone_dir_and_verify_md(
     stamp(repo, cfg, update_only=True, ots_backend=backend)
 
     # 1. Repo selective export: 1 file + 1 directory -> 2 of 6 files disclosed, zero others leaked.
+    head_oid = repo.resolve_commit("HEAD")
+    assert head_oid is not None
     sel_dir = tmp_path / "selective_repo"
     res_sel = export_proof(
         repo,
         cfg,
-        version="HEAD",
+        version=head_oid[:8],
         dest=sel_dir,
         only=["chapters/ch01.md", "figures/"],
         ots_backend=FakeOtsBackend(no_bitcoin_node=True),
@@ -466,7 +471,7 @@ def test_selective_disclosure_repo_and_standalone_dir_and_verify_md(
     #    standalone (outside any Git repo) from the plain unencrypted directory + 4 proof files!
     full_dir = tmp_path / "full_archive"
     export_proof(
-        repo, cfg, version="HEAD", dest=full_dir, ots_backend=FakeOtsBackend(no_bitcoin_node=True)
+        repo, cfg, version=head_oid[:8], dest=full_dir, ots_backend=FakeOtsBackend(no_bitcoin_node=True)
     )
     outside = tmp_path / "no_git_here"
     outside.mkdir()
@@ -700,7 +705,9 @@ def test_cli_verify_require_signer_enforces_expected_fingerprint(
     stamp(repo, cfg, update_only=True, ots_backend=backend)
 
     exported = tmp_path / "exported"
-    export_proof(repo, cfg, version="HEAD", dest=exported, ots_backend=backend)
+    head_oid = repo.resolve_commit("HEAD")
+    assert head_oid is not None
+    export_proof(repo, cfg, version=head_oid[:8], dest=exported, ots_backend=backend)
     author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
 
     monkeypatch.setattr("fossils.cli.build_ots_backend", lambda _cfg=None: backend)
@@ -761,9 +768,11 @@ def test_export_signer_selects_requested_proof_for_multi_signer_snapshot(
     assert pid_a != pid_b
 
     cfg = Config.from_repo(repo)
+    head_oid = repo.resolve_commit("HEAD")
+    assert head_oid is not None
     # Default export selects earliest proof (key A, height 897000).
     out_default = tmp_path / "out_default"
-    res_default = export_proof(repo, cfg, version="HEAD", dest=out_default, ots_backend=backend)
+    res_default = export_proof(repo, cfg, version=head_oid[:8], dest=out_default, ots_backend=backend)
     assert res_default.proof_id == pid_a
     vr_default = verify_proof_dir(
         out_default / "proof",
@@ -779,19 +788,19 @@ def test_export_signer_selects_requested_proof_for_multi_signer_snapshot(
     monkeypatch.chdir(tmp_git_repo)
 
     out_b = tmp_path / "out_b"
-    assert main(["export", "HEAD", str(out_b), "--signer", fp_b, "--only", "paper.md"]) == 0
+    assert main(["export", head_oid[:8], str(out_b), "--signer", fp_b, "--only", "paper.md"]) == 0
     assert pid_b in capsys.readouterr().out
     assert main(["verify", str(out_b / "proof"), str(out_b / "work"), "--require-signer", fp_b]) == 0
     assert f"author key:  {fp_b}" in capsys.readouterr().out
 
     # Unknown signer fails closed (exit 3) and lists available signers.
     unknown_fp = "SHA256:0000000000000000000000000000000000000000000"
-    assert main(["export", "HEAD", str(tmp_path / "out_missing"), "--signer", unknown_fp]) == 3
+    assert main(["export", head_oid[:8], str(tmp_path / "out_missing"), "--signer", unknown_fp]) == 3
     err = capsys.readouterr().err
     assert fp_a in err and fp_b in err
 
     # Blank --signer or --signer combined with --work/--proof fails config validation (exit 2).
-    assert main(["export", "HEAD", str(tmp_path / "out_blank"), "--signer", "  "]) == 2
+    assert main(["export", head_oid[:8], str(tmp_path / "out_blank"), "--signer", "  "]) == 2
     capsys.readouterr()
     assert (
         main(

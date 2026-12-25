@@ -324,7 +324,7 @@ def test_06_split_fetch_push_url_publish_and_sync(
         publish_proofs(
             repo,
             cfg,
-            version="HEAD",
+            version=c1[:8],
             remote="split",
             branch="main",
             ots_backend=backend,
@@ -333,7 +333,7 @@ def test_06_split_fetch_push_url_publish_and_sync(
     res = publish_proofs(
         repo,
         cfg,
-        version="HEAD",
+        version=c1[:8],
         remote="split",
         branch="proofs",
         ots_backend=backend,
@@ -463,7 +463,7 @@ def test_10_export_atomic_replace_refuses_concurrent_file(
         export_proof(
             repo,
             Config.from_repo(repo),
-            version="HEAD",
+            version=c1[:8],
             dest=dest,
             ots_backend=FakeOtsBackend(no_bitcoin_node=True),
         )
@@ -574,7 +574,7 @@ def test_13_sha256_git_repository_end_to_end(
     exp = export_proof(
         repo_a,
         Config.from_repo(repo_a),
-        version="HEAD",
+        version=c1[:8],
         dest=tmp_path / "sha256_export",
         ots_backend=FakeOtsBackend(no_bitcoin_node=True),
     )
@@ -678,7 +678,7 @@ def test_15_16_17_outer_cache_incremental_verify_and_unified_pending(
     # Finding #17: `.tmp-123` inside pending/ must be ignored uniformly by status, records, and CLI.
     (repo_a.common_dir / "fossils" / "pending" / ".tmp-123").mkdir(parents=True)
     assert list_pending_ids(repo_a) == ()
-    assert collect_status(dev_a).pending_ids == ()
+    assert collect_status(dev_a).pending_items == ()
     rep = stamp(repo_a, Config.from_repo(repo_a), update_only=True, ots_backend=backend)
     assert rep.pending_remaining == ()
     monkeypatch.chdir(dev_a)

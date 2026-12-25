@@ -6,7 +6,7 @@ import base64
 import hashlib
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,9 +20,11 @@ from fossils.merkle import (
     MerkleTree,
     digest_hex,
     merkle_from_tree,
+    merkle_roots_for_trees,
     open_regular_file,
 )
 from fossils.git import (
+    CommitSummary,
     ConfigError,
     ConflictError,
     FossilsError,
@@ -52,6 +54,7 @@ _DIGEST_FILENAME_BYTES = DIGEST_FILENAME.encode("ascii")
 _DIGEST_MERKLE_V1_RE = re.compile(rb"\Amerkle-v1:[A-Za-z0-9+/]{43}=\n\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _HEX64_BYTES_RE = re.compile(rb"\A[0-9a-f]{64}\Z")
+_PINNED_HEX_RE = re.compile(r"\A[0-9a-fA-F]{8,64}\Z")
 _ALLOWED_CONTAINER_PATHS = frozenset(
     {
         b"proofs",
@@ -151,22 +154,102 @@ def compute_proof_id(materials: ProofMaterials) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _match_record_digest_prefix(repo: Repo, hex_prefix: str) -> str | None:
+    """Return the unique `merkle-v1` hex key in `refs/fossils/records` matching `hex_prefix`."""
+    records_oid = repo.resolve_ref(RECORDS_REF)
+    if records_oid is None:
+        return None
+    scheme_oid = repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}")
+    if scheme_oid is None:
+        return None
+    low = hex_prefix.lower()
+    matches = [
+        name
+        for entry in repo.ls_tree(scheme_oid)
+        if entry.obj_type == "tree"
+        and _HEX64_RE.fullmatch(name := entry.path.decode("ascii", errors="replace"))
+        and name.startswith(low)
+    ]
+    if len(matches) > 1:
+        raise ConfigError(f"ambiguous merkle-v1 digest prefix: {hex_prefix!r}")
+    return matches[0] if matches else None
+
+
 def parse_version_selector(repo: Repo, selector: str) -> str:
-    """Resolve `merkle-v1:<base64>` or a Git commit ref into lowercase hex digest `M`."""
+    """Resolve a pinned version selector (Git tag or 8+ char commit/digest hex) into `M` hex.
+
+    Rejects moving refs (`HEAD`, `HEAD~1`, branches), `merkle-v1:<base64>`, and `<8`-char prefixes.
+    """
     if not selector:
         raise ConfigError("empty version selector")
 
-    if selector.startswith(f"{DIGEST_SCHEME}:"):
-        try:
-            m_hex = validate_digest_merkle_v1(selector.encode("ascii") + b"\n")
-        except (UnicodeEncodeError, VerificationError) as exc:
-            raise ConfigError(f"invalid {DIGEST_SCHEME} version selector: {selector!r}") from exc
-        return m_hex
+    tag_commit = repo.resolve_tag_commit(selector)
+    if tag_commit is not None:
+        return digest_hex(merkle_from_tree(repo, tag_commit).root)
 
-    commit_oid = repo.resolve_commit(selector)
-    if commit_oid is None:
-        raise ConfigError(f"cannot resolve Git commit for version selector: {selector!r}")
-    return digest_hex(merkle_from_tree(repo, commit_oid).root)
+    if not _PINNED_HEX_RE.fullmatch(selector):
+        raise ConfigError(
+            f"invalid version selector {selector!r}: specify a Git tag or an 8+ character "
+            "commit/digest hex prefix (moving refs like HEAD/main and merkle-v1:... are not accepted)"
+        )
+
+    commit_oid = repo.resolve_commit_prefix(selector)
+    commit_m = digest_hex(merkle_from_tree(repo, commit_oid).root) if commit_oid is not None else None
+    record_m = _match_record_digest_prefix(repo, selector)
+
+    if commit_m is not None and record_m is not None and commit_m != record_m:
+        assert commit_oid is not None
+        raise ConfigError(
+            f"ambiguous version selector {selector!r}: matches both commit {commit_oid[:8]} "
+            f"and proof digest {record_m[:8]}"
+        )
+    if commit_m is not None:
+        return commit_m
+    if record_m is not None:
+        return record_m
+    raise ConfigError(
+        f"cannot resolve version selector {selector!r} as a Git commit or formal proof digest"
+    )
+
+
+def align_digests_to_commits(
+    repo: Repo,
+    target_digests: AbstractSet[str],
+    *,
+    snapshot_tree_oids: Mapping[str, str] | None = None,
+    commits: Sequence[CommitSummary] | None = None,
+) -> dict[str, tuple[CommitSummary, ...]]:
+    """Map `merkle-v1` hex digests to matching non-Fossils commits (newest first)."""
+    if not target_digests:
+        return {}
+    work_commits = list(commits) if commits is not None else repo.list_work_commits()
+    if not work_commits:
+        return {}
+
+    by_tree: dict[str, list[CommitSummary]] = {}
+    for commit in work_commits:
+        by_tree.setdefault(commit.tree_oid, []).append(commit)
+
+    matched: dict[str, list[CommitSummary]] = {}
+    if snapshot_tree_oids:
+        for m_hex in target_digests:
+            snap_oid = snapshot_tree_oids.get(m_hex)
+            if snap_oid is not None and snap_oid in by_tree:
+                matched[m_hex] = list(by_tree[snap_oid])
+
+    remaining = set(target_digests) - set(matched)
+    if remaining:
+        tree_to_m = merkle_roots_for_trees(repo, list(by_tree))
+        # Preserve work_commits ordering across multiple tree OIDs with identical Merkle root.
+        order = {commit.oid: idx for idx, commit in enumerate(work_commits)}
+        for tree_oid, m_hex in tree_to_m.items():
+            if m_hex in remaining:
+                matched.setdefault(m_hex, []).extend(by_tree[tree_oid])
+        for m_hex in remaining:
+            if m_hex in matched:
+                matched[m_hex].sort(key=lambda c: order[c.oid])
+
+    return {m_hex: tuple(cs) for m_hex, cs in matched.items()}
 
 
 def _normalize_tree_recursive(repo: Repo, tree_oid: str, empty_oid: str) -> str:

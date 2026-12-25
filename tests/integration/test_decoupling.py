@@ -57,10 +57,12 @@ def test_timestamp_and_standalone_export_without_age_or_remote(
     assert len(rep.admitted) == 1
 
     out_dir = tmp_path / "offline_delivery"
+    head_oid = repo.resolve_commit("HEAD")
+    assert head_oid is not None
     export_proof(
         repo,
         cfg,
-        version="HEAD",
+        version=head_oid[:8],
         dest=out_dir,
         ots_backend=FakeOtsBackend(no_bitcoin_node=True),
     )
@@ -241,10 +243,12 @@ def test_single_byte_tamper_matrix_all_six_vectors_fail(
     stamp(repo, cfg, update_only=True, ots_backend=ots)
 
     export_dir = tmp_path / "exported"
+    head_oid = repo.resolve_commit("HEAD")
+    assert head_oid is not None
     export_proof(
         repo,
         cfg,
-        version="HEAD",
+        version=head_oid[:8],
         dest=export_dir,
         ots_backend=FakeOtsBackend(no_bitcoin_node=True),
     )
