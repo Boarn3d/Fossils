@@ -572,6 +572,10 @@ class BitcoinCoreRpcVerifier:
                 raise FossilsError(
                     f"cannot read Bitcoin Core RPC cookie {self._cookie_path}: {exc}"
                 ) from exc
+            except UnicodeDecodeError as exc:
+                raise ConfigError(
+                    f"Bitcoin Core RPC cookie {self._cookie_path} is not valid UTF-8: {exc}"
+                ) from exc
             if ":" not in cookie:
                 raise ConfigError(f"invalid Bitcoin Core RPC cookie format: {self._cookie_path}")
             token = cookie.encode("utf-8")
