@@ -277,3 +277,43 @@ def test_age_recipient_targets_digest_cross_device_canonical_equivalence(tmp_pat
     assert d_a == d_b == d_redundant == d_recipients_only
     assert d_a != d_with_c
     assert d_a != d_only_b
+
+
+def test_age_recipient_targets_digest_supports_pq_via_age_keygen_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    bin_dir = tmp_path / "age14"
+    bin_dir.mkdir()
+    fake_age = bin_dir / "age"
+    fake_age.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_age.chmod(0o755)
+    fake_keygen = bin_dir / "age-keygen"
+    fake_keygen.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" != "-y" ]; then exit 2; fi\n'
+        "line=$(grep -v '^#' | head -n 1)\n"
+        'case "$line" in\n'
+        "  AGE-SECRET-KEY-PQ-1AAA) echo 'age1pq1aaa' ;;\n"
+        "  AGE-SECRET-KEY-PQ-1BBB) echo 'age1pq1bbb' ;;\n"
+        "  *) echo 'unsupported identity' >&2; exit 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_keygen.chmod(0o755)
+
+    id_a = tmp_path / "pq_a.key"
+    id_b = tmp_path / "pq_b.key"
+    bad_id = tmp_path / "plugin.key"
+    id_a.write_text("# age 1.4 PQ key\nAGE-SECRET-KEY-PQ-1AAA\n", encoding="utf-8")
+    id_b.write_text("# age 1.4 PQ key\nAGE-SECRET-KEY-PQ-1BBB\n", encoding="utf-8")
+    bad_id.write_text("AGE-PLUGIN-YUBIKEY-1FAKE\n", encoding="utf-8")
+
+    d_a = age_recipient_targets_digest(["age1pq1bbb"], [str(id_a)], age_bin=str(fake_age))
+    d_b = age_recipient_targets_digest(["age1pq1aaa"], [str(id_b)], age_bin=str(fake_age))
+    assert d_a == d_b
+
+    with pytest.raises(ConfigError, match="age-keygen -y"):
+        age_recipient_targets_digest([], [str(bad_id)], age_bin=str(fake_age))
+
+    with pytest.raises(ConfigError, match="age-keygen -y"):
+        age_recipient_targets_digest([], [str(bad_id)])

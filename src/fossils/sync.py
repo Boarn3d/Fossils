@@ -500,7 +500,9 @@ def _epush_locked(
     synced_oid = cache.synced_head(object_format=remote_fmt)
     synced_work_branch = cache.synced_work_branch(object_format=remote_fmt)
     recipient_baseline = _read_recipient_baseline(repo)
-    targets_digest = age_recipient_targets_digest(config.age_recipients, identity_paths)
+    targets_digest = age_recipient_targets_digest(
+        config.age_recipients, identity_paths, age_bin=config.age_bin
+    )
 
     records_untouched = False
     local_records: str | None
@@ -829,7 +831,9 @@ def _epull_locked(
     cur_remote_records = repo.resolve_ref(REMOTE_RECORDS_REF)
     cur_remote_recipients = repo.resolve_ref(REMOTE_RECIPIENTS_REF)
     existing_baseline = _read_recipient_baseline(repo)
-    local_targets_digest = age_recipient_targets_digest(config.age_recipients, identity_paths)
+    local_targets_digest = age_recipient_targets_digest(
+        config.age_recipients, identity_paths, age_bin=config.age_bin
+    )
     sealed_targets_digest: str | None = None
     effective_baseline = existing_baseline
     cache = _OuterCache(repo)
