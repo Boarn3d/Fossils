@@ -157,7 +157,8 @@ def test_config_cli_init_path_show_and_template_unconfigured(
     assert parsed["keys"]["signing_key"] == ""
     assert parsed["sync"]["work_branch"] == ""
     assert parsed["sync"]["chunk_size_mib"] == 32
-    assert parsed["tools"] == {"ots_bin": "ots", "age_bin": "age"}
+    assert parsed["tools"] == {"age_bin": "age"}
+    assert '# ots_bin = "ots"' in raw
     with pytest.raises(ConfigError, match="must be a non-empty string"):
         Config.from_repo(repo)
 
@@ -243,3 +244,19 @@ def test_find_repo_outside_git_raises_config_error(tmp_path: Path) -> None:
     with pytest.raises(ConfigError) as exc_info:
         Repo.open(outside)
     assert exc_info.value.exit_code == 2
+
+
+def test_docs_config_example_matches_generated_template_and_schema() -> None:
+    from fossils.config import _SCHEMA, annotate_blank_config
+
+    example_path = Path(__file__).resolve().parents[2] / "docs" / "config.example.toml"
+    raw = example_path.read_text(encoding="utf-8")
+    expected = annotate_blank_config(Config.blank().to_toml())
+    assert raw == expected, (
+        "docs/config.example.toml is out of sync with fossils.config; "
+        "regenerate with: PYTHONPATH=src python3 -m fossils.config > docs/config.example.toml"
+    )
+    for section, fields in _SCHEMA.items():
+        assert f"[{section}]" in raw
+        for _, key, _ in fields:
+            assert key in raw, f"missing [{section}].{key} in docs/config.example.toml"

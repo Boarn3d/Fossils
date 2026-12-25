@@ -1,0 +1,70 @@
+# Fossils local repository configuration (.git/fossils/config.toml)
+# Lives inside .git/ — never committed, stamped, or synced.
+#
+# Conventions in this file:
+#   key = ""        Required setting with no default (fails validation until filled in)
+#   key = <value>   Setting with an active default (edit only if you want to override)
+#   # key = ...     Optional setting, disabled/unset unless uncommented
+
+[keys]
+# Dedicated OpenSSH Ed25519 private key for signing proofs (stamp / export / publish).
+# Tip: create a dedicated key (e.g. `ssh-keygen -t ed25519 -f ~/.ssh/fossils_ed25519`)
+# rather than reusing your default SSH login key. Its fingerprint is auto-trusted.
+signing_key = ""
+
+# Optional: extra trusted Ed25519 public key fingerprints (other devices / rotated keys).
+# trusted_fingerprints = ["SHA256:..."]
+
+# Dedicated age private key(s) for encrypted sync (epush / epull).
+# Tip: create a dedicated key (e.g. `age-keygen -o ~/.config/fossils/your-fossils-age.key`).
+# Their public keys are automatically included when encrypting.
+# age_identities = ["/path/to/your-fossils-age.key"]
+
+# Optional: extra age public keys to encrypt to (other devices / backup key / collaborators).
+# If devices use separate age private keys, every writing device must list the other
+# devices' public keys here; after adding a recipient, run `fossils epush --full`.
+# age_recipients = ["age1..."]
+
+[sync]
+# Required for `fossils epush` and `fossils epull`.
+# Comment out or delete the empty lines below if you do not use encrypted sync.
+work_branch = ""
+remote = ""
+remote_branch = ""
+chunk_size_mib = 32
+
+# [publish]
+# Optional: default target for `fossils publish` (otherwise pass --remote and --branch).
+# remote = "<remote-name-or-url>"
+# branch = "<public-proofs-branch>"
+
+[ots]
+# Built-in pure-Python OTS v1 backend (default: 3-of-4 independent public Bitcoin APIs).
+backend = "native"
+verify_mode = "public_quorum"
+quorum = 3
+
+# Optional: override public Bitcoin API sources (built-ins or HTTPS Esplora API base URLs).
+# public_sources = ["mempool.space", "blockstream.info", "mempool.emzy.de", "blockcypher.com"]
+
+# Optional: override OpenTimestamps calendar pools (HTTPS only).
+# calendars = [
+#   "https://a.pool.opentimestamps.org",
+#   "https://b.pool.opentimestamps.org",
+#   "https://a.pool.eternitywall.com",
+#   "https://ots.btc.catallaxy.com",
+# ]
+
+# Optional: self-hosted Bitcoin Core RPC (set verify_mode = "bitcoin_rpc" above).
+# Defaults to "http://127.0.0.1:8332" and "~/.bitcoin/.cookie".
+# Plaintext http:// is allowed only for loopback, private LAN, or Tailscale/VPN hosts.
+# bitcoin_rpc_url = "http://127.0.0.1:8332"
+# bitcoin_rpc_cookie = "~/.bitcoin/.cookie"
+# Or use username + FOSSILS_BITCOIN_RPC_PASSWORD env var (never store passwords here):
+# bitcoin_rpc_user = "fossils"
+
+[tools]
+# Executable names or paths (resolved via PATH by default).
+age_bin = "age"
+# Optional: external `ots` CLI binary (only used when [ots].backend = "cli").
+# ots_bin = "ots"

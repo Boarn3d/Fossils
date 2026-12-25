@@ -40,8 +40,8 @@ _SCHEMA: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("bitcoin_rpc_user", "bitcoin_rpc_user", "str"),
     ),
     "tools": (
-        ("ots_bin", "ots_bin", "str"),
         ("age_bin", "age_bin", "str"),
+        ("ots_bin", "ots_bin", "str"),
     ),
 }
 
@@ -144,6 +144,8 @@ class Config:
             for attr, key, _kind in fields:
                 val = getattr(self, attr)
                 if val is None or val == ():
+                    continue
+                if attr == "ots_bin" and self.ots_backend != "cli" and val == "ots":
                     continue
                 items[key] = list(val) if isinstance(val, tuple) else val
             if items:
@@ -260,10 +262,7 @@ _AFTER_SECTION: dict[str, str] = {
         "# Comment out or delete the empty lines below if you do not use encrypted sync."
     ),
     "[ots]": (
-        "# Built-in pure-Python OTS v1 backend (default: 3-of-4 independent public Bitcoin APIs).\n"
-        '# Optional: set verify_mode = "bitcoin_rpc" with bitcoin_rpc_url / bitcoin_rpc_cookie\n'
-        "# (or bitcoin_rpc_user + FOSSILS_BITCOIN_RPC_PASSWORD env var) for local Bitcoin Core.\n"
-        '# Optional: public_sources = ["mempool.space", "blockstream.info", "mempool.emzy.de", "blockcypher.com"]'
+        "# Built-in pure-Python OTS v1 backend (default: 3-of-4 independent public Bitcoin APIs)."
     ),
     "[tools]": "# Executable names or paths (resolved via PATH by default).",
 }
@@ -280,6 +279,28 @@ _AFTER_KEY: dict[str, str] = {
         "# If devices use separate age private keys, every writing device must list the other\n"
         "# devices' public keys here; after adding a recipient, run `fossils epush --full`.\n"
         '# age_recipients = ["age1..."]'
+    ),
+    "quorum": (
+        "\n# Optional: override public Bitcoin API sources (built-ins or HTTPS Esplora API base URLs).\n"
+        '# public_sources = ["mempool.space", "blockstream.info", "mempool.emzy.de", "blockcypher.com"]\n'
+        "\n# Optional: override OpenTimestamps calendar pools (HTTPS only).\n"
+        "# calendars = [\n"
+        '#   "https://a.pool.opentimestamps.org",\n'
+        '#   "https://b.pool.opentimestamps.org",\n'
+        '#   "https://a.pool.eternitywall.com",\n'
+        '#   "https://ots.btc.catallaxy.com",\n'
+        "# ]\n"
+        "\n# Optional: self-hosted Bitcoin Core RPC (set verify_mode = \"bitcoin_rpc\" above).\n"
+        '# Defaults to "http://127.0.0.1:8332" and "~/.bitcoin/.cookie".\n'
+        "# Plaintext http:// is allowed only for loopback, private LAN, or Tailscale/VPN hosts.\n"
+        '# bitcoin_rpc_url = "http://127.0.0.1:8332"\n'
+        '# bitcoin_rpc_cookie = "~/.bitcoin/.cookie"\n'
+        "# Or use username + FOSSILS_BITCOIN_RPC_PASSWORD env var (never store passwords here):\n"
+        '# bitcoin_rpc_user = "fossils"'
+    ),
+    "age_bin": (
+        '# Optional: external `ots` CLI binary (only used when [ots].backend = "cli").\n'
+        '# ots_bin = "ots"'
     ),
 }
 
@@ -298,3 +319,7 @@ def annotate_blank_config(raw_toml: str) -> str:
             if after_key := _AFTER_KEY.get(key):
                 out.append(after_key)
     return "\n".join(out).rstrip() + "\n"
+
+
+if __name__ == "__main__":
+    print(annotate_blank_config(Config.blank().to_toml()), end="")

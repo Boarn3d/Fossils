@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="326" viewBox="0 0 940 326" role="img" aria-label="Fossils architecture overview">
+  <defs>
+    <filter id="card-shadow" x="-4%" y="-8%" width="108%" height="124%">
+      <feDropShadow dx="0" dy="1" stdDeviation="2" flood-color="#1f2328" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrow-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" fill="#656d76"/>
+    </marker>
+    <marker id="arrow-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" fill="#656d76"/>
+    </marker>
+    <style>
+      .group-label {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        fill: #57606a;
+      }
+      .card-title {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+        font-size: 13.5px;
+        font-weight: 600;
+        fill: #1f2328;
+      }
+      .card-sub {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 10.5px;
+        fill: #656d76;
+      }
+      .pill-text {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 10.5px;
+        font-weight: 500;
+        fill: #1f2328;
+        text-anchor: middle;
+      }
+    </style>
+  </defs>
+
+  <!-- Containers -->
+  <rect x="16" y="14" width="536" height="298" rx="14" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="36" y="38" class="group-label">LOCAL REPOSITORY</text>
+
+  <rect x="674" y="14" width="250" height="298" rx="14" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="694" y="38" class="group-label">REMOTES &amp; OUTPUTS</text>
+
+  <!-- Connectors -->
+  <g fill="none" stroke="#656d76" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Work -> Pending -->
+    <path d="M 130 120 L 130 222" marker-end="url(#arrow-end)"/>
+    <!-- Pending -> Records -->
+    <path d="M 224 258 L 340 258" marker-end="url(#arrow-end)"/>
+    <!-- Work <-> Encrypted Remote -->
+    <path d="M 228 88 L 688 88" marker-start="url(#arrow-start)" marker-end="url(#arrow-end)"/>
+    <!-- Trunk <-> Verified Records -->
+    <path d="M 448 88 Q 438 88 438 98 L 438 222" marker-end="url(#arrow-end)"/>
+    <!-- Records -> Public Proofs -->
+    <path d="M 532 246 L 552 246 Q 562 246 562 236 L 562 183 Q 562 173 572 173 L 688 173" marker-end="url(#arrow-end)"/>
+    <!-- Records -> Standalone Evidence -->
+    <path d="M 532 268 L 688 268" marker-end="url(#arrow-end)"/>
+  </g>
+
+  <!-- Local Cards -->
+  <!-- Work Branch -->
+  <g filter="url(#card-shadow)">
+    <rect x="36" y="56" width="188" height="64" rx="9" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+    <rect x="44" y="68" width="4" height="40" rx="2" fill="#57606a"/>
+    <text x="58" y="84" class="card-title">Work Branch</text>
+    <text x="58" y="104" class="card-sub">refs/heads/main</text>
+  </g>
+
+  <!-- Pending OTS -->
+  <g>
+    <rect x="36" y="226" width="188" height="64" rx="9" fill="#fbfcfd" stroke="#8c959f" stroke-width="1.25" stroke-dasharray="5 4"/>
+    <rect x="44" y="238" width="4" height="40" rx="2" fill="#8c959f"/>
+    <text x="58" y="254" class="card-title">Pending OTS</text>
+    <text x="58" y="274" class="card-sub">.git/fossils/pending/</text>
+  </g>
+
+  <!-- Verified Records -->
+  <g filter="url(#card-shadow)">
+    <rect x="344" y="226" width="188" height="64" rx="9" fill="#ffffff" stroke="#0969da" stroke-width="1.5"/>
+    <rect x="352" y="238" width="4" height="40" rx="2" fill="#0969da"/>
+    <text x="366" y="254" class="card-title">Verified Records</text>
+    <text x="366" y="274" class="card-sub">refs/fossils/records</text>
+  </g>
+
+  <!-- Remote / Output Cards -->
+  <!-- Encrypted Remote -->
+  <g filter="url(#card-shadow)">
+    <rect x="692" y="56" width="214" height="64" rx="9" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+    <rect x="700" y="68" width="4" height="40" rx="2" fill="#0969da"/>
+    <text x="714" y="84" class="card-title">Encrypted Remote</text>
+    <text x="714" y="104" class="card-sub">base.age + delta/*.age</text>
+  </g>
+
+  <!-- Public Proofs -->
+  <g filter="url(#card-shadow)">
+    <rect x="692" y="141" width="214" height="64" rx="9" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+    <rect x="700" y="153" width="4" height="40" rx="2" fill="#1a7f37"/>
+    <text x="714" y="169" class="card-title">Public Proofs</text>
+    <text x="714" y="189" class="card-sub">proofs only · no work</text>
+  </g>
+
+  <!-- Standalone Evidence -->
+  <g filter="url(#card-shadow)">
+    <rect x="692" y="226" width="214" height="64" rx="9" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+    <rect x="700" y="238" width="4" height="40" rx="2" fill="#9a6700"/>
+    <text x="714" y="254" class="card-title">Standalone Evidence</text>
+    <text x="714" y="274" class="card-sub">work/ + proof/ + VERIFY.md</text>
+  </g>
+
+  <!-- Command Pills -->
+  <g>
+    <rect x="101" y="160" width="58" height="22" rx="11" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+    <text x="130" y="174.5" class="pill-text">stamp</text>
+
+    <rect x="230" y="225" width="108" height="22" rx="11" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+    <text x="284" y="239.5" class="pill-text">stamp --update</text>
+
+    <rect x="564" y="77" width="102" height="22" rx="11" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+    <text x="615" y="91.5" class="pill-text">epush / epull</text>
+
+    <rect x="582" y="162" width="66" height="22" rx="11" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+    <text x="615" y="176.5" class="pill-text">publish</text>
+
+    <rect x="585" y="257" width="60" height="22" rx="11" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+    <text x="615" y="271.5" class="pill-text">export</text>
+  </g>
+</svg>

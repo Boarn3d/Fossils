@@ -20,22 +20,11 @@ Fossils is a Git-native CLI for writers, researchers, artists, and engineers who
 
 Fossils builds directly on Git's content-addressed object database instead of inventing a custom database:
 
-```mermaid
-flowchart LR
-    Work["Work Branch (refs/heads/main)"]
-    Pending[".git/fossils/pending/"]
-    Records["refs/fossils/records (append-only G-Set)"]
-    Vault["Encrypted Sync Remote (base.age + delta/*.age)"]
-    Public["Public Proofs Branch (proofs + VERIFY.md)"]
-    Export["Standalone Evidence (work/ + proof/ + VERIFY.md)"]
-
-    Work -->|"stamp (merkle-v1 + Ed25519 + OTS)"| Pending
-    Pending -->|"stamp --update (Bitcoin verify)"| Records
-    Work -->|"epush / epull (age bundles)"| Vault
-    Records -->|"epush / epull (age bundles)"| Vault
-    Records -->|"publish (no work content)"| Public
-    Records -->|"export"| Export
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture-light.svg" />
+  <img alt="Fossils architecture overview" src="./docs/assets/architecture-light.svg" />
+</picture>
 
 ```text
 Your local repo
@@ -157,7 +146,7 @@ Pick only the sections your workflow needs:
   ```
 - **Third-party verification** (`fossils verify ./proof ./work`): **zero configuration required** (doesn't even need a Git repo).
 
-For multi-device signing keys, append extra fingerprints to `[keys].trusted_fingerprints`. For encrypted sync across devices, either share the same dedicated `age` key across your devices or list every other device's public key in `[keys].age_recipients` on every writing device. Whenever you add, remove, or rotate an `age` key/recipient (or if the local recipient baseline for the current remote `base.age` cannot be verified), `epush` refuses incremental deltas and requires `fossils epush --full` to re-encrypt `base.age` so every intended device can independently recover from scratch (note: `epush --full` does not revoke a removed key's access to previously saved ciphertext history on the remote or in backups). Optional tuning fields live under `[sync]` (`chunk_size_mib = 32`) and `[tools]` (`ots_bin`, `age_bin`).
+Out of the box, `[ots]` needs no configuration—Fossils defaults to its built-in pure-Python OpenTimestamps v1 client with a 3-of-4 public Bitcoin API quorum. For full configuration options (including `[ots]` with a local/Tailscale/SSH-tunneled Bitcoin Core node, multi-device `age` key rotation, `[sync].chunk_size_mib`, and `[tools]`), see [docs/GUIDE.md](./docs/GUIDE.md).
 
 ## Commands
 
@@ -205,6 +194,7 @@ pytest
 
 ## Specification & Contributing
 
+- [docs/GUIDE.md](./docs/GUIDE.md) — Key generation, complete `.git/fossils/config.toml` reference, `[ots]` / Bitcoin Core RPC setup, multi-device key rotation, selective disclosure, and troubleshooting.
 - [docs/PROTOCOL.md](./docs/PROTOCOL.md) — Exact cryptographic formats, encrypted sync bundle layout, and manual recovery without Fossils.
 - [docs/SECURITY.md](./docs/SECURITY.md) — Threat model, non-obvious cryptographic boundaries, network/HTTP client hardening, and privacy trade-offs.
 - [docs/SYNC_MATRIX.md](./docs/SYNC_MATRIX.md) — Formal state-transition specification and decision matrices for `epush` / `epull` mapped 1-to-1 to integration test suites.
