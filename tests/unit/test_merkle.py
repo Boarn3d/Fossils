@@ -21,6 +21,7 @@ from fossils.merkle import (
     leaf_hash,
     merkle_from_directory,
     merkle_from_tree,
+    merkle_roots_for_trees,
     node_hash,
     parse_inclusion_json,
     select_snapshot_indices,
@@ -595,3 +596,28 @@ def test_frozen_merkle_v1_and_proof_v2_golden_vectors() -> None:
     assert compute_proof_id(mat) == (
         "f8be88f85564d4de76d4129152582141895198cacfd0486536f7383412beb517"
     )
+
+
+def test_lfs_pointer_rejected_in_tree_and_skipped_in_batch_roots(tmp_git_repo: Path) -> None:
+    lfs_pointer = (
+        b"version https://git-lfs.github.com/spec/v1\n"
+        b"oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n"
+        b"size 65536\n"
+    )
+    valid_commit = commit_files(tmp_git_repo, {"doc.txt": b"hello\n"})
+    lfs_commit = commit_files(tmp_git_repo, {"media.bin": lfs_pointer})
+    lfs_shared_commit = commit_files(tmp_git_repo, {"doc.txt": b"hello\n", "copy.bin": lfs_pointer})
+
+    valid_tree = git(tmp_git_repo, "rev-parse", f"{valid_commit}^{{tree}}")
+    lfs_tree = git(tmp_git_repo, "rev-parse", f"{lfs_commit}^{{tree}}")
+    lfs_shared_tree = git(tmp_git_repo, "rev-parse", f"{lfs_shared_commit}^{{tree}}")
+
+    repo = Repo.open(tmp_git_repo)
+    with pytest.raises(VerificationError, match="Git LFS pointer"):
+        merkle_from_tree(repo, lfs_tree)
+
+    roots = merkle_roots_for_trees(repo, [valid_tree, lfs_tree, lfs_shared_tree, _EMPTY_TREE_OID])
+    assert roots == {
+        valid_tree: digest_hex(merkle_from_tree(repo, valid_tree).root),
+        _EMPTY_TREE_OID: digest_hex(EMPTY_TREE_ROOT),
+    }
