@@ -14,6 +14,7 @@ from fossils.ots.verifier import (
     _http_request,
     _parse_and_validate_url,
     BitcoinVerifier,
+    BlockHeader,
     PublicQuorumVerifier,
 )
 from fossils.ots.wire import (
@@ -155,6 +156,25 @@ class NativeOtsBackend:
             f"OTS pending calendar URI {redact_url(cal_url)!r} is not in the configured calendar whitelist"
         )
 
+    def _verify_bitcoin_attestations(
+        self,
+        btc_atts: Sequence[tuple[int, bytes]],
+    ) -> dict[int, BlockHeader]:
+        """Verify every `(height, expected_merkle_root)` pair against the configured verifier."""
+        headers_by_height: dict[int, BlockHeader] = {}
+        for height, expected_merkle_root in btc_atts:
+            header = headers_by_height.get(height)
+            if header is None:
+                header = self._verifier.get_block_header(height)
+                headers_by_height[height] = header
+            if header.merkle_root != expected_merkle_root:
+                raise VerificationError(
+                    f"OTS merkle root mismatch for Bitcoin block {height}: "
+                    f"proof computed {expected_merkle_root[::-1].hex()}, "
+                    f"block header has {header.merkle_root[::-1].hex()} ({header.source})"
+                )
+        return headers_by_height
+
     def inspect_structure(
         self,
         ots_bytes: bytes,
@@ -198,7 +218,16 @@ class NativeOtsBackend:
                     fragment_bytes = future.result()
                     assert fragment_bytes is not None
                     fragment_ts = parse_ots_fragment(fragment_bytes, commitment)
-                    for _, pending in fragment_ts.iter_pending_nodes():
+                    if fragment_ts.bitcoin_attestations():
+                        raise VerificationError(
+                            "OTS calendar /digest response unexpectedly contained a Bitcoin attestation"
+                        )
+                    pending_nodes = fragment_ts.iter_pending_nodes()
+                    if not pending_nodes:
+                        raise VerificationError(
+                            "OTS calendar /digest response contained no pending attestation"
+                        )
+                    for _, pending in pending_nodes:
                         self._validate_whitelisted_pending_uri(pending.uri)
                     commit_ts.merge(fragment_ts)
                     succeeded += 1
@@ -262,6 +291,11 @@ class NativeOtsBackend:
                         reachable += 1
                         continue
                     fragment_ts = parse_ots_fragment(fragment_bytes, node.msg)
+                    for _, pending in fragment_ts.iter_pending_nodes():
+                        self._validate_whitelisted_pending_uri(pending.uri)
+                    btc_atts = fragment_ts.bitcoin_attestations()
+                    if btc_atts:
+                        self._verify_bitcoin_attestations(btc_atts)
                     if node.merge(fragment_ts):
                         changed = True
                     reachable += 1
@@ -282,18 +316,7 @@ class NativeOtsBackend:
             raise PendingOtsError("OTS proof is still pending Bitcoin confirmation")
 
         # Verify EVERY Bitcoin attestation branch so a proof can never smuggle a fake earlier height.
-        headers_by_height = {}
-        for height, expected_merkle_root in btc_atts:
-            header = headers_by_height.get(height)
-            if header is None:
-                header = self._verifier.get_block_header(height)
-                headers_by_height[height] = header
-            if header.merkle_root != expected_merkle_root:
-                raise VerificationError(
-                    f"OTS merkle root mismatch for Bitcoin block {height}: "
-                    f"proof computed {expected_merkle_root[::-1].hex()}, "
-                    f"block header has {header.merkle_root[::-1].hex()} ({header.source})"
-                )
+        headers_by_height = self._verify_bitcoin_attestations(btc_atts)
 
         earliest_height = min(headers_by_height)
         earliest = headers_by_height[earliest_height]
