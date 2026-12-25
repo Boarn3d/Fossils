@@ -602,8 +602,8 @@ def test_list_commit_refs(tmp_git_repo: Path) -> None:
     assert repo.list_commit_refs("refs/fossils/pending/\rbad") == {}
 
 
-def test_is_local_remote_target_distinguishes_windows_paths_from_urls() -> None:
-    from fossils.git import is_local_remote_target
+def test_is_local_path_distinguishes_windows_paths_from_urls() -> None:
+    from fossils.git import is_local_path
 
     for local in (
         "/tmp/vault.git",
@@ -613,7 +613,7 @@ def test_is_local_remote_target_distinguishes_windows_paths_from_urls() -> None:
         "D:/repos/vault.git",
         r"\\server\share\vault.git",
     ):
-        assert is_local_remote_target(local) is True, local
+        assert is_local_path(local) is True, local
 
     for remote in (
         "https://example.com/org/repo.git",
@@ -623,4 +623,4 @@ def test_is_local_remote_target_distinguishes_windows_paths_from_urls() -> None:
         "myhost:repos/vault.git",
         "[2001:db8::1]:repos/vault.git",
     ):
-        assert is_local_remote_target(remote) is False, remote
+        assert is_local_path(remote) is False, remote

@@ -259,7 +259,7 @@ def test_split_editor_command_preserves_windows_backslashes(
 ) -> None:
     import fossils.cli as cli_mod
 
-    monkeypatch.setattr(cli_mod.sys, "platform", "win32")
+    monkeypatch.setattr(cli_mod.os, "name", "nt")
     assert cli_mod._split_editor_command(r'"C:\Program Files\VS Code\code.exe" --wait') == [
         r"C:\Program Files\VS Code\code.exe",
         "--wait",

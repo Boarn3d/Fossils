@@ -17,7 +17,7 @@ from fossils.git import (
     VerificationError,
     WorkRepo,
     detect_remote_object_format,
-    is_local_remote_target,
+    is_local_path,
     ls_remote_head,
     redact_url,
 )
@@ -114,7 +114,7 @@ def _normalize_url_key(url: str) -> str:
         except (ValueError, OSError) as exc:
             raise ConfigError(f"invalid URL: {redact_url(url)!r}") from exc
         return _strip_git_suffix(os.path.normcase(str(Path(local_path).resolve())))
-    if not is_local_remote_target(text):
+    if not is_local_path(text):
         host, port, path = _parse_network_url(text)
         host_fmt = f"[{host}]" if ":" in host else host
         netloc = f"{host_fmt}:{port}" if port is not None else host_fmt

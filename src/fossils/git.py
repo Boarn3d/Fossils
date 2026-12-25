@@ -10,14 +10,21 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-if sys.platform == "win32":
+try:
+    import fcntl
+
+    def _lock_file(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+    def _unlock_file(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+except ImportError:
     import msvcrt
 
     def _lock_file(handle: IO[bytes]) -> None:
@@ -33,14 +40,6 @@ if sys.platform == "win32":
     def _unlock_file(handle: IO[bytes]) -> None:
         handle.seek(0)
         msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-else:
-    import fcntl
-
-    def _lock_file(handle: IO[bytes]) -> None:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-
-    def _unlock_file(handle: IO[bytes]) -> None:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _remove_readonly(func: Callable[[str], object], path: str, exc: BaseException) -> None:
@@ -76,7 +75,7 @@ def temp_dir(*, prefix: str = "tmp", dir: Path | None = None) -> Iterator[Path]:
 
 def non_interactive_popen_kwargs() -> dict[str, object]:
     """Return `subprocess` kwargs that detach a child process from the controlling terminal."""
-    if sys.platform == "win32":
+    if hasattr(subprocess, "CREATE_NO_WINDOW"):
         return {
             "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
         }
@@ -237,8 +236,8 @@ def _validate_remote_url(url: str) -> str:
     return url
 
 
-def is_local_remote_target(target: str) -> bool:
-    """Return True if a Git remote target is a local path rather than a URL or SCP spec."""
+def is_local_path(target: str) -> bool:
+    """Return True if a Git target string is a local filesystem path rather than a URL or SCP spec."""
     if "://" in target:
         return False
     if (len(target) >= 2 and target[0].isalpha() and target[1] == ":") or target.startswith("\\\\"):
@@ -1252,7 +1251,7 @@ class WorkRepo(Repo):
 
     def _normalize_local_target(self, target: str) -> str:
         _validate_remote_url(target)
-        if is_local_remote_target(target):
+        if is_local_path(target):
             candidate = Path(target).expanduser()
             if not candidate.is_absolute():
                 candidate = (self.toplevel / candidate).resolve()

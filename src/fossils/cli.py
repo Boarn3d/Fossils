@@ -286,7 +286,7 @@ def _format_config(cfg_path: Path, cfg: Config) -> str:
 
 
 def _split_editor_command(raw_editor: str) -> list[str]:
-    if sys.platform == "win32":
+    if os.name == "nt":
         tokens = shlex.split(raw_editor, posix=False)
         return [
             tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
@@ -319,7 +319,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
     if args.action == "edit":
         if cfg_path.is_symlink():
             raise ConfigError(f"refusing to edit symlink config: {cfg_path}")
-        default_editor = "notepad" if sys.platform == "win32" else "vi"
+        default_editor = "notepad" if os.name == "nt" else "vi"
         raw_editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or default_editor
         try:
             editor_cmd = _split_editor_command(raw_editor)

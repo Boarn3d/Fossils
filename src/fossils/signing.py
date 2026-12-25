@@ -6,6 +6,7 @@ import base64
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ _SSH_TIMEOUT_SECONDS = 30
 
 def _non_interactive_ssh_env() -> dict[str, str]:
     env = os.environ.copy()
-    env["SSH_ASKPASS"] = "fossils-no-askpass" if sys.platform == "win32" else "/bin/false"
+    env["SSH_ASKPASS"] = shutil.which("false") or "fossils-no-askpass"
     env["SSH_ASKPASS_REQUIRE"] = "force"
     env["DISPLAY"] = ""
     return env
