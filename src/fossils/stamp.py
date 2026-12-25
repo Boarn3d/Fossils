@@ -44,6 +44,7 @@ from fossils.records import (
 from fossils.signing import (
     derive_public_key,
     normalize_public_key,
+    public_key_fingerprint,
     resolve_signing_key_path,
     sign_digest,
     trusted_fingerprint_set,
@@ -146,21 +147,24 @@ def _advance_pending_item(
     *,
     trusted_fps: frozenset[str],
     backend: OtsBackend,
-) -> tuple[tuple[str, str, int] | None, str, str | None]:
-    """Try advancing one pending directory; return `(admitted, digest_hex, error_msg)`."""
+) -> tuple[tuple[str, str, int] | None, str, str, str | None]:
+    """Try advancing one pending directory; return `(admitted, digest_hex, signer_fp, error_msg)`."""
     request_id = req_dir.name
     try:
         meta, materials = _read_pending_dir(req_dir)
     except (FossilsError, OSError) as exc:
-        return None, "", str(exc)
+        return None, "", "", str(exc)
 
     pending_hex = meta.get("digest_hex", "")
+    pending_fp = ""
+    with contextlib.suppress(VerificationError):
+        pending_fp = public_key_fingerprint(materials.author_pub)
     pending_ref = f"{PENDING_REF_PREFIX}{request_id}"
     resolved_commit = repo.resolve_commit(pending_ref) or repo.resolve_commit(
         meta.get("commit_oid", "")
     )
     if resolved_commit is None:
-        return None, pending_hex, "anchored commit missing"
+        return None, pending_hex, pending_fp, "anchored commit missing"
 
     try:
         upgraded_ots = backend.upgrade(materials.signed_ots)
@@ -189,18 +193,35 @@ def _advance_pending_item(
             proof_id=proof_id,
         )
     except PendingOtsError:
-        return None, pending_hex, None
+        return None, pending_hex, pending_fp, None
     except ConflictError:
         raise
     except FossilsError as exc:
-        return None, pending_hex, str(exc)
+        return None, pending_hex, pending_fp, str(exc)
 
     ref_oid = repo.resolve_ref(pending_ref)
     if ref_oid is not None:
         with contextlib.suppress(FossilsError):
             repo.update_refs_atomic([(pending_ref, None, ref_oid)])
     shutil.rmtree(req_dir, ignore_errors=True)
-    return (m_hex, proof_id, block_height), pending_hex, None
+    return (m_hex, proof_id, block_height), pending_hex, pending_fp, None
+
+
+def _has_proof_by_signer(repo: Repo, m_proofs_oid: str, signer_fp: str) -> bool:
+    """Return True iff `proofs/merkle-v1/<M>` already contains a proof signed by `signer_fp`."""
+    pub_oids = [
+        entry.oid
+        for entry in repo.ls_tree_recursive(m_proofs_oid)
+        if entry.obj_type == "blob" and entry.path.endswith(b"/author.pub")
+    ]
+    if not pub_oids:
+        return False
+    blobs = repo.read_blobs_batch(pub_oids, max_sizes={oid: 1024 for oid in pub_oids})
+    for oid in pub_oids:
+        with contextlib.suppress(VerificationError):
+            if public_key_fingerprint(blobs[oid]) == signer_fp:
+                return True
+    return False
 
 
 def stamp(
@@ -235,21 +256,21 @@ def _stamp_locked(
     admitted: list[tuple[str, str, int]] = []
     pending_remaining: list[str] = []
     upgrade_errors: list[tuple[str, str]] = []
-    pending_hashes: dict[str, str] = {}
+    pending_keys: dict[tuple[str, str], str] = {}
 
     pending_dirs = _iter_pending_dirs(repo)
     if pending_dirs:
         trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
         for req_dir in pending_dirs:
-            entry, pending_hex, err_msg = _advance_pending_item(
+            entry, pending_hex, pending_fp, err_msg = _advance_pending_item(
                 repo, req_dir, trusted_fps=trusted_fps, backend=backend
             )
             if entry is not None:
                 admitted.append(entry)
                 continue
             pending_remaining.append(req_dir.name)
-            if pending_hex:
-                pending_hashes[pending_hex] = req_dir.name
+            if pending_hex and pending_fp:
+                pending_keys[(pending_hex, pending_fp)] = req_dir.name
             if err_msg is not None:
                 upgrade_errors.append((req_dir.name, err_msg))
 
@@ -269,10 +290,20 @@ def _stamp_locked(
     digest_bytes = format_merkle_v1(raw_digest)
     m_hex = digest_hex(raw_digest)
 
+    if config.signing_key is None:
+        raise ConfigError(
+            "[keys].signing_key is not configured (edit .git/fossils/config.toml)"
+        )
+    signing_key_path = resolve_signing_key_path(repo, config.signing_key)
+    author_pub = derive_public_key(signing_key_path)
+    current_fp = public_key_fingerprint(author_pub)
+
     records_oid = repo.resolve_ref(RECORDS_REF)
     if (
         records_oid is not None
-        and repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}/{m_hex}") is not None
+        and (m_proofs_oid := repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}/{m_hex}"))
+        is not None
+        and _has_proof_by_signer(repo, m_proofs_oid, current_fp)
     ):
         return StampReport(
             admitted=tuple(admitted),
@@ -282,21 +313,14 @@ def _stamp_locked(
             target_digest_hex=m_hex,
         )
 
-    if m_hex in pending_hashes:
+    if (m_hex, current_fp) in pending_keys:
         return StampReport(
             admitted=tuple(admitted),
             pending_remaining=tuple(pending_remaining),
             upgrade_errors=tuple(upgrade_errors),
-            reused_pending_id=pending_hashes[m_hex],
+            reused_pending_id=pending_keys[(m_hex, current_fp)],
             target_digest_hex=m_hex,
         )
-
-    if config.signing_key is None:
-        raise ConfigError(
-            "[keys].signing_key is not configured (edit .git/fossils/config.toml)"
-        )
-    signing_key_path = resolve_signing_key_path(repo, config.signing_key)
-    author_pub = derive_public_key(signing_key_path)
 
     request_id = f"{m_hex[:16]}-{secrets.token_hex(6)}"
     pending_ref = f"{PENDING_REF_PREFIX}{request_id}"

@@ -100,6 +100,7 @@ class RemoteReplaySummary:
     inner_object_format: str
     work_oid: str
     records_oid: str
+    work_commit_date: str
 
 
 @dataclass(frozen=True)
@@ -731,7 +732,13 @@ def _epush_locked(
     )
 
 
-def _update_pulled_work(repo: WorkRepo, work_branch: str, remote_work: str) -> str:
+def _update_pulled_work(
+    repo: WorkRepo,
+    work_branch: str,
+    remote_work: str,
+    *,
+    strict: bool = False,
+) -> str:
     work_ref = f"refs/heads/{work_branch}"
     local_work = repo.resolve_commit(work_ref)
     current_ref = repo.current_branch_ref()
@@ -740,21 +747,30 @@ def _update_pulled_work(repo: WorkRepo, work_branch: str, remote_work: str) -> s
         # Allow initial checkout on ANY clean unborn repository while never yanking HEAD
         # off an active branch that already has commits.
         if repo.resolve_commit("HEAD") is not None:
-            return "branch_not_checked_out"
-        if not repo.is_worktree_clean():
-            return "dirty_skipped"
-        repo.checkout_branch(work_branch, remote_work)
-        return "checked_out"
-    if local_work == remote_work:
+            status = "branch_not_checked_out"
+        elif not repo.is_worktree_clean():
+            status = "dirty_skipped"
+        else:
+            repo.checkout_branch(work_branch, remote_work)
+            return "checked_out"
+    elif local_work == remote_work:
         return "synced"
-    if repo.is_ancestor(local_work, remote_work):
+    elif repo.is_ancestor(local_work, remote_work):
         if current_ref != work_ref:
-            return "branch_not_checked_out"
-        if not repo.is_worktree_clean():
-            return "dirty_skipped"
-        repo.merge_ff_only(remote_work)
-        return "fast_forwarded"
-    return "ahead" if repo.is_ancestor(remote_work, local_work) else "diverged"
+            status = "branch_not_checked_out"
+        elif not repo.is_worktree_clean():
+            status = "dirty_skipped"
+        else:
+            repo.merge_ff_only(remote_work)
+            return "fast_forwarded"
+    elif repo.is_ancestor(remote_work, local_work):
+        return "ahead"
+    else:
+        status = "diverged"
+
+    if strict:
+        raise ConflictError(f"strict epull failed: working branch was not updated ({status})")
+    return status
 
 
 def epull(
@@ -941,29 +957,39 @@ def _epull_locked(
         cur_remote_records = tmp_records
 
     assert cur_remote_work is not None and cur_remote_records is not None
-    records_status, untrusted_fps, deferred_reason = sync_pulled_records(
-        repo, config, cur_remote_records, ots_backend=ots_backend  # type: ignore[arg-type]
-    )
-    work_status = _update_pulled_work(repo, work_branch, cur_remote_work)
-
     if strict:
+        strict_work_status: str | None = None
+
+        def _strict_apply_work() -> None:
+            nonlocal strict_work_status
+            strict_work_status = _update_pulled_work(
+                repo, work_branch, cur_remote_work, strict=True
+            )
+
+        records_status, untrusted_fps, deferred_reason = sync_pulled_records(
+            repo,
+            config,
+            cur_remote_records,
+            ots_backend=ots_backend,  # type: ignore[arg-type]
+            before_apply=_strict_apply_work,
+        )
         if records_status == "untrusted_pending":
             fps = ", ".join(untrusted_fps)
             raise VerificationError(
-                f"strict epull failed: remote records contain untrusted signing key(s) ({fps}); "
-                f"work status={work_status}"
+                f"strict epull failed: remote records contain untrusted signing key(s) ({fps})"
             )
         if records_status == "deferred":
             reason = deferred_reason or "unknown reason"
             raise VerificationError(
-                f"strict epull failed: remote records verification deferred ({reason}); "
-                f"work status={work_status}"
+                f"strict epull failed: remote records verification deferred ({reason})"
             )
-        if work_status in ("diverged", "dirty_skipped", "branch_not_checked_out"):
-            raise ConflictError(
-                f"strict epull failed: working branch was not updated ({work_status}); "
-                f"records status={records_status}"
-            )
+        assert strict_work_status is not None
+        work_status = strict_work_status
+    else:
+        records_status, untrusted_fps, deferred_reason = sync_pulled_records(
+            repo, config, cur_remote_records, ots_backend=ots_backend  # type: ignore[arg-type]
+        )
+        work_status = _update_pulled_work(repo, work_branch, cur_remote_work)
 
     authoritative_digest = (
         sealed_targets_digest
@@ -1181,5 +1207,6 @@ def open_replayed_remote(
                     inner_object_format=inner_fmt,
                     work_oid=work_oid,
                     records_oid=records_oid,
+                    work_commit_date=restored_repo.commit_committer_iso(work_oid),
                 ),
             )

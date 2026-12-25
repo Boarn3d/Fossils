@@ -29,6 +29,7 @@ class LocalFsckResult:
     snapshot_count: int
     proof_count: int
     pending_healthy: int
+    work_commit_date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -107,10 +108,12 @@ def _check_local(
         )
     repo.fsck_full()
 
+    work_commit_date: str | None = None
     if config.work_branch is not None:
         work_ref = f"refs/heads/{config.work_branch}"
         if repo.resolve_commit(work_ref) is not None:
             reject_git_lfs_pointers(repo, [work_ref])
+            work_commit_date = repo.commit_committer_iso(work_ref)
 
     raw_records = repo.resolve_ref(RECORDS_REF)
     records_oid = repo.resolve_commit(RECORDS_REF)
@@ -140,6 +143,7 @@ def _check_local(
         snapshot_count=snapshot_count,
         proof_count=proof_count,
         pending_healthy=pending_healthy,
+        work_commit_date=work_commit_date,
     )
 
 
@@ -245,9 +249,12 @@ def format_fsck(report: FsckReport) -> str:
             if loc.records_present
             else "none"
         )
+        work_date_note = (
+            f", latest_work={loc.work_commit_date}" if loc.work_commit_date is not None else ""
+        )
         lines.append(
             f"  local:   ok (format={loc.object_format}, records={rec_desc}, "
-            f"pending={loc.pending_healthy} ok)"
+            f"pending={loc.pending_healthy} ok{work_date_note})"
         )
 
     if report.remote is not None:
@@ -257,6 +264,7 @@ def format_fsck(report: FsckReport) -> str:
             f"  remote:  ok ({rp.remote_url} [{rp.remote_branch}] @ {rp.outer_commit[:12]}, "
             f"base.age + {rp.delta_count} delta(s), inner={rp.inner_object_format}, "
             f"records={rem.snapshot_count} snapshot(s) / {rem.proof_count} proof(s), "
+            f"latest_work={rp.work_commit_date}, "
             f"work={rem.work_relation}, records_sync={rem.records_relation}; "
             "decrypted with local identities only)"
         )

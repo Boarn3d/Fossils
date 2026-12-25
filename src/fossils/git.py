@@ -470,6 +470,11 @@ class Repo:
             oids.extend(chunk_oids)
         return oids
 
+    def commit_committer_iso(self, rev: str) -> str:
+        """Return the strict ISO-8601 committer timestamp of commit `rev`."""
+        proc = self._git(["show", "-s", "--format=%cI", "--end-of-options", rev, "--"])
+        return proc.stdout.strip().decode("ascii")
+
     def commit_tree(
         self,
         tree_oid: str,

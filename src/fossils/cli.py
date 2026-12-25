@@ -150,6 +150,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional work directory (or single file for 1-file selective proof)",
     )
+    verify_p.add_argument(
+        "--require-signer",
+        action="append",
+        default=[],
+        metavar="FINGERPRINT",
+        help="Require the proof signer to match one of the given OpenSSH SHA256:... fingerprints (repeatable).",
+    )
 
     fsck_p = subparsers.add_parser(
         "fsck",
@@ -488,10 +495,17 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             if fps := trusted_fingerprint_set(repo, cfg):
                 local_trusted = fps
 
+    required_fps: frozenset[str] | None = None
+    if args.require_signer:
+        cleaned = [fp.strip() for fp in args.require_signer]
+        if any(not fp for fp in cleaned):
+            raise ConfigError("--require-signer fingerprint must be a non-empty string")
+        required_fps = frozenset(cleaned)
+
     result = verify_proof_dir(
         Path(args.proof_dir),
         work_dir=work_path,
-        trusted_fps=None,
+        trusted_fps=required_fps,
         ots_backend=CliOtsBackend(ots_bin),
     )
     if not result.work_verified:

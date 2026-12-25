@@ -6,7 +6,7 @@ import base64
 import hashlib
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -890,10 +890,13 @@ def sync_pulled_records(
     remote_records: str,
     *,
     ots_backend: OtsBackend | None = None,
+    before_apply: Callable[[], None] | None = None,
 ) -> tuple[str, tuple[str, ...], str | None]:
     """Verify and merge pulled `remote_records` into local `refs/fossils/records`."""
     local_records = repo.resolve_ref(RECORDS_REF)
     if local_records is not None and local_records == remote_records:
+        if before_apply is not None:
+            before_apply()
         return "synced", (), None
 
     try:
@@ -904,6 +907,8 @@ def sync_pulled_records(
         return "deferred", (), str(exc)
 
     if local_records is None and not remote_rmap.proofs:
+        if before_apply is not None:
+            before_apply()
         repo.update_refs_atomic([(RECORDS_REF, remote_records, None)])
         return "initialized", (), None
 
@@ -925,8 +930,8 @@ def sync_pulled_records(
             except FossilsError as exc:
                 return "deferred", (), str(exc)
 
-    try:
-        if local_records is None:
+    if local_records is None:
+        try:
             validate_records_tree(
                 repo,
                 remote_records,
@@ -934,9 +939,16 @@ def sync_pulled_records(
                 ots_backend=ots_backend,
                 ots_bin=config.ots_bin,
             )
-            repo.update_refs_atomic([(RECORDS_REF, remote_records, None)])
-            return "initialized", (), None
+        except ConflictError:
+            raise
+        except FossilsError as exc:
+            return "deferred", (), str(exc)
+        if before_apply is not None:
+            before_apply()
+        repo.update_refs_atomic([(RECORDS_REF, remote_records, None)])
+        return "initialized", (), None
 
+    try:
         merged_oid = merge_records_commits(
             repo,
             local_records,
@@ -947,11 +959,14 @@ def sync_pulled_records(
             local_map=local_rmap,
             remote_map=remote_rmap,
         )
-        if merged_oid == local_records:
-            return "ahead", (), None
-        repo.update_refs_atomic([(RECORDS_REF, merged_oid, local_records)])
-        return ("fast_forwarded" if merged_oid == remote_records else "merged"), (), None
     except ConflictError:
         raise
     except FossilsError as exc:
         return "deferred", (), str(exc)
+
+    if before_apply is not None:
+        before_apply()
+    if merged_oid == local_records:
+        return "ahead", (), None
+    repo.update_refs_atomic([(RECORDS_REF, merged_oid, local_records)])
+    return ("fast_forwarded" if merged_oid == remote_records else "merged"), (), None

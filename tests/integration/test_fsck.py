@@ -99,6 +99,7 @@ def test_fsck_full_drill_local_remote_publish_offline_and_strict_ots(
     rendered = format_fsck(report)
     assert "strict (Bitcoin node)" in rendered
     assert "zero-leakage layout" in rendered
+    assert rendered.count("latest_work=") == 2
 
     # 2. Without --offline, an unavailable Bitcoin node MUST fail loudly (never silently downgrade!).
     with pytest.raises(FossilsError, match="Bitcoin node unavailable"):

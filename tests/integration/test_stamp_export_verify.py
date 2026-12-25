@@ -608,3 +608,112 @@ def test_copy_and_verify_file_rejects_fifo_without_creating_dest(tmp_path: Path)
 
     assert not dst_path.exists()
     assert not dst_path.parent.exists()
+
+
+def test_stamp_deduplicates_per_signer_allowing_key_rotation_and_cosigning(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Rotating to a new signing key allows re-stamping the same snapshot while same-key remains idempotent."""
+    key_b = tmp_path / "id_ed25519_b"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_b), "-C", "b@host", "-q"],
+        check=True,
+        capture_output=True,
+    )
+    fp_a = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    fp_b = public_key_fingerprint(derive_public_key(key_b))
+
+    (tmp_git_repo / "paper.md").write_bytes(b"Unchanged paper\n")
+    _git(tmp_git_repo, "add", "paper.md")
+    _git(tmp_git_repo, "commit", "-m", "v1")
+
+    repo = Repo.open(tmp_git_repo)
+    backend = FakeOtsBackend(block_height=895000, confirmed=False)
+
+    # 1. Stamp with key A (pending -> same-key A reuses pending -> confirm -> same-key A reuses formal proof).
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    r_a1 = stamp(repo, Config.from_repo(repo), ots_backend=backend)
+    assert r_a1.created_request_id is not None
+    r_a_dup = stamp(repo, Config.from_repo(repo), ots_backend=backend)
+    assert r_a_dup.reused_pending_id == r_a1.created_request_id
+
+    backend.confirmed = True
+    r_a_admit = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
+    assert len(r_a_admit.admitted) == 1
+    m_hex, pid_a, _ = r_a_admit.admitted[0]
+
+    r_a_reuse = stamp(repo, Config.from_repo(repo), ots_backend=backend)
+    assert r_a_reuse.reused_proof_hash == m_hex
+    assert r_a_reuse.created_request_id is None
+
+    # 2. Switch active signing_key to key B (keeping A trusted) -> creates a new proof for the SAME snapshot!
+    backend.confirmed = False
+    backend.block_height = 895100
+    write_config(tmp_git_repo, signing_key=key_b, trusted_fingerprints=[fp_a])
+    r_b1 = stamp(repo, Config.from_repo(repo), ots_backend=backend)
+    assert r_b1.created_request_id is not None
+    assert r_b1.reused_proof_hash is None
+
+    # Same-key B reuses its own pending request, then admits alongside A's proof.
+    r_b_dup = stamp(repo, Config.from_repo(repo), ots_backend=backend)
+    assert r_b_dup.reused_pending_id == r_b1.created_request_id
+
+    backend.confirmed = True
+    r_b_admit = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
+    assert len(r_b_admit.admitted) == 1
+    _, pid_b, _ = r_b_admit.admitted[0]
+    assert pid_b != pid_a
+
+    # Both proofs now coexist under proofs/merkle-v1/<M>/, and key B is now idempotent too.
+    records_oid = repo.resolve_ref(RECORDS_REF)
+    assert records_oid is not None
+    proof_dirs = {e.path.decode("ascii") for e in repo.ls_tree(f"{records_oid}:proofs/merkle-v1/{m_hex}")}
+    assert proof_dirs == {pid_a, pid_b}
+    r_b_reuse = stamp(repo, Config.from_repo(repo), ots_backend=backend)
+    assert r_b_reuse.reused_proof_hash == m_hex
+    assert fp_a != fp_b
+
+
+def test_cli_verify_require_signer_enforces_expected_fingerprint(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    (tmp_git_repo / "doc.md").write_bytes(b"signed content\n")
+    _git(tmp_git_repo, "add", "doc.md")
+    _git(tmp_git_repo, "commit", "-m", "v1")
+
+    repo = Repo.open(tmp_git_repo)
+    backend = FakeOtsBackend(block_height=896000, confirmed=True)
+    cfg = Config.from_repo(repo)
+    stamp(repo, cfg, ots_backend=backend)
+    stamp(repo, cfg, update_only=True, ots_backend=backend)
+
+    exported = tmp_path / "exported"
+    export_proof(repo, cfg, version="HEAD", dest=exported, ots_backend=backend)
+    author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+
+    monkeypatch.setattr("fossils.cli.CliOtsBackend", lambda _bin="ots": backend)
+    monkeypatch.chdir(tmp_path)
+
+    # Matching fingerprint succeeds (exit 0); mismatched fails closed (exit 3); empty fails config (exit 2).
+    assert (
+        main(["verify", str(exported / "proof"), str(exported / "work"), "--require-signer", author_fp])
+        == 0
+    )
+    assert f"author key:  {author_fp}" in capsys.readouterr().out
+
+    wrong_fp = "SHA256:0000000000000000000000000000000000000000000"
+    assert (
+        main(["verify", str(exported / "proof"), str(exported / "work"), "--require-signer", wrong_fp])
+        == 3
+    )
+    assert "untrusted author public key fingerprint" in capsys.readouterr().err
+
+    assert main(["verify", str(exported / "proof"), "--require-signer", "  "]) == 2
+    capsys.readouterr()

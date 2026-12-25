@@ -188,7 +188,16 @@ def test_e12_e13_e14_e15_e16_e17_e18_e19_records_degradation_strict_precedence_a
     fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
     dev_a, repo_a, c1, h1 = _setup_remote_with_proof(tmp_path, bare_git_repo, identity, ssh_ed25519_key, backend_ok)
 
-    # E12 + E13: trusted_fingerprints empty -> untrusted_pending; work STILL recovered; strict raises exit 3
+    # E12 + E13: trusted_fingerprints empty -> default recovers work; --strict is atomic (leaves work & records untouched)
+    b_strict_untrusted = init_repo(tmp_path / "b_strict_untrusted")
+    write_config(b_strict_untrusted, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[identity])
+    with pytest.raises(VerificationError, match="untrusted signing key") as exc_e13:
+        epull(Repo.open(b_strict_untrusted), Config.from_repo(Repo.open(b_strict_untrusted)), strict=True, ots_backend=backend_ok)
+    assert exc_e13.value.exit_code == 3
+    assert Repo.open(b_strict_untrusted).resolve_ref("refs/heads/main") is None
+    assert Repo.open(b_strict_untrusted).resolve_ref(RECORDS_REF) is None
+    assert not (b_strict_untrusted / "doc.md").exists()
+
     b_untrusted = init_repo(tmp_path / "b_untrusted")
     write_config(b_untrusted, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[identity])
     r_u = epull(Repo.open(b_untrusted), Config.from_repo(Repo.open(b_untrusted)), strict=False, ots_backend=backend_ok)
@@ -197,9 +206,6 @@ def test_e12_e13_e14_e15_e16_e17_e18_e19_records_degradation_strict_precedence_a
     assert r_u.work_status == "checked_out"
     assert (b_untrusted / "doc.md").read_bytes() == b"v1\n"
     assert Repo.open(b_untrusted).resolve_ref(RECORDS_REF) is None
-    with pytest.raises(VerificationError, match="untrusted signing key") as exc_e13:
-        epull(Repo.open(b_untrusted), Config.from_repo(Repo.open(b_untrusted)), strict=True, ots_backend=backend_ok)
-    assert exc_e13.value.exit_code == 3
 
     # E14: trusted_fingerprints configured with DIFFERENT key -> deferred (0) / strict VerificationError (3)
     b_wrong_fp = init_repo(tmp_path / "b_wrong_fp")

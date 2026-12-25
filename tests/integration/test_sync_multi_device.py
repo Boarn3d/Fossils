@@ -1150,7 +1150,8 @@ def test_epull_strict_raises_explicit_errors_and_recovers_after_fixing_condition
     repo_a = Repo.open(dev_a)
     epush(repo_a, Config.from_repo(repo_a))
 
-    # 1. Missing trusted_fingerprints -> VerificationError (exit 3), while remote refs & work survive.
+    # 1. Missing trusted_fingerprints -> atomic strict VerificationError (exit 3):
+    # remote tracking refs are cached, while local work branch, worktree, and RECORDS_REF stay untouched.
     dev_b = _init_device(tmp_path / "dev_b")
     write_config(
         dev_b,
@@ -1164,9 +1165,11 @@ def test_epull_strict_raises_explicit_errors_and_recovers_after_fixing_condition
         epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
     assert exc_untrusted.value.exit_code == 3
     assert repo_b.resolve_ref(REMOTE_RECORDS_REF) is not None
-    assert (dev_b / "doc.md").read_bytes() == b"v1\n"
+    assert repo_b.resolve_ref("refs/heads/main") is None
+    assert repo_b.resolve_ref(RECORDS_REF) is None
+    assert not (dev_b / "doc.md").exists()
 
-    # 2. Trusted key added, but OTS node unavailable -> VerificationError (exit 3) for deferred records.
+    # 2. Trusted key added, but OTS node unavailable -> atomic strict VerificationError (exit 3).
     write_config(
         dev_b,
         work_branch="main",
@@ -1178,23 +1181,33 @@ def test_epull_strict_raises_explicit_errors_and_recovers_after_fixing_condition
     with pytest.raises(VerificationError, match="verification deferred") as exc_def:
         epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_offline)
     assert exc_def.value.exit_code == 3
+    assert repo_b.resolve_ref("refs/heads/main") is None
+    assert repo_b.resolve_ref(RECORDS_REF) is None
+    assert not (dev_b / "doc.md").exists()
 
-    # Once Bitcoin node is available, strict retry succeeds cleanly!
+    # Once Bitcoin node is available, strict retry succeeds atomically!
     ok_res = epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
     assert ok_res.records_status == "initialized"
-    assert ok_res.work_status == "synced"
+    assert ok_res.work_status == "checked_out"
+    assert (dev_b / "doc.md").read_bytes() == b"v1\n"
 
-    # 3. Push v2 from A; dirty worktree on B -> ConflictError (exit 4) via Python API AND CLI!
-    _commit_file(dev_a, "doc.md", b"v2\n", "c2")
+    # 3. Push v2 + new proof from A; dirty worktree on B -> atomic ConflictError (exit 4):
+    # neither worktree NOR local RECORDS_REF is mutated!
+    c2 = _commit_file(dev_a, "doc.md", b"v2\n", "c2")
+    _admit_commit(dev_a, c2, ssh_ed25519_key, backend_ok, block_height=860002)
     epush(repo_a, Config.from_repo(repo_a))
+    records_before_dirty = repo_b.resolve_ref(RECORDS_REF)
     (dev_b / "dirty.txt").write_bytes(b"unsaved\n")
 
     with pytest.raises(ConflictError, match="dirty_skipped") as exc_dirty:
         epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
     assert exc_dirty.value.exit_code == 4
+    assert repo_b.resolve_ref(RECORDS_REF) == records_before_dirty
 
+    monkeypatch.setattr("fossils.records.CliOtsBackend", lambda _bin="ots": backend_ok)
     monkeypatch.chdir(dev_b)
     assert main(["epull", "--strict"]) == 4
+    assert repo_b.resolve_ref(RECORDS_REF) == records_before_dirty
 
     # 4. Clean worktree, switch to another branch -> ConflictError (exit 4, branch_not_checked_out).
     (dev_b / "dirty.txt").unlink()
@@ -1202,6 +1215,7 @@ def test_epull_strict_raises_explicit_errors_and_recovers_after_fixing_condition
     with pytest.raises(ConflictError, match="branch_not_checked_out") as exc_branch:
         epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
     assert exc_branch.value.exit_code == 4
+    assert repo_b.resolve_ref(RECORDS_REF) == records_before_dirty
 
     # 5. Switch back to main and diverge -> ConflictError (exit 4, diverged).
     _git(dev_b, "checkout", "main")
@@ -1209,8 +1223,12 @@ def test_epull_strict_raises_explicit_errors_and_recovers_after_fixing_condition
     with pytest.raises(ConflictError, match="diverged") as exc_div:
         epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
     assert exc_div.value.exit_code == 4
+    assert repo_b.resolve_ref(RECORDS_REF) == records_before_dirty
 
-    # 6. Reset main to v1 and retry via CLI `fossils epull --strict` -> exit 0 and fast-forwards to v2!
+    # 6. Reset main to v1 and retry strict epull -> updates both work and records atomically!
     _git(dev_b, "reset", "--hard", c1)
-    assert main(["epull", "--strict"]) == 0
+    final_res = epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_ok)
+    assert final_res.work_status == "fast_forwarded"
+    assert final_res.records_status == "fast_forwarded"
     assert (dev_b / "doc.md").read_bytes() == b"v2\n"
+    assert repo_b.resolve_ref(RECORDS_REF) != records_before_dirty
