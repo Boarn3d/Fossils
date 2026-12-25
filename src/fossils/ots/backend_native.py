@@ -43,6 +43,8 @@ _DEFAULT_CALENDAR_SUFFIXES: tuple[str, ...] = (
 )
 _CALENDAR_TIMEOUT_SECONDS = 20.0
 _OTS_ACCEPT = "application/vnd.opentimestamps.v1"
+_MAX_UPGRADE_WORKERS = 8
+_MAX_PENDING_ATTESTATIONS = 64
 
 
 def _validate_calendar_url(
@@ -179,7 +181,9 @@ class NativeOtsBackend:
         commit_ts = Timestamp(msg=commitment)
         succeeded = 0
         errors: list[str] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(self._calendars)) as pool:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(self._calendars), _MAX_UPGRADE_WORKERS)
+        ) as pool:
             futures = {
                 pool.submit(
                     _calendar_request,
@@ -198,8 +202,22 @@ class NativeOtsBackend:
                     fragment_bytes = future.result()
                     assert fragment_bytes is not None
                     fragment_ts = parse_ots_fragment(fragment_bytes, commitment)
-                    for _, pending in fragment_ts.iter_pending_nodes():
+                    fragment_pending = fragment_ts.iter_pending_nodes()
+                    if len(fragment_pending) > _MAX_PENDING_ATTESTATIONS:
+                        raise VerificationError(
+                            f"OTS calendar fragment has too many pending attestations "
+                            f"({len(fragment_pending)} > {_MAX_PENDING_ATTESTATIONS})"
+                        )
+                    for _, pending in fragment_pending:
                         self._validate_whitelisted_pending_uri(pending.uri)
+                    if (
+                        len(commit_ts.iter_pending_nodes()) + len(fragment_pending)
+                        > _MAX_PENDING_ATTESTATIONS
+                    ):
+                        raise VerificationError(
+                            f"OTS proof exceeds maximum pending attestations "
+                            f"({_MAX_PENDING_ATTESTATIONS})"
+                        )
                     commit_ts.merge(fragment_ts)
                     succeeded += 1
                 except FossilsError as exc:
@@ -224,8 +242,13 @@ class NativeOtsBackend:
         pending_nodes = root.iter_pending_nodes()
         if not pending_nodes:
             return ots_bytes
+        if len(pending_nodes) > _MAX_PENDING_ATTESTATIONS:
+            raise VerificationError(
+                f"OTS proof has too many pending attestations "
+                f"({len(pending_nodes)} > {_MAX_PENDING_ATTESTATIONS})"
+            )
 
-        tasks: list[tuple[Timestamp, str, str]] = []
+        grouped_tasks: dict[tuple[str, str], list[Timestamp]] = {}
         whitelist_errors: list[str] = []
         for node, pending in pending_nodes:
             try:
@@ -233,15 +256,17 @@ class NativeOtsBackend:
             except VerificationError as exc:
                 whitelist_errors.append(str(exc))
                 continue
-            tasks.append((node, cal_url, node.msg.hex()))
+            grouped_tasks.setdefault((cal_url, node.msg.hex()), []).append(node)
 
-        if not tasks:
+        if not grouped_tasks:
             raise VerificationError("; ".join(whitelist_errors))
 
         changed = False
         reachable = 0
         errors: list[str] = list(whitelist_errors)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(grouped_tasks), _MAX_UPGRADE_WORKERS)
+        ) as pool:
             futures = {
                 pool.submit(
                     _calendar_request,
@@ -251,19 +276,20 @@ class NativeOtsBackend:
                     timeout=self._timeout,
                     allow_404=True,
                     allow_http=self._allow_localhost_http,
-                ): (node, cal_url)
-                for node, cal_url, commit_hex in tasks
+                ): (nodes, cal_url)
+                for (cal_url, commit_hex), nodes in grouped_tasks.items()
             }
             for future in concurrent.futures.as_completed(futures):
-                node, cal_url = futures[future]
+                nodes, cal_url = futures[future]
                 try:
                     fragment_bytes = future.result()
                     if fragment_bytes is None:
                         reachable += 1
                         continue
-                    fragment_ts = parse_ots_fragment(fragment_bytes, node.msg)
-                    if node.merge(fragment_ts):
-                        changed = True
+                    for node in nodes:
+                        fragment_ts = parse_ots_fragment(fragment_bytes, node.msg)
+                        if node.merge(fragment_ts):
+                            changed = True
                     reachable += 1
                 except FossilsError as exc:
                     errors.append(f"{redact_url(cal_url)}: {exc}")
