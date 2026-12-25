@@ -107,7 +107,8 @@ def _probe_tool(name: str, binary: str, version_args: tuple[str, ...]) -> ToolSt
     # OpenSSH reports its version through `ssh -V` rather than `ssh-keygen -V`.
     probe_bin = resolved
     if name == "ssh-keygen":
-        sibling_ssh = Path(resolved).with_name("ssh")
+        resolved_path = Path(resolved)
+        sibling_ssh = resolved_path.with_name(f"ssh{resolved_path.suffix}")
         probe_bin = str(sibling_ssh) if sibling_ssh.is_file() else (shutil.which("ssh") or resolved)
     try:
         proc = subprocess.run(

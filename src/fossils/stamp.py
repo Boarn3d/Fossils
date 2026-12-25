@@ -6,7 +6,6 @@ import contextlib
 import hashlib
 import json
 import secrets
-import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +25,7 @@ from fossils.git import (
     Repo,
     VerificationError,
     WorkRepo,
+    rmtree_force,
 )
 from fossils.ots import (
     OtsBackend,
@@ -265,7 +265,7 @@ def _advance_pending_item(
     if ref_oid is not None:
         with contextlib.suppress(FossilsError):
             repo.update_refs_atomic([(pending_ref, None, ref_oid)])
-    shutil.rmtree(req_dir, ignore_errors=True)
+    rmtree_force(req_dir, ignore_errors=True)
     return (m_hex, proof_id, block_height), pending_hex, pending_fp, None
 
 
@@ -411,7 +411,7 @@ def _stamp_locked(
         stage_dir = None
     except BaseException:
         if stage_dir is not None and stage_dir.exists():
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            rmtree_force(stage_dir, ignore_errors=True)
         ref_oid = repo.resolve_ref(pending_ref)
         if ref_oid is not None:
             with contextlib.suppress(FossilsError):

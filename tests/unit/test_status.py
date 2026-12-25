@@ -492,3 +492,31 @@ def test_list_pending_entries_batched_refs_fallback_and_unreadable(
         PendingSummary(request_id="req-4", digest_hex=None, commit_oid=c3, unreadable=True),
         PendingSummary(request_id="req-5", digest_hex=None, commit_oid=None, unreadable=True),
     )
+
+
+def test_probe_tool_uses_sibling_ssh_preserving_exe_suffix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fossils.status as status_mod
+
+    bin_dir = tmp_path / "OpenSSH"
+    bin_dir.mkdir()
+    fake_keygen = bin_dir / "ssh-keygen.exe"
+    fake_ssh = bin_dir / "ssh.exe"
+    fake_keygen.write_bytes(b"")
+    fake_ssh.write_bytes(b"")
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"OpenSSH_for_Windows_9.5p1\r\n")
+
+    monkeypatch.setattr(status_mod.shutil, "which", lambda name: str(fake_keygen) if name == "ssh-keygen" else None)
+    monkeypatch.setattr(status_mod.subprocess, "run", _fake_run)
+
+    res = status_mod._probe_tool("ssh-keygen", "ssh-keygen", ("-V",))
+    assert res.available is True
+    assert res.version == "OpenSSH_for_Windows_9.5p1"
+    assert seen_cmds == [[str(fake_ssh), "-V"]]

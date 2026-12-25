@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from fossils.config import Config
-from fossils.git import ConfigError, Repo, VerificationError
+from fossils.git import ConfigError, Repo, VerificationError, rmtree_force
 from fossils.merkle import (
     DIGEST_FILENAME,
     DIGEST_SCHEME,
@@ -96,7 +95,8 @@ def _prepare_export_stage(dest: Path) -> tuple[Path, Path]:
             )
     dest_resolved.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=".fossils-export-", dir=dest_resolved.parent))
-    stage_dir.chmod(0o755 & ~_current_umask())
+    if os.name == "posix":
+        stage_dir.chmod(0o755 & ~_current_umask())
     return dest_resolved, stage_dir
 
 
@@ -119,6 +119,21 @@ def _write_proof_and_commit_stage(
 
     try:
         stage_dir.replace(dest_resolved)
+    except PermissionError as exc:
+        # Windows refuses replacing an existing (even empty) directory via MoveFileExW.
+        # `rmdir()` still fails closed if another writer populated `dest` concurrently.
+        if dest_resolved.is_dir() and not dest_resolved.is_symlink():
+            try:
+                dest_resolved.rmdir()
+                stage_dir.replace(dest_resolved)
+            except OSError as retry_exc:
+                raise ConfigError(
+                    f"export destination became non-empty or unavailable: {dest} ({retry_exc})"
+                ) from retry_exc
+        else:
+            raise ConfigError(
+                f"export destination became non-empty or unavailable: {dest} ({exc})"
+            ) from exc
     except OSError as exc:
         raise ConfigError(
             f"export destination became non-empty or unavailable: {dest} ({exc})"
@@ -187,7 +202,7 @@ def export_proof(
             stage_dir, dest, dest_resolved, selected_materials, inclusion_bytes
         )
     except BaseException:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        rmtree_force(stage_dir, ignore_errors=True)
         raise
 
     return ExportResult(
@@ -276,7 +291,7 @@ def export_proof_from_dir(
             stage_dir, dest, dest_resolved, materials, inclusion_bytes
         )
     except BaseException:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        rmtree_force(stage_dir, ignore_errors=True)
         raise
 
     return ExportResult(

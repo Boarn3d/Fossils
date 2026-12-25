@@ -132,6 +132,32 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     assert res_empty.block_height == 810000
     assert pid_later != pid_earlier
 
+    # Simulate Windows PermissionError when replacing an existing empty directory.
+    export_dir_win = tmp_path / "export_empty_win"
+    export_dir_win.mkdir()
+    orig_replace = Path.replace
+    raised_once = False
+
+    def _win_style_replace(self: Path, target: Path) -> Path:
+        nonlocal raised_once
+        if not raised_once and target == export_dir_win.resolve() and target.is_dir():
+            raised_once = True
+            raise PermissionError("simulated WinError 5 replacing existing directory")
+        return orig_replace(self, target)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Path, "replace", _win_style_replace)
+        res_win = export_proof(
+            repo,
+            cfg,
+            version=v1_hex,
+            dest=export_dir_win,
+            ots_backend=offline_backend,
+        )
+    assert raised_once is True
+    assert res_win.proof_id == pid_earlier
+    assert (export_dir_win / "proof" / "digest.merkle-v1").is_file()
+
     # Exporting into non-empty directory must fail with ConfigError.
     with pytest.raises(ConfigError):
         export_proof(

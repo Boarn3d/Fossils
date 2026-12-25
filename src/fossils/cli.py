@@ -285,6 +285,16 @@ def _format_config(cfg_path: Path, cfg: Config) -> str:
     )
 
 
+def _split_editor_command(raw_editor: str) -> list[str]:
+    if sys.platform == "win32":
+        tokens = shlex.split(raw_editor, posix=False)
+        return [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in tokens
+        ]
+    return shlex.split(raw_editor)
+
+
 def _cmd_config(args: argparse.Namespace) -> int:
     repo = Repo.open()
     cfg_path = Config.path_for(repo)
@@ -296,7 +306,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
     if args.action == "init":
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with cfg_path.open("x", encoding="utf-8") as handle:
+            with cfg_path.open("x", encoding="utf-8", newline="\n") as handle:
                 handle.write(annotate_blank_config(Config.blank().to_toml()))
         except FileExistsError as exc:
             raise ConfigError(f"config already exists: {cfg_path}") from exc
@@ -309,9 +319,10 @@ def _cmd_config(args: argparse.Namespace) -> int:
     if args.action == "edit":
         if cfg_path.is_symlink():
             raise ConfigError(f"refusing to edit symlink config: {cfg_path}")
-        raw_editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        default_editor = "notepad" if sys.platform == "win32" else "vi"
+        raw_editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or default_editor
         try:
-            editor_cmd = shlex.split(raw_editor)
+            editor_cmd = _split_editor_command(raw_editor)
         except ValueError as exc:
             raise ConfigError(f"invalid VISUAL/EDITOR command: {exc}") from exc
         if not editor_cmd:
@@ -330,6 +341,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
             with tempfile.NamedTemporaryFile(
                 "w",
                 encoding="utf-8",
+                newline="\n",
                 prefix=".tmp-config-",
                 suffix=".toml",
                 dir=cfg_path.parent,
@@ -644,7 +656,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
             if out_path.is_dir():
                 raise ConfigError(f"CSV output path is a directory: {out_path}")
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(csv_text, encoding="utf-8")
+            out_path.write_text(csv_text, encoding="utf-8", newline="\n")
             print(f"wrote CSV ({len(report.entries)} digest(s)) -> {out_path}")
         return 0
     print(format_search_report(report))
