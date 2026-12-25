@@ -195,6 +195,7 @@ pytest
 ## Specification & Contributing
 
 - [docs/GUIDE.md](./docs/GUIDE.md) — Key generation, complete `.git/fossils/config.toml` reference, `[ots]` / Bitcoin Core RPC setup, multi-device key rotation, selective disclosure, and troubleshooting.
+- [docs/SCENARIOS.md](./docs/SCENARIOS.md) — Orthogonal 3-channel deployment matrix and copy-paste recipes (local-only, proof-only cloud, open source, single-repo encrypted vault + proofs, split private/public repos, stealth vault).
 - [docs/PROTOCOL.md](./docs/PROTOCOL.md) — Exact cryptographic formats, encrypted sync bundle layout, and manual recovery without Fossils.
 - [docs/SECURITY.md](./docs/SECURITY.md) — Threat model, non-obvious cryptographic boundaries, network/HTTP client hardening, and privacy trade-offs.
 - [docs/SYNC_MATRIX.md](./docs/SYNC_MATRIX.md) — Formal state-transition specification and decision matrices for `epush` / `epull` mapped 1-to-1 to integration test suites.

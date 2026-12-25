@@ -2,6 +2,7 @@
 
 This guide covers day-to-day setup, the complete `.git/fossils/config.toml` reference, OpenTimestamps / Bitcoin Core verification options, multi-device key management, selective disclosure exports, and routine diagnostics.
 
+- For deployment topologies and scenario combinations (local-only, proof-only cloud, single-repo vault + proofs, split public/private repos), see [SCENARIOS.md](./SCENARIOS.md).
 - For cryptographic formats and manual recovery without Fossils, see [PROTOCOL.md](./PROTOCOL.md).
 - For the threat model, non-obvious boundaries, and network hardening, see [SECURITY.md](./SECURITY.md).
 
