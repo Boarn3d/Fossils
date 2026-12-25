@@ -36,6 +36,7 @@ from fossils.ots import (
 from fossils.ots.backend_native import _MAX_PENDING_ATTESTATIONS, _MAX_UPGRADE_WORKERS
 from fossils.ots.verifier import _build_hardened_opener, _http_request, _sanitize_remote_text
 from fossils.ots.wire import (
+    _MAX_OTS_DEPTH,
     _MAX_OTS_NODES,
     OP_APPEND,
     OP_HEXLIFY,
@@ -798,6 +799,123 @@ def test_stamp_and_upgrade_reject_excessive_pending_attestations(
     with pytest.raises(VerificationError, match="too many pending attestations"):
         NativeOtsBackend(calendars=[cal_good], min_calendars=1).upgrade(oversized_ots)
     assert called == []
+
+
+def test_stamp_and_upgrade_enforce_cumulative_tree_limits_per_calendar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cumulative depth, node, and pending caps are enforced non-destructively per calendar."""
+    cal_evil = "https://evil.cal.example"
+    cal_good = "https://good.cal.example"
+    signed = b"cumulative-ots-tree-limits"
+    root_msg = hashlib.sha256(signed).digest()
+
+    # Depth-255 fragment passes parse_ots_fragment alone, but exceeds _MAX_OTS_DEPTH (256) when merged.
+    deep_frag = bytes([OP_SHA256]) * (_MAX_OTS_DEPTH - 1) + PendingAttestation(cal_evil).serialize()
+    # Node-heavy fragment (4095 nodes: 1 root + 4093 UnknownAttestations + 1 PendingAttestation) passes
+    # parse_ots_fragment alone, but exceeds _MAX_OTS_NODES (4096) once wrapped under OP_APPEND+OP_SHA256.
+    heavy_atts = [
+        UnknownAttestation(tag=i.to_bytes(8, "big"), payload=b"") for i in range(_MAX_OTS_NODES - 3)
+    ] + [PendingAttestation(cal_evil)]
+    heavy_frag = Timestamp(msg=root_msg, attestations=heavy_atts).serialize()
+
+    # 1. stamp() isolates depth-255 and node-heavy fragments so an honest calendar still succeeds.
+    evil_payload = {"frag": deep_frag}
+
+    def _mock_stamp_req(cal_url: str, path: str, *, body: bytes | None = None, **_k: object) -> bytes:
+        assert path == "/digest" and body is not None
+        if cal_url == cal_evil:
+            return evil_payload["frag"]
+        op = OtsOp(OP_APPEND, b"ok")
+        return Timestamp(
+            msg=body,
+            ops={op: Timestamp(msg=op.apply(body), attestations=[PendingAttestation(cal_good)])},
+        ).serialize()
+
+    monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_stamp_req)
+    mixed_stamp = NativeOtsBackend(calendars=[cal_evil, cal_good], min_calendars=1)
+    for bad_frag in (deep_frag, heavy_frag):
+        evil_payload["frag"] = bad_frag
+        ots_bytes = mixed_stamp.stamp(signed)
+        parsed = parse_ots_proof(ots_bytes, expected_signed_sha256=root_msg)
+        assert [att.uri for _, att in parsed.iter_pending_nodes()] == [cal_good]
+
+    # When all calendars return oversized fragments, stamp() fails with min_calendars unmet.
+    evil_payload["frag"] = deep_frag
+    with pytest.raises(FossilsError, match="exceeds maximum depth"):
+        NativeOtsBackend(calendars=[cal_evil], min_calendars=1).stamp(signed)
+
+    # 2. upgrade() isolates depth-255 and >64-pending fragments without corrupting root.
+    # Place pending leaves at depth 2 (matching real stamp() receipts: OP_APPEND -> OP_SHA256).
+    op_salt = OtsOp(OP_APPEND, b"salt")
+    salted_msg = op_salt.apply(root_msg)
+    op_evil = OtsOp(OP_APPEND, b"evil")
+    op_good = OtsOp(OP_APPEND, b"good")
+    msg_evil = op_evil.apply(salted_msg)
+    msg_good = op_good.apply(salted_msg)
+    two_cal_pending = serialize_ots_proof(
+        Timestamp(
+            msg=root_msg,
+            ops={
+                op_salt: Timestamp(
+                    msg=salted_msg,
+                    ops={
+                        op_evil: Timestamp(msg=msg_evil, attestations=[PendingAttestation(cal_evil)]),
+                        op_good: Timestamp(msg=msg_good, attestations=[PendingAttestation(cal_good)]),
+                    },
+                )
+            },
+        )
+    )
+    op_final = OtsOp(OP_SHA256)
+    good_merkle = op_final.apply(msg_good)
+    stub_headers = {
+        1: BlockHeader(
+            height=1,
+            block_hash=_BLOCK1_HASH,
+            merkle_root=good_merkle,
+            block_time=_BLOCK1_TIME,
+            source="stub verifier",
+        )
+    }
+    good_upgrade_frag = Timestamp(
+        msg=msg_good,
+        ops={op_final: Timestamp(msg=good_merkle, attestations=[BitcoinAttestation(1)])},
+    ).serialize()
+    pending_fanout_ops = {}
+    for idx in range(_MAX_PENDING_ATTESTATIONS + 1):
+        op = OtsOp(OP_APPEND, struct.pack(">H", idx))
+        pending_fanout_ops[op] = Timestamp(
+            msg=op.apply(msg_evil), attestations=[PendingAttestation(cal_evil)]
+        )
+    pending_overflow_frag = Timestamp(msg=msg_evil, ops=pending_fanout_ops).serialize()
+
+    upgrade_scenario = {"evil": deep_frag, "good": good_upgrade_frag}
+    monkeypatch.setattr(
+        "fossils.ots.backend_native._calendar_request",
+        lambda cal_url, *_a, **_k: upgrade_scenario["evil"]
+        if cal_url == cal_evil
+        else upgrade_scenario["good"],
+    )
+    upgrade_backend = NativeOtsBackend(
+        verifier=_StubVerifier(stub_headers),
+        calendars=[cal_evil, cal_good],
+        min_calendars=1,
+    )
+    for bad_frag in (deep_frag, pending_overflow_frag):
+        upgrade_scenario["evil"] = bad_frag
+        upgraded = upgrade_backend.upgrade(two_cal_pending)
+        res = upgrade_backend.inspect_structure(upgraded, expected_signed_sha256=root_msg)
+        assert res.block_height == 1
+        parsed = parse_ots_proof(upgraded, expected_signed_sha256=root_msg)
+        assert len(parsed.iter_pending_nodes()) == 2
+        assert parsed.bitcoin_attestations() == [(1, good_merkle)]
+
+    # When all calendars return oversized fragments, upgrade() fails across all calendars.
+    upgrade_scenario["evil"] = deep_frag
+    upgrade_scenario["good"] = pending_overflow_frag
+    with pytest.raises(FossilsError, match="OTS upgrade failed across all calendars"):
+        upgrade_backend.upgrade(two_cal_pending)
 
 
 def test_upgrade_deduplicates_pending_requests_and_bounds_concurrency(

@@ -348,6 +348,25 @@ class Timestamp:
                 result.append((att.height, msg))
         return result
 
+    def validate_limits(
+        self,
+        *,
+        max_depth: int = _MAX_OTS_DEPTH,
+        max_nodes: int = _MAX_OTS_NODES,
+    ) -> None:
+        """Validate cumulative tree depth and node+attestation count (matching parser limits)."""
+        nodes = 0
+        stack: list[tuple[Timestamp, int]] = [(self, 0)]
+        while stack:
+            ts, depth = stack.pop()
+            if depth > max_depth:
+                raise VerificationError(f"OTS timestamp tree exceeds maximum depth {max_depth}")
+            nodes += 1 + len(ts.attestations)
+            if nodes > max_nodes:
+                raise VerificationError(f"OTS timestamp tree exceeds maximum node count {max_nodes}")
+            for child in ts.ops.values():
+                stack.append((child, depth + 1))
+
     def serialize(self) -> bytes:
         entries: list[bytes] = [att.serialize() for att in self.attestations]
         for op, child in self.ops.items():
@@ -482,6 +501,7 @@ def serialize_ots_proof(root: Timestamp) -> bytes:
     """Serialize a SHA-256-rooted `Timestamp` tree into a complete OTS v1 `.ots` file."""
     if len(root.msg) != 32:
         raise VerificationError(f"OTS SHA-256 root message must be 32 bytes, got {len(root.msg)}")
+    root.validate_limits()
     raw = OTS_V1_SHA256_PREFIX + root.msg + root.serialize()
     if len(raw) > MAX_OTS_BYTES:
         raise VerificationError(
