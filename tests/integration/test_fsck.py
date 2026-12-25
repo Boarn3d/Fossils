@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -22,8 +23,9 @@ from fossils.cli import main
 from fossils.config import Config
 from fossils.fsck import format_fsck, run_fsck
 from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError
+from fossils.ots import BlockHeader, parse_ots_proof
 from fossils.publish import publish_proofs
-from fossils.records import RECORDS_REF
+from fossils.records import RECORDS_REF, read_proofs_subtree_batch
 from fossils.stamp import stamp
 from fossils.sync import epull, epush
 
@@ -361,3 +363,91 @@ def test_fsck_local_and_remote_reject_gset_history_proof_stripping(
     with pytest.raises(VerificationError, match="G-Set violation"):
         run_fsck(repo_a, cfg_a, check_remote=True, offline=True, ots_backend=backend)
 
+
+def test_fsck_shares_ots_backend_cache_across_scopes(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default run_fsck shares one OTS verifier cache across local, remote, and publish scopes."""
+    _, identity = age_keypair
+    backend_ok = FakeOtsBackend(block_height=876000, confirmed=True)
+    pub_bare = tmp_path / "pub.git"
+    pub_bare.mkdir()
+    _git(pub_bare, "init", "--bare")
+
+    dev = _init_repo(tmp_path / "dev")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="vault-enc",
+        age_identities=[identity],
+        publish_remote=pub_bare,
+        publish_branch="proofs",
+    )
+    repo = Repo.open(dev)
+    cfg = replace(
+        Config.from_repo(repo),
+        ots_public_sources=("mempool.space",),
+        ots_quorum=1,
+    )
+
+    c1 = _commit(dev, "a.txt", b"v1\n", "c1")
+    _admit(dev, c1, ssh_ed25519_key, backend_ok, block_height=876001)
+    c2 = _commit(dev, "a.txt", b"v2\n", "c2")
+    _admit(dev, c2, ssh_ed25519_key, backend_ok, block_height=876002)
+    epush(repo, cfg)
+    publish_proofs(repo, cfg, publish_all=True, ots_backend=backend_ok)
+
+    proofs_tree = repo.resolve_ref(f"{RECORDS_REF}:proofs")
+    assert proofs_tree is not None
+    _, materials_by_key = read_proofs_subtree_batch(repo, proofs_tree)
+    merkle_by_height = {
+        height: merkle_root
+        for mat in materials_by_key.values()
+        for height, merkle_root in parse_ots_proof(mat.signed_ots).bitcoin_attestations()
+    }
+    assert set(merkle_by_height) == {876001, 876002}
+
+    fetched_heights: list[int] = []
+
+    def _fake_fetch(
+        label: str,
+        base_url: str,
+        height: int,
+        timeout: float,
+        *,
+        allow_http: bool = False,
+    ) -> BlockHeader:
+        del base_url, timeout, allow_http
+        fetched_heights.append(height)
+        return BlockHeader(
+            height=height,
+            block_hash=f"{height:064x}",
+            merkle_root=merkle_by_height[height],
+            block_time=1700000000 + height,
+            source=label,
+        )
+
+    monkeypatch.setattr("fossils.ots.verifier._fetch_esplora_header", _fake_fetch)
+
+    report = run_fsck(repo, cfg)
+    assert report.local is not None and report.local.proof_count == 2
+    assert report.remote is not None and report.remote.proof_count == 2
+    assert report.publish is not None and report.publish.proof_count == 2
+    assert sorted(fetched_heights) == [876001, 876002]
+
+    def _forbid_build(_config: Config | None = None) -> object:
+        raise AssertionError("build_ots_backend should not be called when ots_backend is explicit")
+
+    monkeypatch.setattr("fossils.fsck.build_ots_backend", _forbid_build)
+    explicit_backend = FakeOtsBackend(block_height=876000, confirmed=True)
+    explicit_report = run_fsck(repo, cfg, ots_backend=explicit_backend)
+    assert explicit_report.local is not None and explicit_report.local.proof_count == 2
+    assert explicit_report.remote is not None and explicit_report.remote.proof_count == 2
+    assert explicit_report.publish is not None and explicit_report.publish.proof_count == 2
+    assert explicit_backend.verify_strict_calls == 6

@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 import socket
+import ssl
 import struct
 import threading
 import time
@@ -27,12 +28,14 @@ from fossils.ots import (
     PendingOtsError,
     PublicQuorumVerifier,
     build_ots_backend,
+    parse_ots_fragment,
     parse_ots_proof,
     parse_raw_block_header,
     serialize_ots_proof,
 )
 from fossils.ots.verifier import _build_hardened_opener, _http_request, _sanitize_remote_text
 from fossils.ots.wire import (
+    _MAX_OTS_NODES,
     OP_APPEND,
     OP_HEXLIFY,
     OP_PREPEND,
@@ -140,6 +143,55 @@ def test_ripemd160_official_vectors_and_all_ots_opcodes() -> None:
     bad_uri_bytes = OTS_V1_SHA256_PREFIX + root_msg + b"\x00" + PENDING_ATTESTATION_TAG + bad_uri_payload
     with pytest.raises(VerificationError, match="invalid character in OTS calendar URI"):
         parse_ots_proof(bad_uri_bytes)
+
+
+def test_parse_ots_rejects_excessive_attestations() -> None:
+    root_digest = hashlib.sha256(b"attestation-cap").digest()
+    count = 16000
+    distinct_frag = b"".join(
+        [b"\xff\x00" + i.to_bytes(8, "big") + b"\x00" for i in range(count - 1)]
+        + [b"\x00" + (count - 1).to_bytes(8, "big") + b"\x00"]
+    )
+    distinct_proof = OTS_V1_SHA256_PREFIX + root_digest + distinct_frag
+
+    start = time.monotonic()
+    with pytest.raises(VerificationError, match="exceeds maximum node count"):
+        parse_ots_proof(distinct_proof)
+    with pytest.raises(VerificationError, match="exceeds maximum node count"):
+        parse_ots_fragment(distinct_frag, root_digest)
+    assert time.monotonic() - start < 0.5
+
+    # Repeated identical attestations must also count toward the cap before deduplication.
+    dup_entry = b"\x00" + (b"\x11" * 8) + b"\x00"
+    dup_frag = (b"\xff" + dup_entry) * _MAX_OTS_NODES + dup_entry
+    with pytest.raises(VerificationError, match="exceeds maximum node count"):
+        parse_ots_proof(OTS_V1_SHA256_PREFIX + root_digest + dup_frag)
+    with pytest.raises(VerificationError, match="exceeds maximum node count"):
+        parse_ots_fragment(dup_frag, root_digest)
+
+
+def test_timestamp_merge_deduplicates_in_order_and_bounds_attestations() -> None:
+    msg = hashlib.sha256(b"merge-cap").digest()
+    a1 = BitcoinAttestation(height=1)
+    a2 = BitcoinAttestation(height=2)
+    a3 = UnknownAttestation(tag=b"\x01" * 8, payload=b"x")
+
+    base = Timestamp(msg=msg, attestations=[a1, a2])
+    assert base.merge(Timestamp(msg=msg, attestations=[a2, a3, a1, a3])) is True
+    assert base.attestations == [a1, a2, a3]
+    assert base.merge(Timestamp(msg=msg, attestations=[a1, a3])) is False
+
+    full = Timestamp(
+        msg=msg,
+        attestations=[UnknownAttestation(tag=i.to_bytes(8, "big"), payload=b"") for i in range(_MAX_OTS_NODES)],
+    )
+    extra = Timestamp(
+        msg=msg,
+        attestations=[UnknownAttestation(tag=_MAX_OTS_NODES.to_bytes(8, "big"), payload=b"")],
+    )
+    with pytest.raises(VerificationError, match="exceeds maximum attestation count"):
+        full.merge(extra)
+    assert len(full.attestations) == _MAX_OTS_NODES
 
 
 def test_parse_raw_block_header_real_bitcoin_block1_and_pow_tamper() -> None:
@@ -761,6 +813,12 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
     with pytest.raises(urllib.error.URLError, match="unknown url type"):
         https_only_opener.open("http://127.0.0.1:80/block-height/1")
 
+    # Plaintext HTTP opener with allow_https=False omits HTTPSHandler and rejects https:// URLs.
+    http_only_opener = _build_hardened_opener(allow_http=True, bypass_proxy=True, allow_https=False)
+    assert not any(isinstance(h, urllib.request.HTTPSHandler) for h in http_only_opener.handlers)
+    with pytest.raises(urllib.error.URLError, match="unknown url type"):
+        http_only_opener.open("https://example.com/api")
+
     # Error sanitizer redacts proxy credentials, escapes ANSI/OSC control codes, and caps length.
     sanitized = _sanitize_remote_text("proxy http://alice:s3cr3t@10.0.0.1:8080 failed \x1b]52;c;pwnd\x07")
     assert "s3cr3t" not in sanitized
@@ -885,6 +943,35 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
     finally:
         rpc_srv.shutdown()
         rpc_srv.server_close()
+
+
+def test_cached_tls_context_enforces_tls12_and_tracks_cert_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cached HTTPS SSLContext enforces TLS >= 1.2 and reloads when SSL_CERT_FILE/DIR changes."""
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+
+    def _opener_tls_ctx() -> ssl.SSLContext:
+        opener = _build_hardened_opener(allow_http=False, bypass_proxy=True)
+        https_handler = next(h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler))
+        return https_handler._context
+
+    ctx_default = _opener_tls_ctx()
+    assert ctx_default.minimum_version == ssl.TLSVersion.TLSv1_2
+    assert _opener_tls_ctx() is ctx_default
+
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "custom-ca.pem"))
+    ctx_custom_file = _opener_tls_ctx()
+    assert ctx_custom_file.minimum_version == ssl.TLSVersion.TLSv1_2
+    assert ctx_custom_file is not ctx_default
+
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path / "custom-certs"))
+    ctx_custom_dir = _opener_tls_ctx()
+    assert ctx_custom_dir.minimum_version == ssl.TLSVersion.TLSv1_2
+    assert ctx_custom_dir is not ctx_custom_file
+    assert ctx_custom_dir is not ctx_default
 
 
 @pytest.mark.live_ots

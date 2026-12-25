@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import datetime
+import functools
 import hashlib
 import http.client
 import ipaddress
 import json
+import os
 import re
 import ssl
 import struct
@@ -108,7 +110,7 @@ def _parse_and_validate_url(
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Fail closed on any HTTP 3xx redirect to prevent whitelist bypass and SSRF."""
 
-    def redirect_request(  # type: ignore[override]
+    def redirect_request(
         self,
         req: urllib.request.Request,
         fp: object,
@@ -120,15 +122,26 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise FossilsError(f"unexpected HTTP {code} redirect from {redact_url(req.full_url)}")
 
 
-def _build_hardened_opener(*, allow_http: bool, bypass_proxy: bool) -> urllib.request.OpenerDirector:
-    """Build a minimal opener (TLS >= 1.2, zero redirects, no file/ftp, optional HTTPHandler)."""
+@functools.lru_cache(maxsize=4)
+def _cached_tls_context(cert_file: str | None, cert_dir: str | None) -> ssl.SSLContext:
+    """Build and cache a TLS >= 1.2 SSLContext keyed on SSL_CERT_FILE and SSL_CERT_DIR."""
     tls_ctx = ssl.create_default_context()
     tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return tls_ctx
 
+
+def _build_hardened_opener(
+    *, allow_http: bool, bypass_proxy: bool, allow_https: bool = True
+) -> urllib.request.OpenerDirector:
+    """Build a minimal opener (TLS >= 1.2, zero redirects, no file/ftp, optional HTTP/HTTPS)."""
     if bypass_proxy:
         proxies: dict[str, str] = {}
     else:
-        allowed_proxy_keys = ("http", "https", "no") if allow_http else ("https", "no")
+        allowed_proxy_keys = (
+            *(("http",) if allow_http else ()),
+            *(("https",) if allow_https else ()),
+            "no",
+        )
         proxies = {k: v for k, v in urllib.request.getproxies().items() if k in allowed_proxy_keys}
 
     opener = urllib.request.OpenerDirector()
@@ -136,7 +149,12 @@ def _build_hardened_opener(*, allow_http: bool, bypass_proxy: bool) -> urllib.re
     opener.add_handler(urllib.request.UnknownHandler())
     if allow_http:
         opener.add_handler(urllib.request.HTTPHandler())
-    opener.add_handler(urllib.request.HTTPSHandler(context=tls_ctx))
+    if allow_https:
+        tls_ctx = _cached_tls_context(
+            os.environ.get("SSL_CERT_FILE"),
+            os.environ.get("SSL_CERT_DIR"),
+        )
+        opener.add_handler(urllib.request.HTTPSHandler(context=tls_ctx))
     opener.add_handler(urllib.request.HTTPErrorProcessor())
     opener.add_handler(_NoRedirectHandler())
     opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
@@ -165,7 +183,11 @@ def _http_request(
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
-    opener = _build_hardened_opener(allow_http=allow_http, bypass_proxy=bypass_proxy)
+    opener = _build_hardened_opener(
+        allow_http=allow_http,
+        bypass_proxy=bypass_proxy,
+        allow_https=(parsed.scheme == "https"),
+    )
     label = error_context or redact_url(url)
     deadline = time.monotonic() + timeout
 

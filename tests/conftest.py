@@ -11,112 +11,20 @@ import pytest
 
 from fossils.config import Config
 from fossils.merkle import format_merkle_v1, merkle_from_tree
-from fossils.git import FossilsError, Repo, VerificationError
+from fossils.git import FossilsError, Repo
 from fossils.ots import OtsBackend, OtsResult, PendingOtsError
+from fossils.ots.wire import (
+    OP_APPEND,
+    OP_SHA256,
+    BitcoinAttestation,
+    OtsOp,
+    PendingAttestation,
+    Timestamp,
+    parse_ots_proof,
+    serialize_ots_proof,
+)
 from fossils.records import ProofMaterials, commit_admitted_proof, verify_proof_materials
 from fossils.signing import derive_public_key, public_key_fingerprint, sign_digest
-
-OTS_HEADER_MAGIC = b"\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94"
-OTS_OP_SHA256 = 0x08
-OTS_OP_APPEND = 0xF0
-BITCOIN_ATTESTATION_TAG = bytes.fromhex("0588960d73d71901")
-PENDING_ATTESTATION_TAG = bytes.fromhex("83dfe30d2ef90c8e")
-
-
-def encode_varuint(value: int) -> bytes:
-    """Encode a non-negative integer as OpenTimestamps unsigned LEB128 varuint."""
-    if value < 0:
-        raise ValueError("varuint must be non-negative")
-    out = bytearray()
-    while True:
-        byte = value & 0x7F
-        value >>= 7
-        if value:
-            out.append(byte | 0x80)
-        else:
-            out.append(byte)
-            return bytes(out)
-
-
-def _encode_varbytes(data: bytes) -> bytes:
-    return encode_varuint(len(data)) + data
-
-
-def _read_varuint(data: bytes, pos: int) -> tuple[int, int]:
-    value = 0
-    shift = 0
-    for _ in range(10):
-        if pos >= len(data):
-            raise VerificationError("truncated OTS proof")
-        byte = data[pos]
-        pos += 1
-        value |= (byte & 0x7F) << shift
-        if not (byte & 0x80):
-            return value, pos
-        shift += 7
-    raise VerificationError("OTS varuint overflow")
-
-
-def _parse_test_ots(ots_bytes: bytes, *, expected_signed_sha256: bytes | None = None) -> OtsResult:
-    """Minimal OTS v1 parser for `FakeOtsBackend` in offline tests."""
-    if not ots_bytes.startswith(OTS_HEADER_MAGIC):
-        raise VerificationError("invalid OTS header magic")
-    pos = len(OTS_HEADER_MAGIC)
-    version, pos = _read_varuint(ots_bytes, pos)
-    if version != 1 or pos + 33 > len(ots_bytes) or ots_bytes[pos] != OTS_OP_SHA256:
-        raise VerificationError("unsupported OTS header")
-    root = ots_bytes[pos + 1 : pos + 33]
-    pos += 33
-    if expected_signed_sha256 is not None and root != expected_signed_sha256:
-        raise VerificationError("OTS root digest mismatch")
-
-    heights: list[int] = []
-
-    def _walk(p: int) -> int:
-        while True:
-            if p >= len(ots_bytes):
-                raise VerificationError("truncated OTS proof")
-            tag = ots_bytes[p]
-            p += 1
-            more = tag == 0xFF
-            if more:
-                if p >= len(ots_bytes):
-                    raise VerificationError("truncated OTS proof")
-                tag = ots_bytes[p]
-                p += 1
-            if tag == 0x00:
-                if p + 8 > len(ots_bytes):
-                    raise VerificationError("truncated OTS proof")
-                att_tag = ots_bytes[p : p + 8]
-                p += 8
-                plen, p = _read_varuint(ots_bytes, p)
-                if p + plen > len(ots_bytes):
-                    raise VerificationError("truncated OTS proof")
-                payload = ots_bytes[p : p + plen]
-                p += plen
-                if att_tag == BITCOIN_ATTESTATION_TAG:
-                    h, h_end = _read_varuint(payload, 0)
-                    if h_end != len(payload):
-                        raise VerificationError("trailing bytes in Bitcoin payload")
-                    heights.append(h)
-            elif tag in (0x02, 0x03, OTS_OP_SHA256, 0x67, 0xF2, 0xF3):
-                p = _walk(p)
-            elif tag in (OTS_OP_APPEND, 0xF1):
-                alen, p = _read_varuint(ots_bytes, p)
-                if p + alen > len(ots_bytes):
-                    raise VerificationError("truncated OTS proof")
-                p = _walk(p + alen)
-            else:
-                raise VerificationError(f"unsupported OTS opcode: 0x{tag:02x}")
-            if not more:
-                return p
-
-    end = _walk(pos)
-    if end != len(ots_bytes):
-        raise VerificationError("trailing bytes after OTS proof")
-    if not heights:
-        raise PendingOtsError("OTS proof contains no complete Bitcoin block attestation")
-    return OtsResult(block_height=min(heights))
 
 
 def make_pending_ots_proof(
@@ -125,20 +33,13 @@ def make_pending_ots_proof(
     calendar_url: str = "https://alice.btc.calendar.opentimestamps.org",
 ) -> bytes:
     """Build a syntactically valid OTS v1 receipt containing only a PendingAttestation."""
-    root = hashlib.sha256(signed_bytes).digest()
-    payload = _encode_varbytes(calendar_url.encode("utf-8"))
-    return (
-        OTS_HEADER_MAGIC
-        + encode_varuint(1)
-        + bytes([OTS_OP_SHA256])
-        + root
-        + bytes([OTS_OP_APPEND])
-        + _encode_varbytes(b"pending-salt")
-        + bytes([OTS_OP_SHA256])
-        + b"\x00"
-        + PENDING_ATTESTATION_TAG
-        + _encode_varbytes(payload)
-    )
+    root_msg = hashlib.sha256(signed_bytes).digest()
+    op_append = OtsOp(OP_APPEND, b"pending-salt")
+    op_sha256 = OtsOp(OP_SHA256)
+    salted = op_append.apply(root_msg)
+    leaf = Timestamp(msg=op_sha256.apply(salted), attestations=[PendingAttestation(calendar_url)])
+    root = Timestamp(msg=root_msg, ops={op_append: Timestamp(msg=salted, ops={op_sha256: leaf})})
+    return serialize_ots_proof(root)
 
 
 def make_fake_ots_proof(
@@ -149,37 +50,17 @@ def make_fake_ots_proof(
     include_pending: bool = False,
 ) -> bytes:
     """Build a syntactically valid OTS v1 proof with one or more Bitcoin attestations."""
-    root = hashlib.sha256(signed_bytes).digest()
-
-    branches: list[bytes] = []
+    root_msg = hashlib.sha256(signed_bytes).digest()
+    root = Timestamp(msg=root_msg)
     if include_pending:
-        pending_payload = _encode_varbytes(b"https://calendar.example")
-        branches.append(b"\x00" + PENDING_ATTESTATION_TAG + _encode_varbytes(pending_payload))
-
+        root.attestations.append(PendingAttestation("https://calendar.example"))
+    op_sha256 = OtsOp(OP_SHA256)
     for idx, height in enumerate((block_height, *extra_heights)):
-        btc_payload = encode_varuint(height)
-        branches.append(
-            bytes([OTS_OP_APPEND])
-            + _encode_varbytes(f"merkle-{idx}".encode())
-            + bytes([OTS_OP_SHA256])
-            + b"\x00"
-            + BITCOIN_ATTESTATION_TAG
-            + _encode_varbytes(btc_payload)
-        )
-
-    tree_bytes = bytearray()
-    for branch in branches[:-1]:
-        tree_bytes.append(0xFF)
-        tree_bytes.extend(branch)
-    tree_bytes.extend(branches[-1])
-
-    return (
-        OTS_HEADER_MAGIC
-        + encode_varuint(1)
-        + bytes([OTS_OP_SHA256])
-        + root
-        + bytes(tree_bytes)
-    )
+        op_append = OtsOp(OP_APPEND, f"merkle-{idx}".encode())
+        salted = op_append.apply(root_msg)
+        leaf = Timestamp(msg=op_sha256.apply(salted), attestations=[BitcoinAttestation(height)])
+        root.ops[op_append] = Timestamp(msg=salted, ops={op_sha256: leaf})
+    return serialize_ots_proof(root)
 
 
 def admit_proof_for_test(
@@ -251,10 +132,11 @@ class FakeOtsBackend:
         if self.no_bitcoin_node:
             raise FossilsError("simulated Bitcoin node unavailable")
         expected = hashlib.sha256(signed_bytes).digest()
-        result = _parse_test_ots(ots_bytes, expected_signed_sha256=expected)
-        if result.block_height <= 0:
-            raise VerificationError("invalid block height")
-        return result
+        root = parse_ots_proof(ots_bytes, expected_signed_sha256=expected)
+        btc_atts = root.bitcoin_attestations()
+        if not btc_atts:
+            raise PendingOtsError("OTS proof contains no complete Bitcoin block attestation")
+        return OtsResult(block_height=min(height for height, _ in btc_atts))
 
     def inspect_structure(
         self,
@@ -263,7 +145,11 @@ class FakeOtsBackend:
         expected_signed_sha256: bytes | None = None,
     ) -> OtsResult:
         self.inspect_structure_calls += 1
-        return _parse_test_ots(ots_bytes, expected_signed_sha256=expected_signed_sha256)
+        root = parse_ots_proof(ots_bytes, expected_signed_sha256=expected_signed_sha256)
+        btc_atts = root.bitcoin_attestations()
+        if not btc_atts:
+            raise PendingOtsError("OTS proof contains no complete Bitcoin block attestation")
+        return OtsResult(block_height=min(height for height, _ in btc_atts))
 
 
 def git(repo_dir: Path, *args: str, input_bytes: bytes | None = None) -> str:
