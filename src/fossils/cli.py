@@ -265,11 +265,13 @@ def _cmd_config(args: argparse.Namespace) -> int:
         if not editor_cmd:
             raise ConfigError("VISUAL/EDITOR is empty")
 
-        initial_text = (
-            cfg_path.read_text(encoding="utf-8")
-            if cfg_path.exists()
-            else annotate_blank_config(Config.blank().to_toml())
-        )
+        if cfg_path.exists():
+            try:
+                initial_text = cfg_path.read_text(encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                raise ConfigError(f"cannot read config {cfg_path}: {exc}") from exc
+        else:
+            initial_text = annotate_blank_config(Config.blank().to_toml())
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path: Path | None = None
         try:

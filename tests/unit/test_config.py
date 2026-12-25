@@ -211,6 +211,26 @@ def test_config_cli_init_path_show_and_template_unconfigured(
     assert not leaked_target.exists()
 
 
+def test_config_edit_invalid_utf8_returns_config_error(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_git_repo)
+    monkeypatch.setenv("VISUAL", "true")
+    repo = Repo.open(tmp_git_repo)
+    cfg_path = Config.path_for(repo)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_bytes = b"\xff\xfeinvalid\n"
+    cfg_path.write_bytes(raw_bytes)
+
+    assert main(["config", "edit"]) == 2
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "cannot read config" in err
+    assert cfg_path.read_bytes() == raw_bytes
+
+
 def test_find_repo_outside_git_raises_config_error(tmp_path: Path) -> None:
     outside = tmp_path / "not_a_repo"
     outside.mkdir()
