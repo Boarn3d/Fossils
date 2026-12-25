@@ -24,6 +24,7 @@ from fossils.records import (
     PROOF_MAX_SIZES,
     RECORDS_REF,
     ProofMaterials,
+    align_digests_to_commits,
     build_proofs_subtree,
     commit_admitted_proof,
     compute_proof_id,
@@ -1226,4 +1227,66 @@ def test_validate_records_history_rejects_gset_violations(
     status, _, err = sync_pulled_records(repo, cfg, diverged_drop, ots_backend=backend)
     assert status == "deferred"
     assert err is not None and "G-Set violation" in err
+
+
+def test_align_digests_to_commits_skips_snapshot_matched_trees(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fallback Merkle hashing runs only on unmatched trees and is skipped when all trees match."""
+    from fossils import records as rec_mod
+
+    c1 = commit_files(tmp_git_repo, {"a.md": b"v1\n"}, msg="c1")
+    c2 = commit_files(tmp_git_repo, {"a.md": b"v2\n"}, msg="c2")
+    repo = Repo.open(tmp_git_repo)
+
+    m1 = digest_hex(merkle_from_tree(repo, c1).root)
+    m2 = digest_hex(merkle_from_tree(repo, c2).root)
+    t1 = normalize_snapshot_tree(repo, c1)
+    t2 = normalize_snapshot_tree(repo, c2)
+    orphaned = "0" * 64
+
+    hashed_batches: list[list[str]] = []
+    orig_merkle_roots = rec_mod.merkle_roots_for_trees
+
+    def _recording_merkle_roots(r: Repo, tree_oids: list[str]) -> dict[str, str]:
+        hashed_batches.append(list(tree_oids))
+        return orig_merkle_roots(r, tree_oids)
+
+    monkeypatch.setattr(rec_mod, "merkle_roots_for_trees", _recording_merkle_roots)
+
+    # All work trees match snapshot_tree_oids + one orphaned digest -> skip fallback hashing.
+    aligned_all = align_digests_to_commits(
+        repo,
+        {m1, m2, orphaned},
+        snapshot_tree_oids={m1: t1, m2: t2},
+    )
+    assert [c.oid for c in aligned_all[m1]] == [c1]
+    assert [c.oid for c in aligned_all[m2]] == [c2]
+    assert orphaned not in aligned_all
+    assert hashed_batches == []
+
+    # Add a commit with an unnormalized 100755 tree: its tree OID differs from its normalized
+    # snapshot tree OID, so only that unmatched tree is hashed during fallback.
+    script = tmp_git_repo / "run.sh"
+    script.write_bytes(b"#!/bin/sh\necho hi\n")
+    script.chmod(0o755)
+    git(tmp_git_repo, "add", "run.sh")
+    git(tmp_git_repo, "commit", "-m", "c3-exec")
+    c3 = git(tmp_git_repo, "rev-parse", "HEAD")
+    c3_tree = git(tmp_git_repo, "rev-parse", f"{c3}^{{tree}}")
+    m3 = digest_hex(merkle_from_tree(repo, c3).root)
+    t3_norm = normalize_snapshot_tree(repo, c3)
+    assert c3_tree != t3_norm
+
+    aligned_mixed = align_digests_to_commits(
+        repo,
+        {m1, m2, m3, orphaned},
+        snapshot_tree_oids={m1: t1, m2: t2, m3: t3_norm},
+    )
+    assert [c.oid for c in aligned_mixed[m1]] == [c1]
+    assert [c.oid for c in aligned_mixed[m2]] == [c2]
+    assert [c.oid for c in aligned_mixed[m3]] == [c3]
+    assert orphaned not in aligned_mixed
+    assert hashed_batches == [[c3_tree]]
 

@@ -231,23 +231,27 @@ def align_digests_to_commits(
         by_tree.setdefault(commit.tree_oid, []).append(commit)
 
     matched: dict[str, list[CommitSummary]] = {}
+    matched_trees: set[str] = set()
     if snapshot_tree_oids:
         for m_hex in target_digests:
             snap_oid = snapshot_tree_oids.get(m_hex)
             if snap_oid is not None and snap_oid in by_tree:
                 matched[m_hex] = list(by_tree[snap_oid])
+                matched_trees.add(snap_oid)
 
     remaining = set(target_digests) - set(matched)
     if remaining:
-        tree_to_m = merkle_roots_for_trees(repo, list(by_tree))
-        # Preserve work_commits ordering across multiple tree OIDs with identical Merkle root.
-        order = {commit.oid: idx for idx, commit in enumerate(work_commits)}
-        for tree_oid, m_hex in tree_to_m.items():
-            if m_hex in remaining:
-                matched.setdefault(m_hex, []).extend(by_tree[tree_oid])
-        for m_hex in remaining:
-            if m_hex in matched:
-                matched[m_hex].sort(key=lambda c: order[c.oid])
+        unmatched_trees = [tid for tid in by_tree if tid not in matched_trees]
+        if unmatched_trees:
+            tree_to_m = merkle_roots_for_trees(repo, unmatched_trees)
+            # Preserve work_commits ordering across multiple tree OIDs with identical Merkle root.
+            order = {commit.oid: idx for idx, commit in enumerate(work_commits)}
+            for tree_oid, m_hex in tree_to_m.items():
+                if m_hex in remaining:
+                    matched.setdefault(m_hex, []).extend(by_tree[tree_oid])
+            for m_hex in remaining:
+                if m_hex in matched:
+                    matched[m_hex].sort(key=lambda c: order[c.oid])
 
     return {m_hex: tuple(cs) for m_hex, cs in matched.items()}
 
