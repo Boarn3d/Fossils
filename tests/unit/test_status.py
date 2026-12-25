@@ -107,6 +107,7 @@ def test_status_missing_tools_degrade_gracefully(
     assert by_name["git"].available is True
     assert by_name["ots"].available is False
     assert by_name["age"].available is False
+    assert "not installed (optional; only needed for epush/epull)" in format_status(report)
 
     # Simulate missing ssh-keygen too.
     orig_which = shutil.which
@@ -174,10 +175,13 @@ def test_status_synthetic_records_pending_and_trusted_dedup(
 
     rendered = format_status(report)
     assert key_fp in rendered
-    assert "total trusted fingerprints: 2" in rendered
-    assert "formal proofs: 3" in rendered
-    assert "pending:       2" in rendered
+    assert "trusted:     2 key(s)" in rendered
+    assert "    - SHA256:extra" in rendered
+    assert "confirmed:   3" in rendered
+    assert "pending:     2 (waiting for Bitcoin; run `fossils stamp --update`)" in rendered
     assert "req-1" in rendered and "req-2" in rendered
+    assert "encrypted sync (epush/epull): not configured" in rendered
+    assert "public publish (publish):     not configured" in rendered
 
 
 def test_status_missing_signing_key_file(tmp_git_repo: Path) -> None:
@@ -291,7 +295,22 @@ def test_cli_version_status_and_error_exit_code(
     out = capsys.readouterr().out
     assert f"Fossils {__version__}" in out
     assert "Tools:" in out
-    assert "Sync:" in out
+    assert "Proofs (local):" in out
+    assert "Channels:" in out
+    assert "encrypted sync (epush/epull): not configured" in out
+    assert "not synced" not in out
+
+    # Configured publish channel displays both remote and branch clearly.
+    write_config(
+        tmp_git_repo,
+        work_branch="main",
+        publish_remote="origin",
+        publish_branch="proofs",
+    )
+    assert main(["status"]) == 0
+    pub_out = capsys.readouterr().out
+    assert "encrypted sync (epush/epull): not configured" in pub_out
+    assert "public publish (publish):     origin -> branch `proofs`" in pub_out
 
     # No subcommand returns exit code 2.
     assert main([]) == 2
