@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 from pathlib import Path
 
 import pytest
@@ -17,7 +16,7 @@ from conftest import (
 
 from fossils.config import Config
 from fossils.fsck import run_fsck
-from fossils.git import ConflictError, Repo
+from fossils.git import ConflictError, Repo, rmtree_force
 from fossils.records import RECORDS_REF
 from fossils.sync import _read_recipient_baseline, epull, epush
 
@@ -160,7 +159,7 @@ def test_f17_dynamic_transition_chunked_tree_to_single_blob_base_with_key_change
         age_identities=[id_a],
         age_recipients=[pub_b],
     )
-    shutil.rmtree(repo_a.common_dir / "fossils" / "outer_cache.git")
+    rmtree_force(repo_a.common_dir / "fossils" / "outer_cache.git")
     epull(repo_a, Config.from_repo(repo_a), strict=True)
     commit_file(dev_a, "data.bin", b"small-v2\n", "v2")
     with pytest.raises(ConflictError, match="epush --full") as exc:

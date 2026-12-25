@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import pytest
@@ -17,7 +16,7 @@ from conftest import (
 )
 
 from fossils.config import Config
-from fossils.git import ConfigError, ConflictError, Repo, VerificationError
+from fossils.git import ConfigError, ConflictError, Repo, VerificationError, rmtree_force
 from fossils.records import RECORDS_REF
 from fossils.sync import REMOTE_RECIPIENTS_REF, epull, epush
 
@@ -44,7 +43,7 @@ def test_j01_shallow_and_lfs_pointer_shallow_wins(
     commit_file(src, "asset.bin", _LFS_POINTER, "add lfs")
 
     shallow = tmp_path / "shallow"
-    git(tmp_path, "clone", "--depth=1", f"file://{src}", str(shallow))
+    git(tmp_path, "clone", "--depth=1", src.as_uri(), str(shallow))
     write_config(
         shallow,
         work_branch="main",
@@ -88,7 +87,7 @@ def test_j02_j03_missing_or_corrupt_cache_plus_changed_recipients(
     assert ra.resolve_ref(REMOTE_RECIPIENTS_REF) == baseline_before
 
     # J02: delete entire outer_cache.git AND recipients changed -> demands epull first (exit 4), remote & baseline untouched
-    shutil.rmtree(_outer_cache(ra))
+    rmtree_force(_outer_cache(ra))
     with pytest.raises(ConflictError, match="run epull first") as exc_j02:
         epush(ra, Config.from_repo(ra))
     assert exc_j02.value.exit_code == 4

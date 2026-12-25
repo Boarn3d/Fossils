@@ -50,8 +50,8 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     (tmp_git_repo / "bin").mkdir()
     script = tmp_git_repo / "bin" / "run.sh"
     script.write_bytes(b"#!/bin/sh\necho ok\n")
-    script.chmod(0o755)
     _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "update-index", "--chmod=+x", "bin/run.sh")
     _git(tmp_git_repo, "commit", "-m", "v1")
     v1_oid = _git(tmp_git_repo, "rev-parse", "HEAD")
 
@@ -348,18 +348,23 @@ def test_cli_stamp_export_verify_and_arg_validation(
     bad_proof.mkdir()
     for fname in ("author.pub", "work.sig", "signed.ots"):
         (bad_proof / fname).write_bytes((out_dir / "proof" / fname).read_bytes())
-    (bad_proof / "digest.merkle-v1").symlink_to(out_dir / "proof" / "digest.merkle-v1")
-    with pytest.raises(VerificationError, match="symlink"):
-        verify_proof_dir(bad_proof, ots_backend=backend)
-    (bad_proof / "digest.merkle-v1").unlink()
+    try:
+        (bad_proof / "digest.merkle-v1").symlink_to(out_dir / "proof" / "digest.merkle-v1")
+    except OSError:
+        pass
+    else:
+        with pytest.raises(VerificationError, match="symlink"):
+            verify_proof_dir(bad_proof, ots_backend=backend)
+        (bad_proof / "digest.merkle-v1").unlink()
     (bad_proof / "digest.merkle-v1").write_bytes(b"A" * 200)
     with pytest.raises(VerificationError, match="exceeds maximum"):
         verify_proof_dir(bad_proof, ots_backend=backend)
     # Named pipe (FIFO) in proof directory must fail immediately without blocking.
-    (bad_proof / "digest.merkle-v1").unlink()
-    os.mkfifo(bad_proof / "digest.merkle-v1")
-    with pytest.raises(VerificationError, match="regular file"):
-        verify_proof_dir(bad_proof, ots_backend=backend)
+    if hasattr(os, "mkfifo"):
+        (bad_proof / "digest.merkle-v1").unlink()
+        os.mkfifo(bad_proof / "digest.merkle-v1")
+        with pytest.raises(VerificationError, match="regular file"):
+            verify_proof_dir(bad_proof, ots_backend=backend)
 
 
 def test_cli_stamp_update_rejects_oversized_ots_upgrade_from_shim(
@@ -370,25 +375,25 @@ def test_cli_stamp_update_rejects_oversized_ots_upgrade_from_shim(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """An OTS shim returning a 1048577-byte signed.ots on upgrade must fail without admission."""
-    import sys
+    from conftest import make_python_shim
 
-    shim = tmp_path / "fake-ots"
-    shim.write_text(
-        f"#!{sys.executable}\n"
-        "import hashlib, pathlib, sys\n"
-        "HDR = b'\\x00OpenTimestamps\\x00\\x00Proof\\x00\\xbf\\x89\\xe2\\xe8\\x84\\xe8\\x92\\x94\\x01\\x08'\n"
-        "cmd, path = sys.argv[1], pathlib.Path(sys.argv[2])\n"
-        "if cmd == 'stamp':\n"
-        "    root = hashlib.sha256(path.read_bytes()).digest()\n"
-        "    path.with_name(path.name + '.ots').write_bytes(HDR + root + b'\\x00' * 16)\n"
-        "elif cmd == 'upgrade':\n"
-        "    prefix = path.read_bytes()[:65]\n"
-        "    path.write_bytes(prefix + b'\\x00' * (1024 * 1024 + 1 - len(prefix)))\n"
-        "else:\n"
-        "    sys.exit(2)\n",
-        encoding="utf-8",
+    shim = make_python_shim(
+        tmp_path,
+        "fake-ots",
+        (
+            "import hashlib, pathlib, sys\n"
+            "HDR = b'\\x00OpenTimestamps\\x00\\x00Proof\\x00\\xbf\\x89\\xe2\\xe8\\x84\\xe8\\x92\\x94\\x01\\x08'\n"
+            "cmd, path = sys.argv[1], pathlib.Path(sys.argv[2])\n"
+            "if cmd == 'stamp':\n"
+            "    root = hashlib.sha256(path.read_bytes()).digest()\n"
+            "    path.with_name(path.name + '.ots').write_bytes(HDR + root + b'\\x00' * 16)\n"
+            "elif cmd == 'upgrade':\n"
+            "    prefix = path.read_bytes()[:65]\n"
+            "    path.write_bytes(prefix + b'\\x00' * (1024 * 1024 + 1 - len(prefix)))\n"
+            "else:\n"
+            "    sys.exit(2)\n"
+        ),
     )
-    shim.chmod(0o755)
 
     write_config(
         tmp_git_repo, signing_key=ssh_ed25519_key, ots_backend="cli", ots_bin=str(shim)
@@ -1078,9 +1083,16 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
     ]
 
     for idx, (label, src, mutate) in enumerate(adversarial_cases):
+        if sys.platform == "win32" and label == "full_windows_reserved_name":
+            continue
         case_dir = tmp_path / f"adv_{idx}_{label}"
         shutil.copytree(src, case_dir)
-        mutate(case_dir)
+        try:
+            mutate(case_dir)
+        except OSError:
+            if sys.platform == "win32" and "symlink" in label:
+                continue
+            raise
 
         with pytest.raises(VerificationError):
             verify_proof_dir(case_dir / "proof", work_dir=case_dir / "work", ots_backend=backend)

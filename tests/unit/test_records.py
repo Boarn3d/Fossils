@@ -620,8 +620,9 @@ def test_records_commits_succeed_without_git_user_identity(
     c1 = git(clean_repo_dir, "rev-parse", "HEAD")
 
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("USERPROFILE", str(empty_home))
 
     repo = Repo.open(clean_repo_dir)
     root_oid = ensure_records_root(repo)
@@ -763,23 +764,34 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
     oversized_dir = _seed_pending("000-oversized")
     (oversized_dir / "signed.ots").write_bytes(b"\x00" * (PROOF_MAX_SIZES["signed.ots"] + 1))
 
+    expected_remaining = ["000-oversized"]
+    expected_substrings = {"000-oversized": "exceeds maximum allowed"}
+
     symlink_dir = _seed_pending("001-symlink")
     (symlink_dir / "digest.merkle-v1").unlink()
-    (symlink_dir / "digest.merkle-v1").symlink_to(oversized_dir / "digest.merkle-v1")
+    try:
+        (symlink_dir / "digest.merkle-v1").symlink_to(oversized_dir / "digest.merkle-v1")
+    except OSError:
+        shutil.rmtree(symlink_dir)
+    else:
+        expected_remaining.append("001-symlink")
+        expected_substrings["001-symlink"] = "symlink"
 
-    fifo_dir = _seed_pending("002-fifo")
-    (fifo_dir / "digest.merkle-v1").unlink()
-    os.mkfifo(fifo_dir / "digest.merkle-v1")
+    if hasattr(os, "mkfifo"):
+        fifo_dir = _seed_pending("002-fifo")
+        (fifo_dir / "digest.merkle-v1").unlink()
+        os.mkfifo(fifo_dir / "digest.merkle-v1")
+        expected_remaining.append("002-fifo")
+        expected_substrings["002-fifo"] = "regular file"
 
     backend.confirmed = True
     rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert len(rep2.admitted) == 1
-    assert rep2.pending_remaining == ("000-oversized", "001-symlink", "002-fifo")
+    assert rep2.pending_remaining == tuple(expected_remaining)
     errors = dict(rep2.upgrade_errors)
-    assert set(errors) == {"000-oversized", "001-symlink", "002-fifo"}
-    assert "exceeds maximum allowed" in errors["000-oversized"]
-    assert "symlink" in errors["001-symlink"]
-    assert "regular file" in errors["002-fifo"]
+    assert set(errors) == set(expected_remaining)
+    for req_id, expected_msg in expected_substrings.items():
+        assert expected_msg in errors[req_id]
 
 
 def test_batch_validate_merge_and_only_keys_fail_closed(

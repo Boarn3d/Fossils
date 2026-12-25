@@ -492,11 +492,18 @@ def test_tree_rejects_control_char_in_filename(
 
 
 def test_directory_rejects_symlink_and_non_regular_file(tmp_path: Path) -> None:
+    import sys
+
     root = tmp_path / "with_symlink"
     root.mkdir()
     target = root / "real.txt"
     target.write_bytes(b"real")
-    (root / "link.txt").symlink_to(target)
+    try:
+        (root / "link.txt").symlink_to(target)
+    except OSError:
+        if sys.platform == "win32":
+            pytest.skip("symlink creation requires privileges on Windows")
+        raise
 
     with pytest.raises(VerificationError, match="symlink"):
         merkle_from_directory(root)

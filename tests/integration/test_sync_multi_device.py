@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import threading
 from pathlib import Path
 
@@ -28,6 +27,7 @@ from fossils.git import (
     ConflictError,
     FossilsError,
     Repo,
+    rmtree_force,
     TreeEntry,
     VerificationError,
 )
@@ -184,7 +184,7 @@ def test_multi_device_full_deltas_cache_rebuild_divergence_and_untrusted_recover
     assert set(load_records_map(repo_b, b_records).proofs) == {h2, h3}
 
     # 8. Delete outer_cache.git on B and push one more delta on A -> B rebuilds seamlessly.
-    shutil.rmtree(_outer_cache_dir(repo_b))
+    rmtree_force(_outer_cache_dir(repo_b))
     c4 = _commit_file(dev_a, "story.md", b"chapter 4\n", "c4")
     epush(repo_a, Config.from_repo(repo_a))
     p_rebuild = epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
@@ -375,7 +375,7 @@ def test_epush_deleted_cache_blocks_blind_full_and_delta_push(
     epush(repo_b, Config.from_repo(repo_b))
 
     # Device A deletes its local cache and tries blind epush --full and delta without epull!
-    shutil.rmtree(_outer_cache_dir(repo_a))
+    rmtree_force(_outer_cache_dir(repo_a))
     _commit_file(dev_a, "a_local.md", b"local\n", "a-local")
 
     with pytest.raises(ConflictError) as exc_full:
@@ -841,7 +841,7 @@ def test_shallow_repo_rejected_by_epush_and_full_bundle_standalone_verified(
 
     # Create a depth=1 shallow clone of `src`.
     shallow = tmp_path / "shallow"
-    _git(tmp_path, "clone", "--depth=1", f"file://{src}", str(shallow))
+    _git(tmp_path, "clone", "--depth=1", src.as_uri(), str(shallow))
     _git(shallow, "config", "user.name", "Author")
     _git(shallow, "config", "user.email", "author@example.com")
     write_config(

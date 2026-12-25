@@ -1007,7 +1007,7 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
     secret_file = tmp_path / "secret.txt"
     secret_file.write_text("top-secret", encoding="utf-8")
     with pytest.raises(FossilsError, match="unsupported URL scheme"):
-        _http_request(f"file://{secret_file}")
+        _http_request(secret_file.as_uri())
 
     for bad_url in (
         "https://example.com/api\r\nX-Injected: 1",

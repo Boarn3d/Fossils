@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -23,7 +22,7 @@ from conftest import (
 from fossils.config import Config
 from fossils.merkle import digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.export import export_proof, verify_proof_dir
-from fossils.git import Repo, VerificationError
+from fossils.git import Repo, VerificationError, rmtree_force
 from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
@@ -126,7 +125,7 @@ def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
         remote_branch="main",
         age_recipients=[rec2],
     )
-    shutil.rmtree(repo_a.common_dir / "fossils" / "outer_cache.git")
+    rmtree_force(repo_a.common_dir / "fossils" / "outer_cache.git")
     _git(dev_a, "update-ref", "-d", "refs/fossils/remote/work")
     _git(dev_a, "update-ref", "-d", "refs/fossils/remote/records")
     epush(repo_a, Config.from_repo(repo_a), full=True, chunk_size_bytes=64 * 1024)

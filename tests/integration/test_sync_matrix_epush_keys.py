@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import pytest
@@ -15,7 +14,7 @@ from conftest import (
 )
 
 from fossils.config import Config
-from fossils.git import ConflictError, Repo, VerificationError
+from fossils.git import ConflictError, Repo, VerificationError, rmtree_force
 from fossils.sync import REMOTE_RECIPIENTS_REF, epull, epush
 
 
@@ -70,7 +69,7 @@ def test_b01_b02_b03_unchanged_keys_across_warm_deleted_and_missing_blob_cache(
     assert r1.mode == "delta"
 
     # B02: delete cache + epull --strict (same base.age) + unchanged keys -> delta succeeds
-    shutil.rmtree(_outer_cache(repo_a))
+    rmtree_force(_outer_cache(repo_a))
     epull(repo_a, Config.from_repo(repo_a), strict=True)
     commit_file(dev_a, "doc.md", b"v3\n", "v3")
     r2 = epush(repo_a, Config.from_repo(repo_a))
@@ -155,7 +154,7 @@ def test_b04_b05_b07_b08_b09_b10_key_changes_blocked_before_and_after_cache_wipe
         )
 
     if wipe_cache:
-        shutil.rmtree(_outer_cache(repo_a))
+        rmtree_force(_outer_cache(repo_a))
         pr = epull(repo_a, Config.from_repo(repo_a), strict=True)
         assert pr.work_status == "ahead"
 
@@ -297,7 +296,7 @@ def test_b12_b13_b14_b15_unknown_or_corrupt_baseline_strictly_fail_closed(
         repo_a.update_refs_atomic([(REMOTE_RECIPIENTS_REF, fake, cur_ref)])
 
     if wipe_cache:
-        shutil.rmtree(_outer_cache(repo_a))
+        rmtree_force(_outer_cache(repo_a))
         epull(repo_a, Config.from_repo(repo_a), strict=True)
 
     commit_file(dev_a, "doc.md", b"v2\n", "v2")

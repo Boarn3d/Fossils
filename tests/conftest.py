@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -150,6 +151,23 @@ class FakeOtsBackend:
         if not btc_atts:
             raise PendingOtsError("OTS proof contains no complete Bitcoin block attestation")
         return OtsResult(block_height=min(height for height, _ in btc_atts))
+
+
+def make_python_shim(directory: Path, name: str, script_body: str) -> Path:
+    """Create an executable cross-platform Python shim (POSIX shebang or Windows `.cmd`)."""
+    if sys.platform == "win32":
+        py_path = directory / f"{name}.py"
+        py_path.write_text(script_body, encoding="utf-8")
+        cmd_path = directory / f"{name}.cmd"
+        cmd_path.write_text(
+            f'@echo off\r\n"{sys.executable}" "{py_path}" %*\r\n',
+            encoding="utf-8",
+        )
+        return cmd_path
+    shim_path = directory / name
+    shim_path.write_text(f"#!{sys.executable}\n{script_body}", encoding="utf-8")
+    shim_path.chmod(0o755)
+    return shim_path
 
 
 def git(repo_dir: Path, *args: str, input_bytes: bytes | None = None) -> str:

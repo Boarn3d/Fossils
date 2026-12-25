@@ -533,12 +533,13 @@ def test_ls_remote_head_ignores_unrelated_non_utf8_refs(
     git(tmp_git_repo, "push", str(bare_git_repo), f"{c_other}:refs/heads/café")
 
     # Add a non-UTF-8 ref that matches the `refs/heads/main` suffix and sorts before it.
-    subprocess.run(
-        [b"git", b"update-ref", b"refs/heads/a\xff/refs/heads/main", c_other.encode("ascii")],
-        cwd=bare_git_repo,
-        check=True,
-        capture_output=True,
-    )
+    if sys.platform != "win32":
+        subprocess.run(
+            [b"git", b"update-ref", b"refs/heads/a\xff/refs/heads/main", c_other.encode("ascii")],
+            cwd=bare_git_repo,
+            check=True,
+            capture_output=True,
+        )
 
     assert ls_remote_head(str(bare_git_repo), "main") == c_main
     assert ls_remote_head(str(bare_git_repo), "café") == c_other

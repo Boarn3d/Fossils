@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -22,7 +21,7 @@ from fossils.age import encrypt_stream_to_tree
 from fossils.cli import main
 from fossils.config import Config
 from fossils.fsck import format_fsck, run_fsck
-from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError
+from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError, rmtree_force
 from fossils.ots import BlockHeader, parse_ots_proof
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF, read_proofs_subtree_batch
@@ -79,7 +78,7 @@ def test_fsck_full_drill_local_remote_publish_offline_and_strict_ots(
 
     # Delete local outer_cache.git to prove fsck --remote is read-only and never relies on or recreates it!
     cache_dir = repo.common_dir / "fossils" / "outer_cache.git"
-    shutil.rmtree(cache_dir)
+    rmtree_force(cache_dir)
 
     # 1. Default strict run checks all 3 configured scopes and passes with a working Bitcoin node.
     report = run_fsck(repo, cfg, ots_backend=backend_ok)
@@ -214,7 +213,7 @@ def test_fsck_catches_corrupted_remote_delta_public_leak_pending_and_shallow(
 
     # 4. Shallow repository MUST fail fsck --local!
     shallow_dir = tmp_path / "shallow"
-    _git(tmp_path, "clone", "--depth=1", f"file://{dev}", str(shallow_dir))
+    _git(tmp_path, "clone", "--depth=1", dev.as_uri(), str(shallow_dir))
     shallow_repo = Repo.open(shallow_dir)
     with pytest.raises(VerificationError, match="shallow clone"):
         run_fsck(shallow_repo, Config.from_repo(shallow_repo), check_local=True)

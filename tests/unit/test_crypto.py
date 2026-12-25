@@ -283,24 +283,28 @@ def test_age_recipient_targets_digest_cross_device_canonical_equivalence(tmp_pat
 def test_age_recipient_targets_digest_supports_pq_via_age_keygen_and_fails_closed(
     tmp_path: Path,
 ) -> None:
+    from conftest import make_python_shim
+
     bin_dir = tmp_path / "age14"
     bin_dir.mkdir()
-    fake_age = bin_dir / "age"
-    fake_age.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    fake_age.chmod(0o755)
-    fake_keygen = bin_dir / "age-keygen"
-    fake_keygen.write_text(
-        "#!/bin/sh\n"
-        'if [ "$1" != "-y" ]; then exit 2; fi\n'
-        "line=$(grep -v '^#' | head -n 1)\n"
-        'case "$line" in\n'
-        "  AGE-SECRET-KEY-PQ-1AAA) echo 'age1pq1aaa' ;;\n"
-        "  AGE-SECRET-KEY-PQ-1BBB) echo 'age1pq1bbb' ;;\n"
-        "  *) echo 'unsupported identity' >&2; exit 1 ;;\n"
-        "esac\n",
-        encoding="utf-8",
+    fake_age = make_python_shim(bin_dir, "age", "import sys\nsys.exit(0)\n")
+    make_python_shim(
+        bin_dir,
+        "age-keygen",
+        (
+            "import sys\n"
+            "if sys.argv[1:] != ['-y']:\n"
+            "    sys.exit(2)\n"
+            "lines = [l.strip() for l in sys.stdin.read().splitlines() if l.strip() and not l.lstrip().startswith('#')]\n"
+            "line = lines[0] if lines else ''\n"
+            "mapping = {'AGE-SECRET-KEY-PQ-1AAA': 'age1pq1aaa', 'AGE-SECRET-KEY-PQ-1BBB': 'age1pq1bbb'}\n"
+            "if line in mapping:\n"
+            "    print(mapping[line])\n"
+            "else:\n"
+            "    sys.stderr.write('unsupported identity\\n')\n"
+            "    sys.exit(1)\n"
+        ),
     )
-    fake_keygen.chmod(0o755)
 
     id_a = tmp_path / "pq_a.key"
     id_b = tmp_path / "pq_b.key"

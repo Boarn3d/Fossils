@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import pytest
@@ -28,6 +27,7 @@ from fossils.git import (
     VerificationError,
     ls_remote_head,
     redact_url,
+    rmtree_force,
 )
 from fossils.publish import publish_proofs
 from fossils.records import (
@@ -662,7 +662,7 @@ def test_15_16_17_outer_cache_incremental_verify_and_unified_pending(
     assert backend.verify_strict_calls == 1
 
     # Deleting OR corrupting outer_cache.git on B both self-heal cleanly on next delta.
-    shutil.rmtree(_outer_cache_dir(repo_b))
+    rmtree_force(_outer_cache_dir(repo_b))
     _commit(dev_a, "doc.md", b"v3\n", "v3")
     epush(repo_a, Config.from_repo(repo_a))
     epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import pytest
@@ -19,7 +18,15 @@ from conftest import (
 
 from fossils.age import encrypt_stream_to_tree
 from fossils.config import Config
-from fossils.git import ConfigError, ConflictError, FossilsError, Repo, TreeEntry, VerificationError
+from fossils.git import (
+    ConfigError,
+    ConflictError,
+    FossilsError,
+    Repo,
+    TreeEntry,
+    VerificationError,
+    rmtree_force,
+)
 from fossils.sync import (
     REMOTE_RECIPIENTS_REF,
     REMOTE_RECORDS_REF,
@@ -182,7 +189,7 @@ def test_d03_d04_d05_d06_d07_d08_d09_d10_cache_replay_and_baseline_lifecycle(
     assert _read_recipient_baseline(repo_b) == b_base1
 
     # D08: delete cache on already-synced device with same base.age -> strictly preserves old baseline!
-    shutil.rmtree(_outer_cache(repo_b))
+    rmtree_force(_outer_cache(repo_b))
     epull(repo_b, Config.from_repo(repo_b), strict=True)
     assert _read_recipient_baseline(repo_b) == b_base1
 
@@ -219,12 +226,12 @@ def test_d03_d04_d05_d06_d07_d08_d09_d10_cache_replay_and_baseline_lifecycle(
     assert cur_rec is not None
     bad_blob = repo_b.hash_object_write(b"corrupt\n")
     repo_b.update_refs_atomic([(REMOTE_RECIPIENTS_REF, bad_blob, cur_rec)])
-    shutil.rmtree(_outer_cache(repo_b))
+    rmtree_force(_outer_cache(repo_b))
     epull(repo_b, Config.from_repo(repo_b), strict=True)
     assert repo_b.resolve_ref(REMOTE_RECIPIENTS_REF) == bad_blob
 
     repo_b.update_refs_atomic([(REMOTE_RECIPIENTS_REF, None, bad_blob)])
-    shutil.rmtree(_outer_cache(repo_b))
+    rmtree_force(_outer_cache(repo_b))
     epull(repo_b, Config.from_repo(repo_b), strict=True)
     assert repo_b.resolve_ref(REMOTE_RECIPIENTS_REF) is None
 

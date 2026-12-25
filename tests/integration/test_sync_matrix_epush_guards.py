@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import pytest
@@ -14,7 +13,7 @@ from conftest import (
 )
 
 from fossils.config import Config
-from fossils.git import ConfigError, ConflictError, Repo, VerificationError, WorkRepo
+from fossils.git import ConfigError, ConflictError, Repo, VerificationError, WorkRepo, rmtree_force
 from fossils.records import RECORDS_REF, ensure_records_root
 from fossils.sync import (
     REMOTE_RECIPIENTS_REF,
@@ -141,7 +140,7 @@ def test_a06_shallow_repo_rejected(
     commit_file(src, "doc.md", b"v1\n", "v1")
     commit_file(src, "doc.md", b"v2\n", "v2")
     shallow = tmp_path / "shallow"
-    git(tmp_path, "clone", "--depth=1", f"file://{src}", str(shallow))
+    git(tmp_path, "clone", "--depth=1", src.as_uri(), str(shallow))
     write_config(
         shallow,
         work_branch="main",
@@ -249,7 +248,7 @@ def test_a10_a11_missing_tracking_refs_or_stale_cache_blocks_all_modes(
     repo.update_refs_atomic([(REMOTE_WORK_REF, old_rw, None)])
 
     # A11: delete outer_cache.git -> ConflictError (exit 4) even with --full --force
-    shutil.rmtree(_outer_cache(repo))
+    rmtree_force(_outer_cache(repo))
     for kwargs in ({}, {"delta": True}, {"full": True}, {"full": True, "force": True}):
         with pytest.raises(ConflictError) as exc:
             epush(repo, Config.from_repo(repo), **kwargs)

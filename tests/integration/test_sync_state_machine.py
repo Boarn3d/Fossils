@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import random
-import shutil
 from pathlib import Path
 
 import pytest
@@ -19,7 +18,7 @@ from conftest import (
 
 from fossils.config import Config
 from fossils.fsck import run_fsck
-from fossils.git import ConflictError, Repo, VerificationError
+from fossils.git import ConflictError, Repo, VerificationError, rmtree_force
 from fossils.records import RECORDS_REF, load_records_map
 from fossils.signing import derive_public_key, public_key_fingerprint
 from fossils.sync import REMOTE_RECORDS_REF, REMOTE_WORK_REF, epull, epush
@@ -62,10 +61,10 @@ def test_g_seq_01_02_dual_order_key_change_and_cache_wipe(
 
     if order == "keys_then_wipe":
         write_config(dev_a, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_a], age_recipients=[pub_b, pub_c])
-        shutil.rmtree(_outer_cache(ra))
+        rmtree_force(_outer_cache(ra))
         epull(ra, Config.from_repo(ra), strict=True)
     else:
-        shutil.rmtree(_outer_cache(ra))
+        rmtree_force(_outer_cache(ra))
         epull(ra, Config.from_repo(ra), strict=True)
         write_config(dev_a, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_a], age_recipients=[pub_b, pub_c])
 
@@ -449,7 +448,7 @@ def test_g_seeded_multi_device_state_machine_invariants(
             if cache_dir.exists():
                 stats["cache_disrupted"] += 1
                 if rng.random() < 0.7:
-                    shutil.rmtree(cache_dir)
+                    rmtree_force(cache_dir)
                 else:
                     (cache_dir / "config").write_text("<<<corrupt", encoding="utf-8")
 

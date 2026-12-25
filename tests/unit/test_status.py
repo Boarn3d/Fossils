@@ -257,13 +257,12 @@ def test_status_and_search_align_identically_across_100644_and_100755_commits(
     script = tmp_git_repo / "bin" / "run.sh"
     script.parent.mkdir()
     script.write_bytes(b"#!/bin/sh\necho ok\n")
-    script.chmod(0o644)
     git(tmp_git_repo, "add", "-A")
+    git(tmp_git_repo, "update-index", "--chmod=-x", "bin/run.sh")
     git(tmp_git_repo, "commit", "-m", "earlier 100644")
     commit_a = git(tmp_git_repo, "rev-parse", "HEAD")
 
-    script.chmod(0o755)
-    git(tmp_git_repo, "add", "-A")
+    git(tmp_git_repo, "update-index", "--chmod=+x", "bin/run.sh")
     git(tmp_git_repo, "commit", "-m", "later 100755")
     commit_b = git(tmp_git_repo, "rev-parse", "HEAD")
 
