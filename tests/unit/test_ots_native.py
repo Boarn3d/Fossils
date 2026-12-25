@@ -33,6 +33,7 @@ from fossils.ots import (
     parse_raw_block_header,
     serialize_ots_proof,
 )
+from fossils.ots.backend_native import _MAX_PENDING_ATTESTATIONS, _MAX_UPGRADE_WORKERS
 from fossils.ots.verifier import _build_hardened_opener, _http_request, _sanitize_remote_text
 from fossils.ots.wire import (
     _MAX_OTS_NODES,
@@ -730,6 +731,134 @@ def test_stamp_and_upgrade_reject_poisoned_fragments_and_report_verifier_outage(
     scenario["honest"] = honest_frag
     with pytest.raises(FossilsError, match="could not verify Bitcoin attestations"):
         down_backend.upgrade(two_cal_pending)
+
+
+def test_stamp_and_upgrade_reject_excessive_pending_attestations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fragments and .ots proofs exceeding _MAX_PENDING_ATTESTATIONS fail closed."""
+    cal_bad = "https://bad.calendar.example"
+    cal_good = "https://good.calendar.example"
+
+    def _build_fanout_tree(msg: bytes, count: int, cal_url: str) -> Timestamp:
+        ops = {}
+        for idx in range(count):
+            op = OtsOp(OP_APPEND, struct.pack(">H", idx))
+            ops[op] = Timestamp(msg=op.apply(msg), attestations=[PendingAttestation(cal_url)])
+        return Timestamp(msg=msg, ops=ops)
+
+    def _mock_stamp_req(cal_url: str, path: str, *, body: bytes | None = None, **_k: object) -> bytes:
+        assert path == "/digest" and body is not None
+        if cal_url == cal_bad:
+            return _build_fanout_tree(body, _MAX_PENDING_ATTESTATIONS + 1, cal_bad).serialize()
+        op = OtsOp(OP_APPEND, b"ok")
+        return Timestamp(
+            msg=body,
+            ops={op: Timestamp(msg=op.apply(body), attestations=[PendingAttestation(cal_good)])},
+        ).serialize()
+
+    monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_stamp_req)
+
+    # 1. Single calendar returning oversized fan-out fails closed.
+    bad_only = NativeOtsBackend(calendars=[cal_bad], min_calendars=1)
+    with pytest.raises(FossilsError, match="maximum pending attestations"):
+        bad_only.stamp(b"fanout-payload")
+
+    # 2. One oversized calendar is isolated so a healthy calendar still meets min_calendars=1.
+    mixed = NativeOtsBackend(calendars=[cal_bad, cal_good], min_calendars=1)
+    receipt = mixed.stamp(b"fanout-payload")
+    assert [att.uri for _, att in parse_ots_proof(receipt).iter_pending_nodes()] == [cal_good]
+
+    # 3. upgrade() rejects oversized .ots proofs with VerificationError and zero HTTP requests.
+    called: list[str] = []
+    monkeypatch.setattr(
+        "fossils.ots.backend_native._calendar_request",
+        lambda url, *_a, **_k: called.append(url),
+    )
+    oversized_ots = serialize_ots_proof(
+        _build_fanout_tree(
+            hashlib.sha256(b"fanout-upgrade").digest(), _MAX_PENDING_ATTESTATIONS + 1, cal_good
+        )
+    )
+    with pytest.raises(VerificationError, match="too many pending attestations"):
+        NativeOtsBackend(calendars=[cal_good], min_calendars=1).upgrade(oversized_ots)
+    assert called == []
+
+
+def test_upgrade_deduplicates_pending_requests_and_bounds_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """upgrade() deduplicates identical (cal_url, commit_hex) lookups and caps concurrent workers."""
+    cal_url = "https://cal.example"
+    root_msg = hashlib.sha256(b"dedup-and-concurrency").digest()
+    unique_count = _MAX_UPGRADE_WORKERS * 2
+
+    op_final = OtsOp(OP_SHA256)
+    ops: dict[OtsOp, Timestamp] = {}
+    commit_info: dict[str, tuple[bytes, int]] = {}
+    stub_headers: dict[int, BlockHeader] = {}
+    for idx in range(unique_count):
+        op = OtsOp(OP_APPEND, struct.pack(">H", idx))
+        leaf_msg = op.apply(root_msg)
+        height = idx + 1
+        commit_info[leaf_msg.hex()] = (leaf_msg, height)
+        stub_headers[height] = BlockHeader(
+            height=height,
+            block_hash=f"{height:064x}",
+            merkle_root=op_final.apply(leaf_msg),
+            block_time=_BLOCK1_TIME + idx * 600,
+            source="stub verifier",
+        )
+        ops[op] = Timestamp(msg=leaf_msg, attestations=[PendingAttestation(cal_url)])
+
+    # Add a distinct branch reaching the exact same commitment as idx=0 with a trailing slash URI.
+    op_a = OtsOp(OP_APPEND, b"\x00")
+    mid_msg = op_a.apply(root_msg)
+    dup_leaf_msg = op_a.apply(mid_msg)
+    assert dup_leaf_msg == ops[OtsOp(OP_APPEND, struct.pack(">H", 0))].msg
+    ops[op_a] = Timestamp(
+        msg=mid_msg,
+        ops={op_a: Timestamp(msg=dup_leaf_msg, attestations=[PendingAttestation(f"{cal_url}/")])},
+    )
+    ots_bytes = serialize_ots_proof(Timestamp(msg=root_msg, ops=ops))
+
+    lock = threading.Lock()
+    barrier = threading.Barrier(_MAX_UPGRADE_WORKERS, timeout=5.0)
+    in_flight = 0
+    peak_in_flight = 0
+    seen_paths: list[str] = []
+
+    def _mock_upgrade_req(url: str, path: str, **_k: object) -> bytes:
+        nonlocal in_flight, peak_in_flight
+        assert url == cal_url and path.startswith("/timestamp/")
+        commit_hex = path.split("/timestamp/", 1)[1]
+        with lock:
+            seen_paths.append(path)
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            barrier.wait()
+        finally:
+            with lock:
+                in_flight -= 1
+        leaf_msg, height = commit_info[commit_hex]
+        return Timestamp(
+            msg=leaf_msg,
+            ops={op_final: Timestamp(msg=op_final.apply(leaf_msg), attestations=[BitcoinAttestation(height)])},
+        ).serialize()
+
+    monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_upgrade_req)
+    backend = NativeOtsBackend(
+        verifier=_StubVerifier(stub_headers),
+        calendars=[cal_url],
+        min_calendars=1,
+    )
+    upgraded = backend.upgrade(ots_bytes)
+
+    assert len(seen_paths) == unique_count
+    assert peak_in_flight == _MAX_UPGRADE_WORKERS
+    assert len(parse_ots_proof(upgraded).bitcoin_attestations()) == unique_count + 1
+    assert backend.verify_strict(b"dedup-and-concurrency", upgraded).block_height == 1
 
 
 def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc_proxy_leak(
