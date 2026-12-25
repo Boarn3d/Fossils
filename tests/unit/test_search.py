@@ -199,3 +199,63 @@ def test_search_external_proofs_batch_plain_repo_and_csv(
     # 4. Combining a path target with `--proofs` is rejected cleanly (exit 2).
     assert main(["search", str(pub_checkout), "--proofs", str(pub_checkout)]) == 2
     assert "--proofs" in capsys.readouterr().err
+
+
+def test_search_snapshot_fast_path_and_fallbacks(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirmed snapshots use tree-OID fast path; 100755 and plain repos fall back cleanly."""
+    import fossils.records as records_mod
+
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
+    c_norm = commit_file(tmp_git_repo, "doc.md", b"v1\n", "normal 100644 commit")
+    git(tmp_git_repo, "tag", "v1.0", c_norm)
+    c_exec = commit_files(
+        tmp_git_repo,
+        {"doc.md": b"v2\n", "run.sh": b"#!/bin/sh\necho hi\n"},
+        "exec 100755 commit",
+    )
+    git(tmp_git_repo, "update-index", "--chmod=+x", "run.sh")
+    git(tmp_git_repo, "commit", "--amend", "--no-edit")
+    c_exec = git(tmp_git_repo, "rev-parse", "HEAD")
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    m_norm = digest_hex(merkle_from_tree(repo, c_norm).root)
+    m_exec = digest_hex(merkle_from_tree(repo, c_exec).root)
+
+    backend = FakeOtsBackend(block_height=930001, confirmed=True)
+    for target in (c_norm, c_exec):
+        stamp(repo, cfg, target=target, ots_backend=backend)
+        stamp(repo, cfg, update_only=True, ots_backend=backend)
+
+    # 1. Confirmed 100644 lookup resolves via snapshot tree OID without hashing all commit trees.
+    def _fail_merkle_roots(*_args: object, **_kwargs: object) -> dict[str, str]:
+        raise AssertionError("merkle_roots_for_trees should not be called on snapshot fast path")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(records_mod, "merkle_roots_for_trees", _fail_merkle_roots)
+        for query in ("v1.0", c_norm[:8], m_norm[:8]):
+            report = search_repo(repo, query)
+            assert report.entries[0].digest_hex == m_norm
+            assert [c.oid for c in report.entries[0].commits] == [c_norm]
+            assert report.entries[0].proofs[0].status == "confirmed"
+
+    # 2. Confirmed 100755 commit differs from normalized 100644 snapshot tree -> falls back cleanly.
+    r_exec = search_repo(repo, m_exec[:8])
+    assert r_exec.entries[0].digest_hex == m_exec
+    assert [c.oid for c in r_exec.entries[0].commits] == [c_exec]
+    assert r_exec.entries[0].proofs[0].status == "confirmed"
+
+    # 3. Plain repo without refs/fossils/records falls back cleanly.
+    plain_clone = tmp_path / "plain"
+    git(tmp_path, "clone", str(tmp_git_repo), str(plain_clone))
+    plain_repo = Repo.open(plain_clone)
+    assert plain_repo.resolve_ref("refs/fossils/records") is None
+    r_plain = search_repo(plain_repo, c_norm[:8])
+    assert r_plain.entries[0].digest_hex == m_norm
+    assert [c.oid for c in r_plain.entries[0].commits] == [c_norm]
+    assert r_plain.entries[0].proofs == ()

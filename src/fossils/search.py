@@ -303,9 +303,23 @@ def _build_entries(
     target_digests: Sequence[str],
     proofs_by_digest: dict[str, list[ProofInfo]],
 ) -> tuple[SearchEntry, ...]:
+    snapshot_tree_oids: dict[str, str] = {}
+    records_oid = repo.resolve_ref(RECORDS_REF)
+    if records_oid is not None:
+        snaps_oid = repo.resolve_ref(f"{records_oid}:snapshots/{DIGEST_SCHEME}")
+        if snaps_oid is not None:
+            for entry in repo.ls_tree(snaps_oid):
+                if entry.obj_type == "tree":
+                    snapshot_tree_oids[entry.path.decode("ascii", errors="replace")] = entry.oid
+
     work_commits = repo.list_work_commits()
     commit_rank = {commit.oid: idx for idx, commit in enumerate(work_commits)}
-    aligned = align_digests_to_commits(repo, set(target_digests), commits=work_commits)
+    aligned = align_digests_to_commits(
+        repo,
+        set(target_digests),
+        snapshot_tree_oids=snapshot_tree_oids,
+        commits=work_commits,
+    )
 
     unmatched_rank = len(work_commits)
     ranked: list[tuple[int, str, SearchEntry]] = []
