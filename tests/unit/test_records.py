@@ -19,7 +19,7 @@ from conftest import (
 
 from fossils.config import Config
 from fossils.merkle import MerkleTree, digest_hex, format_merkle_v1, merkle_from_tree
-from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError
+from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError, rmtree_force
 from fossils.records import (
     PROOF_MAX_SIZES,
     RECORDS_REF,
@@ -772,7 +772,7 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
     try:
         (symlink_dir / "digest.merkle-v1").symlink_to(oversized_dir / "digest.merkle-v1")
     except OSError:
-        shutil.rmtree(symlink_dir)
+        rmtree_force(symlink_dir)
     else:
         expected_remaining.append("001-symlink")
         expected_substrings["001-symlink"] = "symlink"
