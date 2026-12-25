@@ -422,18 +422,19 @@ def test_native_ots_backend_end_to_end_stamp_upgrade_verify_and_security_guards(
         assert backend.upgrade(pending_ots) == pending_ots
 
         # 2. Confirm on calendars -> upgrade attaches BitcoinAttestation(1) -> verify_strict succeeds.
+        leaf_msg = next(iter(state["commits"].values()))  # type: ignore[union-attr]
+        stub_headers[1] = BlockHeader(
+            height=1,
+            block_hash=_BLOCK1_HASH,
+            merkle_root=OtsOp(OP_SHA256).apply(leaf_msg),
+            block_time=_BLOCK1_TIME,
+            source="stub verifier",
+        )
         state["confirmed"] = True
         upgraded_ots = backend.upgrade(pending_ots)
         assert upgraded_ots != pending_ots
         assert backend.inspect_structure(upgraded_ots).block_height == 1
 
-        stub_headers[1] = BlockHeader(
-            height=1,
-            block_hash=_BLOCK1_HASH,
-            merkle_root=state["expected_root"],  # type: ignore[arg-type]
-            block_time=_BLOCK1_TIME,
-            source="stub verifier",
-        )
         res = backend.verify_strict(signed_bytes, upgraded_ots)
         assert res.block_height == 1
         assert res.block_time == _BLOCK1_TIME
@@ -539,7 +540,8 @@ def test_upgrade_enforces_calendar_whitelist_and_survives_single_corrupt_calenda
     evil_ots = serialize_ots_proof(
         Timestamp(msg=root_msg, attestations=[PendingAttestation("https://attacker.example")])
     )
-    default_backend = NativeOtsBackend()
+    stub_headers: dict[int, BlockHeader] = {}
+    default_backend = NativeOtsBackend(verifier=_StubVerifier(stub_headers))
     with pytest.raises(VerificationError, match="not in the configured calendar whitelist"):
         default_backend.upgrade(evil_ots)
     assert called == []
@@ -578,9 +580,17 @@ def test_upgrade_enforces_calendar_whitelist_and_survives_single_corrupt_calenda
         )
     )
     op_final = OtsOp(OP_SHA256)
+    expected_root = op_final.apply(msg_b)
+    stub_headers[1] = BlockHeader(
+        height=1,
+        block_hash=_BLOCK1_HASH,
+        merkle_root=expected_root,
+        block_time=_BLOCK1_TIME,
+        source="stub verifier",
+    )
     good_frag = Timestamp(
         msg=msg_b,
-        ops={op_final: Timestamp(msg=op_final.apply(msg_b), attestations=[BitcoinAttestation(1)])},
+        ops={op_final: Timestamp(msg=expected_root, attestations=[BitcoinAttestation(1)])},
     ).serialize()
 
     def _mock_cal_req(cal_url: str, *_a: object, **_k: object) -> bytes | None:
@@ -591,6 +601,135 @@ def test_upgrade_enforces_calendar_whitelist_and_survives_single_corrupt_calenda
     monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_cal_req)
     upgraded = default_backend.upgrade(multi_pending)
     assert default_backend.inspect_structure(upgraded).block_height == 1
+
+
+def test_stamp_and_upgrade_reject_poisoned_fragments_and_report_verifier_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rogue calendar fragments are isolated before merge; Bitcoin verifier outages report honestly."""
+    signed = b"calendar-poison-and-verifier-outage"
+    cals = [
+        "https://evil.cal.example",
+        "https://honest1.cal.example",
+        "https://honest2.cal.example",
+    ]
+    honest_commits: dict[str, bytes] = {}
+    evil_mode = {"kind": "forged_btc"}
+
+    def _mock_stamp_req(
+        cal_url: str,
+        path: str,
+        *,
+        method: str,
+        body: bytes | None = None,
+        **_kwargs: object,
+    ) -> bytes | None:
+        assert method == "POST" and path == "/digest" and body is not None
+        if cal_url == cals[0]:
+            if evil_mode["kind"] == "forged_btc":
+                return BitcoinAttestation(height=1).serialize()
+            if evil_mode["kind"] == "mixed_pending_and_btc":
+                return Timestamp(
+                    msg=body,
+                    attestations=[PendingAttestation(cal_url), BitcoinAttestation(height=1)],
+                ).serialize()
+            return UnknownAttestation(tag=b"\x11" * 8, payload=b"\x00").serialize()
+        op = OtsOp(OP_APPEND, cal_url.encode("ascii"))
+        leaf = op.apply(body)
+        honest_commits[leaf.hex()] = leaf
+        return Timestamp(
+            msg=body,
+            ops={op: Timestamp(msg=leaf, attestations=[PendingAttestation(cal_url)])},
+        ).serialize()
+
+    monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_stamp_req)
+    stub_headers: dict[int, BlockHeader] = {}
+    backend = NativeOtsBackend(verifier=_StubVerifier(stub_headers), calendars=cals, min_calendars=2)
+
+    # 1. stamp() rejects forged Bitcoin, mixed Bitcoin+Pending, and non-pending fragments without poisoning.
+    for kind in ("forged_btc", "mixed_pending_and_btc", "no_pending"):
+        evil_mode["kind"] = kind
+        honest_commits.clear()
+        pending_ots = backend.stamp(signed)
+        parsed = parse_ots_proof(pending_ots, expected_signed_sha256=hashlib.sha256(signed).digest())
+        assert parsed.bitcoin_attestations() == []
+        assert {p.uri for _, p in parsed.iter_pending_nodes()} == {cals[1], cals[2]}
+
+    # 2. upgrade() isolates forged Bitcoin, future nonexistent height, and unwhitelisted pending fragments.
+    root_msg = hashlib.sha256(signed).digest()
+    op_evil = OtsOp(OP_APPEND, b"evil")
+    op_honest = OtsOp(OP_APPEND, b"honest")
+    msg_evil = op_evil.apply(root_msg)
+    msg_honest = op_honest.apply(root_msg)
+    two_cal_pending = serialize_ots_proof(
+        Timestamp(
+            msg=root_msg,
+            ops={
+                op_evil: Timestamp(msg=msg_evil, attestations=[PendingAttestation(cals[0])]),
+                op_honest: Timestamp(msg=msg_honest, attestations=[PendingAttestation(cals[1])]),
+            },
+        )
+    )
+    op_final = OtsOp(OP_SHA256)
+    honest_root = op_final.apply(msg_honest)
+    stub_headers[1] = BlockHeader(
+        height=1,
+        block_hash=_BLOCK1_HASH,
+        merkle_root=honest_root,
+        block_time=_BLOCK1_TIME,
+        source="stub verifier",
+    )
+    forged_frag = Timestamp(
+        msg=msg_evil,
+        ops={op_final: Timestamp(msg=op_final.apply(msg_evil), attestations=[BitcoinAttestation(1)])},
+    ).serialize()
+    future_height_frag = Timestamp(
+        msg=msg_evil,
+        ops={op_final: Timestamp(msg=op_final.apply(msg_evil), attestations=[BitcoinAttestation(999999999)])},
+    ).serialize()
+    unwhitelisted_frag = Timestamp(
+        msg=msg_evil,
+        attestations=[PendingAttestation("https://attacker.example")],
+    ).serialize()
+    honest_frag = Timestamp(
+        msg=msg_honest,
+        ops={op_final: Timestamp(msg=honest_root, attestations=[BitcoinAttestation(1)])},
+    ).serialize()
+
+    scenario = {"evil": forged_frag, "honest": honest_frag}
+    monkeypatch.setattr(
+        "fossils.ots.backend_native._calendar_request",
+        lambda cal_url, *_a, **_k: scenario["evil"] if cal_url == cals[0] else scenario["honest"],
+    )
+
+    for bad_frag in (forged_frag, future_height_frag, unwhitelisted_frag):
+        scenario["evil"] = bad_frag
+        upgraded = backend.upgrade(two_cal_pending)
+        assert backend.verify_strict(signed, upgraded).block_height == 1
+        assert parse_ots_proof(upgraded).bitcoin_attestations() == [(1, honest_root)]
+        assert "https://attacker.example" not in {
+            p.uri for _, p in parse_ots_proof(upgraded).iter_pending_nodes()
+        }
+
+    # 3. When all calendars return forged fragments, fail as calendar failure.
+    scenario["evil"] = forged_frag
+    scenario["honest"] = Timestamp(msg=msg_honest, attestations=[BitcoinAttestation(1)]).serialize()
+    with pytest.raises(FossilsError, match="OTS upgrade failed across all calendars"):
+        backend.upgrade(two_cal_pending)
+
+    # 4. When calendars succeed but the Bitcoin verifier is unreachable, report verifier failure honestly.
+    class _DownVerifier:
+        def get_block_header(self, height: int) -> BlockHeader:
+            raise FossilsError(f"Bitcoin RPC unreachable for block {height}")
+
+    down_backend = NativeOtsBackend(verifier=_DownVerifier(), calendars=cals)
+    scenario["evil"] = Timestamp(
+        msg=msg_evil,
+        ops={op_final: Timestamp(msg=op_final.apply(msg_evil), attestations=[BitcoinAttestation(1)])},
+    ).serialize()
+    scenario["honest"] = honest_frag
+    with pytest.raises(FossilsError, match="could not verify Bitcoin attestations"):
+        down_backend.upgrade(two_cal_pending)
 
 
 def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc_proxy_leak(
