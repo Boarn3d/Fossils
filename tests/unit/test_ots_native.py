@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 import socket
+import ssl
 import struct
 import threading
 import time
@@ -641,6 +642,12 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
     with pytest.raises(urllib.error.URLError, match="unknown url type"):
         https_only_opener.open("http://127.0.0.1:80/block-height/1")
 
+    # Plaintext HTTP opener with allow_https=False omits HTTPSHandler and rejects https:// URLs.
+    http_only_opener = _build_hardened_opener(allow_http=True, bypass_proxy=True, allow_https=False)
+    assert not any(isinstance(h, urllib.request.HTTPSHandler) for h in http_only_opener.handlers)
+    with pytest.raises(urllib.error.URLError, match="unknown url type"):
+        http_only_opener.open("https://example.com/api")
+
     # Error sanitizer redacts proxy credentials, escapes ANSI/OSC control codes, and caps length.
     sanitized = _sanitize_remote_text("proxy http://alice:s3cr3t@10.0.0.1:8080 failed \x1b]52;c;pwnd\x07")
     assert "s3cr3t" not in sanitized
@@ -765,6 +772,35 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
     finally:
         rpc_srv.shutdown()
         rpc_srv.server_close()
+
+
+def test_cached_tls_context_enforces_tls12_and_tracks_cert_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cached HTTPS SSLContext enforces TLS >= 1.2 and reloads when SSL_CERT_FILE/DIR changes."""
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+
+    def _opener_tls_ctx() -> ssl.SSLContext:
+        opener = _build_hardened_opener(allow_http=False, bypass_proxy=True)
+        https_handler = next(h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler))
+        return https_handler._context
+
+    ctx_default = _opener_tls_ctx()
+    assert ctx_default.minimum_version == ssl.TLSVersion.TLSv1_2
+    assert _opener_tls_ctx() is ctx_default
+
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "custom-ca.pem"))
+    ctx_custom_file = _opener_tls_ctx()
+    assert ctx_custom_file.minimum_version == ssl.TLSVersion.TLSv1_2
+    assert ctx_custom_file is not ctx_default
+
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path / "custom-certs"))
+    ctx_custom_dir = _opener_tls_ctx()
+    assert ctx_custom_dir.minimum_version == ssl.TLSVersion.TLSv1_2
+    assert ctx_custom_dir is not ctx_custom_file
+    assert ctx_custom_dir is not ctx_default
 
 
 @pytest.mark.live_ots
