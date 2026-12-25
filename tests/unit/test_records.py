@@ -134,6 +134,46 @@ def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
             parse_version_selector(repo, bad)
 
 
+def test_parse_version_selector_extra_digests_and_include_records(tmp_git_repo: Path) -> None:
+    commit_files(tmp_git_repo, {"a.md": b"A\n"})
+    repo = Repo.open(tmp_git_repo)
+
+    rec_m = "a" * 64
+    extra_m = "b" * 64
+    ambig_m = "a" * 8 + "c" * 56
+
+    blob_oid = repo.hash_object_write(b"stub")
+    leaf = repo.mktree([TreeEntry("100644", "blob", blob_oid, b"digest.merkle-v1")])
+    m_dir = repo.mktree([TreeEntry("040000", "tree", leaf, ("0" * 64).encode("ascii"))])
+    scheme = repo.mktree([TreeEntry("040000", "tree", m_dir, rec_m.encode("ascii"))])
+    proofs = repo.mktree([TreeEntry("040000", "tree", scheme, b"merkle-v1")])
+    rec_root = repo.mktree([TreeEntry("040000", "tree", proofs, b"proofs")])
+    rec_commit = repo.commit_tree(rec_root, [], "records")
+    repo.update_refs_atomic([(RECORDS_REF, rec_commit, None)])
+
+    # Matches extra_digests when include_records=False, while excluding refs/fossils/records.
+    assert (
+        parse_version_selector(repo, extra_m[:8], extra_digests=[extra_m], include_records=False)
+        == extra_m
+    )
+    with pytest.raises(ConfigError):
+        parse_version_selector(repo, rec_m[:8], extra_digests=[extra_m], include_records=False)
+
+    # Identical 64-hex digest in both records and extra_digests deduplicates without ambiguity.
+    assert (
+        parse_version_selector(repo, rec_m[:8], extra_digests=[rec_m], include_records=True)
+        == rec_m
+    )
+
+    # Malformed non-64-hex entries in extra_digests are ignored and fail closed with ConfigError.
+    with pytest.raises(ConfigError):
+        parse_version_selector(repo, "deadbeef", extra_digests=["deadbeef", "deadbeefzz"])
+
+    # Distinct digests sharing an 8-char prefix across records and extra_digests are ambiguous.
+    with pytest.raises(ConfigError, match="ambiguous"):
+        parse_version_selector(repo, rec_m[:8], extra_digests=[ambig_m], include_records=True)
+
+
 def test_normalize_snapshot_tree_reuses_unchanged_and_rebuilds_only_affected(
     tmp_git_repo: Path,
 ) -> None:

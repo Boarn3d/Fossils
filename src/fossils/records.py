@@ -6,7 +6,7 @@ import base64
 import hashlib
 import os
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -154,28 +154,40 @@ def compute_proof_id(materials: ProofMaterials) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _match_record_digest_prefix(repo: Repo, hex_prefix: str) -> str | None:
-    """Return the unique `merkle-v1` hex key in `refs/fossils/records` matching `hex_prefix`."""
-    records_oid = repo.resolve_ref(RECORDS_REF)
-    if records_oid is None:
-        return None
-    scheme_oid = repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}")
-    if scheme_oid is None:
-        return None
+def _match_record_digest_prefix(
+    repo: Repo,
+    hex_prefix: str,
+    *,
+    extra_digests: Iterable[str] = (),
+    include_records: bool = True,
+) -> str | None:
+    """Return the unique `merkle-v1` hex key matching `hex_prefix`."""
+    candidates: set[str] = set()
+    if include_records:
+        records_oid = repo.resolve_ref(RECORDS_REF)
+        if records_oid is not None:
+            scheme_oid = repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}")
+            if scheme_oid is not None:
+                for entry in repo.ls_tree(scheme_oid):
+                    if entry.obj_type == "tree":
+                        candidates.add(entry.path.decode("ascii", errors="replace"))
+    candidates.update(extra_digests)
     low = hex_prefix.lower()
-    matches = [
-        name
-        for entry in repo.ls_tree(scheme_oid)
-        if entry.obj_type == "tree"
-        and _HEX64_RE.fullmatch(name := entry.path.decode("ascii", errors="replace"))
-        and name.startswith(low)
-    ]
+    matches = sorted(
+        name for name in candidates if _HEX64_RE.fullmatch(name) and name.startswith(low)
+    )
     if len(matches) > 1:
         raise ConfigError(f"ambiguous merkle-v1 digest prefix: {hex_prefix!r}")
     return matches[0] if matches else None
 
 
-def parse_version_selector(repo: Repo, selector: str) -> str:
+def parse_version_selector(
+    repo: Repo,
+    selector: str,
+    *,
+    extra_digests: Iterable[str] = (),
+    include_records: bool = True,
+) -> str:
     """Resolve a pinned version selector (Git tag or 8+ char commit/digest hex) into `M` hex.
 
     Rejects moving refs (`HEAD`, `HEAD~1`, branches), `merkle-v1:<base64>`, and `<8`-char prefixes.
@@ -195,7 +207,12 @@ def parse_version_selector(repo: Repo, selector: str) -> str:
 
     commit_oid = repo.resolve_commit_prefix(selector)
     commit_m = digest_hex(merkle_from_tree(repo, commit_oid).root) if commit_oid is not None else None
-    record_m = _match_record_digest_prefix(repo, selector)
+    record_m = _match_record_digest_prefix(
+        repo,
+        selector,
+        extra_digests=extra_digests,
+        include_records=include_records,
+    )
 
     if commit_m is not None and record_m is not None and commit_m != record_m:
         assert commit_oid is not None

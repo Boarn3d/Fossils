@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 from pathlib import Path
 
 import pytest
@@ -12,9 +13,10 @@ from conftest import FakeOtsBackend, commit_file, commit_files, git, write_confi
 from fossils.cli import main
 from fossils.config import Config
 from fossils.export import export_proof
-from fossils.git import ConfigError, Repo
-from fossils.merkle import digest_hex, merkle_from_tree
+from fossils.git import ConfigError, Repo, TreeEntry
+from fossils.merkle import DIGEST_FILENAME, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.publish import publish_proofs
+from fossils.records import RECORDS_REF
 from fossils.search import format_search_csv, format_search_report, search_repo
 from fossils.stamp import stamp
 
@@ -199,3 +201,67 @@ def test_search_external_proofs_batch_plain_repo_and_csv(
     # 4. Combining a path target with `--proofs` is rejected cleanly (exit 2).
     assert main(["search", str(pub_checkout), "--proofs", str(pub_checkout)]) == 2
     assert "--proofs" in capsys.readouterr().err
+
+
+def test_search_rejects_malformed_digests_and_isolates_external_pool(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
+    c1 = commit_file(tmp_git_repo, "doc.md", b"v1\n", "init")
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    m1 = digest_hex(merkle_from_tree(repo, c1).root)
+
+    backend = FakeOtsBackend(block_height=930001, confirmed=True)
+    stamp(repo, cfg, target=c1, ots_backend=backend)
+    stamp(repo, cfg, update_only=True, ots_backend=backend)
+
+    # 1. Malformed 8-char pending digest_hex fails closed with ConfigError (not VerificationError).
+    pending_root = repo.common_dir / "fossils" / "pending"
+    bad_pending = pending_root / "bad-pending"
+    bad_pending.mkdir(parents=True)
+    (bad_pending / "meta.json").write_text(
+        json.dumps({"request_id": "bad-pending", "digest_hex": "deadbeef"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError):
+        search_repo(repo, "deadbeef")
+
+    # 2. Duplicate digest across refs/fossils/records and local pending resolves without ambiguity.
+    dup_pending = pending_root / "dup-pending"
+    dup_pending.mkdir(parents=True)
+    (dup_pending / "meta.json").write_text(
+        json.dumps({"request_id": "dup-pending", "digest_hex": m1}),
+        encoding="utf-8",
+    )
+    dup_report = search_repo(repo, m1[:8])
+    assert dup_report.entries[0].digest_hex == m1
+    assert {p.status for p in dup_report.entries[0].proofs} == {"confirmed", "pending"}
+
+    # 3. External --proofs lookup isolates from local refs/fossils/records (include_records=False).
+    ext_m = "b" * 64
+    ext_dir = tmp_path / "ext_proof"
+    ext_dir.mkdir()
+    (ext_dir / DIGEST_FILENAME).write_bytes(format_merkle_v1(bytes.fromhex(ext_m)))
+
+    ext_report = search_repo(repo, ext_m[:8], proofs_dir=ext_dir)
+    assert ext_report.entries[0].digest_hex == ext_m
+    with pytest.raises(ConfigError):
+        search_repo(repo, m1[:8], proofs_dir=ext_dir)
+
+    # 4. Non-hex refs/fossils/records:proofs/merkle-v1 tree name fails closed with ConfigError
+    # (never unhandled ValueError in _digest_wire_str).
+    (bad_pending / "meta.json").unlink()
+    blob_oid = repo.hash_object_write(b"stub")
+    leaf = repo.mktree([TreeEntry("100644", "blob", blob_oid, b"digest.merkle-v1")])
+    bad_dir = repo.mktree([TreeEntry("040000", "tree", leaf, ("0" * 64).encode("ascii"))])
+    scheme = repo.mktree([TreeEntry("040000", "tree", bad_dir, b"deadbeefzz")])
+    proofs = repo.mktree([TreeEntry("040000", "tree", scheme, b"merkle-v1")])
+    rec_root = repo.mktree([TreeEntry("040000", "tree", proofs, b"proofs")])
+    old_rec = repo.resolve_ref(RECORDS_REF)
+    rec_commit = repo.commit_tree(rec_root, [], "malformed records")
+    repo.update_refs_atomic([(RECORDS_REF, rec_commit, old_rec)])
+    with pytest.raises(ConfigError):
+        search_repo(repo, "deadbeef")
