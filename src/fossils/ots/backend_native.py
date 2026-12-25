@@ -10,7 +10,6 @@ from collections.abc import Sequence
 
 from fossils.git import ConfigError, FossilsError, VerificationError, redact_url
 from fossils.ots.verifier import (
-    _LOCAL_HTTP_HOSTS,
     _http_request,
     _parse_and_validate_url,
     BitcoinVerifier,
@@ -52,17 +51,15 @@ def _validate_calendar_url(
     allow_localhost_http: bool,
     error_cls: type[FossilsError],
 ) -> str:
-    parsed = _parse_and_validate_url(url, error_cls=error_cls)
-    cleaned = url.rstrip("/")
-    if parsed.username is not None or parsed.password is not None:
-        raise error_cls(f"credentials not allowed in OTS calendar URL: {redact_url(cleaned)!r}")
-    if parsed.query or parsed.fragment:
-        raise error_cls(f"query/fragment not allowed in OTS calendar URL: {redact_url(cleaned)!r}")
-    if parsed.scheme == "https":
-        return cleaned
-    if allow_localhost_http and parsed.scheme == "http" and parsed.hostname in _LOCAL_HTTP_HOSTS:
-        return cleaned
-    raise error_cls(f"OTS calendar URL must use HTTPS: {redact_url(cleaned)!r}")
+    _parse_and_validate_url(
+        url,
+        error_cls=error_cls,
+        context="OTS calendar URL",
+        allow_query_fragment=False,
+        allow_http="localhost" if allow_localhost_http else "none",
+        http_error=f"OTS calendar URL must use HTTPS: {redact_url(url.rstrip('/'))!r}",
+    )
+    return url.rstrip("/")
 
 
 def _calendar_request(

@@ -679,6 +679,23 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
         with pytest.raises(ConfigError, match="plaintext HTTP"):
             BitcoinCoreRpcVerifier(rpc_url=blocked_rpc)
 
+    # Query, fragment, and embedded credentials are rejected across all OTS base-URL validators.
+    for bad_suffix in ("?foo=1", "#frag"):
+        with pytest.raises(ConfigError, match="query/fragment not allowed"):
+            NativeOtsBackend(calendars=[f"https://cal.example/api{bad_suffix}"])
+        with pytest.raises(ConfigError, match="query/fragment not allowed"):
+            PublicQuorumVerifier(sources=[f"https://esplora.example/api{bad_suffix}"], quorum=1)
+        with pytest.raises(ConfigError, match="query/fragment not allowed"):
+            BitcoinCoreRpcVerifier(rpc_url=f"http://127.0.0.1:8332/{bad_suffix}")
+    with pytest.raises(ConfigError, match="credentials not allowed"):
+        NativeOtsBackend(calendars=["https://user:pass@cal.example"])
+    with pytest.raises(ConfigError, match="credentials not allowed"):
+        PublicQuorumVerifier(sources=["https://user:pass@esplora.example/api"], quorum=1)
+    with pytest.raises(ConfigError, match="do not embed credentials"):
+        BitcoinCoreRpcVerifier(rpc_url="https://user:pass@btc.example:8332")
+    with pytest.raises(ConfigError, match="unsupported URL scheme or host"):
+        NativeOtsBackend(calendars=["/"])
+
     # 2. HTTP 302 redirect is rejected outright (never followed to redirected target!).
     redirect_target_hit = {"hit": False}
 
