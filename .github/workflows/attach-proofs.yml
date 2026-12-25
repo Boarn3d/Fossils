@@ -1,0 +1,231 @@
+name: Attach Proofs to Releases
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+  schedule:
+    # GitHub Actions only runs `push` workflows that live on the pushed branch,
+    # and the orphan `proofs` branch intentionally holds only README.md, VERIFY.md, and proofs/.
+    # This periodic check (plus manual `gh workflow run attach-proofs.yml`) picks up newly
+    # published proofs and attaches them to matching GitHub Releases idempotently.
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  attach-proofs:
+    name: Verify and attach published proofs to matching Releases
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout default branch with full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: work
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout orphan proofs branch
+        id: checkout_proofs
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: proofs
+          path: public-proofs
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        if: steps.checkout_proofs.outcome == 'success'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install system tools (git, openssh-client) and Fossils
+        if: steps.checkout_proofs.outcome == 'success'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git openssh-client
+          pip install --no-deps ./work
+
+      - name: Align, strictly verify, and attach proofs to GitHub Releases
+        if: steps.checkout_proofs.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FOSSILS_RELEASE_SIGNER: ${{ vars.FOSSILS_RELEASE_SIGNER || 'SHA256:h/U2n91AoXT3fCRRTJm/X+9mC7NyOjgUjepR6BMifx8' }}
+        run: |
+          python - <<'PY'
+          import csv
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          from pathlib import Path
+
+          from fossils.git import Repo
+
+          DEFAULT_SIGNER = "SHA256:h/U2n91AoXT3fCRRTJm/X+9mC7NyOjgUjepR6BMifx8"
+          TAG_RE = re.compile(r"\Av\d+\.\d+\.\d+(?:[.-]?[0-9A-Za-z.]+)?\Z")
+          SECTION_MARKER = "### Timestamp Proof (Fossils)"
+          PROOF_FILES = ("digest.merkle-v1", "author.pub", "work.sig", "signed.ots")
+
+          signer_fp = (os.environ.get("FOSSILS_RELEASE_SIGNER") or "").strip() or DEFAULT_SIGNER
+          gh_repo = os.environ["GH_REPO"]
+          work_dir = Path("work").resolve()
+          proofs_root = Path("public-proofs").resolve()
+          csv_path = Path("alignment.csv").resolve()
+
+          # 1. Offline batch reverse-match all proofs on `proofs` branch against tagged commits.
+          subprocess.run(
+              ["fossils", "search", str(proofs_root), "--csv", str(csv_path)],
+              cwd=work_dir,
+              check=True,
+          )
+
+          # 2. Pick earliest Bitcoin-block proof per release tag matching the release signer.
+          best_by_tag: dict[str, tuple[int, str, dict[str, str]]] = {}
+          with csv_path.open("r", encoding="utf-8", newline="") as handle:
+              for row in csv.DictReader(handle):
+                  if row.get("signer_fingerprint") != signer_fp:
+                      continue
+                  block_raw = (row.get("bitcoin_block") or "").strip()
+                  if not block_raw.isdigit():
+                      continue
+                  block_height = int(block_raw)
+                  proof_id = row.get("proof_id") or ""
+                  for tag in (t.strip() for t in (row.get("tags") or "").split(";") if t.strip()):
+                      if not TAG_RE.fullmatch(tag):
+                          continue
+                      candidate = (block_height, proof_id, row)
+                      prev = best_by_tag.get(tag)
+                      if prev is None or (block_height, proof_id) < (prev[0], prev[1]):
+                          best_by_tag[tag] = candidate
+
+          if not best_by_tag:
+              print(f"No release-tag proofs found for signer {signer_fp}.")
+              sys.exit(0)
+
+          work_repo = Repo.open(work_dir)
+          attached_any = False
+
+          for tag in sorted(best_by_tag):
+              block_height, proof_id, row = best_by_tag[tag]
+              asset_name = f"fossils-proof-{tag}.tar.gz"
+
+              rel_proc = subprocess.run(
+                  ["gh", "release", "view", tag, "--repo", gh_repo, "--json", "assets,body"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if rel_proc.returncode != 0:
+                  print(f"Skipping {tag}: GitHub Release does not exist yet.")
+                  continue
+
+              rel_data = json.loads(rel_proc.stdout)
+              existing_assets = {a["name"] for a in rel_data.get("assets", [])}
+              existing_body = rel_data.get("body") or ""
+              has_asset = asset_name in existing_assets
+              has_notes = SECTION_MARKER in existing_body
+
+              if has_asset and has_notes:
+                  print(f"{tag}: proof asset and release notes already up to date.")
+                  continue
+
+              proof_rel = row["proof_source"]
+              proof_dir = (proofs_root / proof_rel).resolve()
+              if not proof_dir.is_relative_to(proofs_root) or not proof_dir.is_dir():
+                  sys.exit(f"error: unexpected proof directory path: {proof_rel!r}")
+
+              with tempfile.TemporaryDirectory(prefix=f"fossils-attach-{tag}-") as tmp:
+                  tmp_path = Path(tmp)
+                  extracted_work = tmp_path / "work"
+                  extracted_work.mkdir()
+
+                  entries = work_repo.ls_tree_recursive(tag)
+                  work_repo.extract_blobs_batch(
+                      [(entry.oid, extracted_work / entry.path.decode("utf-8")) for entry in entries]
+                  )
+
+                  # Strictly verify proof signature, required release signer, Bitcoin block, and tree bytes.
+                  print(f"{tag}: verifying {proof_rel} against tagged source tree...")
+                  subprocess.run(
+                      [
+                          "fossils",
+                          "verify",
+                          str(proof_dir),
+                          str(extracted_work),
+                          "--require-signer",
+                          signer_fp,
+                      ],
+                      check=True,
+                  )
+
+                  if not has_asset:
+                      tarball = tmp_path / asset_name
+                      with tarfile.open(tarball, "w:gz") as tf:
+                          for fname in PROOF_FILES:
+                              tf.add(proof_dir / fname, arcname=f"proof/{fname}")
+                          verify_md = proofs_root / "VERIFY.md"
+                          if verify_md.is_file():
+                              tf.add(verify_md, arcname="VERIFY.md")
+
+                      subprocess.run(
+                          ["gh", "release", "upload", tag, str(tarball), "--repo", gh_repo],
+                          check=True,
+                      )
+                      print(f"{tag}: uploaded {asset_name}.")
+
+                  if not has_notes:
+                      m_hex = row["digest_hex"]
+                      m_wire = row["digest_merkle_v1"]
+                      proof_url = (
+                          f"https://github.com/{gh_repo}/tree/proofs/proofs/merkle-v1/{m_hex}/{proof_id}"
+                      )
+                      section = (
+                          f"\n\n---\n\n{SECTION_MARKER}\n\n"
+                          f"- **Archive**: `{asset_name}` (contains `proof/` + standalone `VERIFY.md`)\n"
+                          f"- **Digest (`merkle-v1`)**: `{m_hex}` (`{m_wire}`)\n"
+                          f"- **Signer fingerprint**: `{signer_fp}`\n"
+                          f"- **Bitcoin block**: `{block_height}`\n"
+                          f"- **Proof branch**: [`proofs`]({proof_url})\n\n"
+                          f"Verify locally against the tagged source tree:\n"
+                          f"```sh\n"
+                          f"tar -xzf {asset_name}\n"
+                          f"fossils verify ./proof /path/to/source --require-signer {signer_fp}\n"
+                          f"```\n"
+                      )
+                      notes_file = tmp_path / "notes.md"
+                      notes_file.write_text(existing_body.rstrip() + section, encoding="utf-8")
+                      subprocess.run(
+                          [
+                              "gh",
+                              "release",
+                              "edit",
+                              tag,
+                              "--repo",
+                              gh_repo,
+                              "--notes-file",
+                              str(notes_file),
+                          ],
+                          check=True,
+                      )
+                      print(f"{tag}: appended proof details and signer fingerprint to Release notes.")
+
+                  attached_any = True
+
+          if not attached_any:
+              print("All matching GitHub Releases already have verified proofs attached.")
+          PY
