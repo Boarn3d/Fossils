@@ -14,6 +14,7 @@ from fossils.ots.verifier import (
     _http_request,
     _parse_and_validate_url,
     BitcoinVerifier,
+    BlockHeader,
     PublicQuorumVerifier,
 )
 from fossils.ots.wire import (
@@ -282,7 +283,7 @@ class NativeOtsBackend:
             raise PendingOtsError("OTS proof is still pending Bitcoin confirmation")
 
         # Verify EVERY Bitcoin attestation branch so a proof can never smuggle a fake earlier height.
-        headers_by_height = {}
+        headers_by_height: dict[int, BlockHeader] = {}
         for height, expected_merkle_root in btc_atts:
             header = headers_by_height.get(height)
             if header is None:

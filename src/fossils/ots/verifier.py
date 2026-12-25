@@ -108,7 +108,7 @@ def _parse_and_validate_url(
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Fail closed on any HTTP 3xx redirect to prevent whitelist bypass and SSRF."""
 
-    def redirect_request(  # type: ignore[override]
+    def redirect_request(
         self,
         req: urllib.request.Request,
         fp: object,
