@@ -455,6 +455,42 @@ class Repo:
             return None
         return self.resolve_ref(f"{rev}^{{commit}}")
 
+    def list_commit_refs(self, prefix: str) -> dict[str, str]:
+        """List `{refname: commit_oid}` under `prefix` in one `git for-each-ref` call."""
+        if not prefix or any(ch in prefix for ch in ("\x00", "\n", "\r")):
+            return {}
+        proc = self._git(
+            [
+                "for-each-ref",
+                "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
+                "--",
+                prefix,
+            ],
+            check=False,
+        )
+        if proc.returncode != 0:
+            return {}
+        refs: dict[str, str] = {}
+        for raw_line in proc.stdout.split(b"\n"):
+            if not raw_line:
+                continue
+            parts = raw_line.split(b"\x00")
+            if len(parts) != 5:
+                continue
+            raw_ref, obj_type, obj_oid, peeled_type, peeled_oid = parts
+            if obj_type == b"commit" and obj_oid:
+                commit_oid = obj_oid.decode("ascii")
+            elif obj_type == b"tag" and peeled_type == b"commit" and peeled_oid:
+                commit_oid = peeled_oid.decode("ascii")
+            else:
+                continue
+            try:
+                refname = raw_ref.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            refs[refname] = commit_oid
+        return refs
+
     def resolve_tag_commit(self, tag: str) -> str | None:
         """Resolve an exact Git tag (`refs/tags/<tag>`) to its commit OID, or None if absent."""
         if not tag or any(ch in tag for ch in ("\x00", "\n", "\r")):

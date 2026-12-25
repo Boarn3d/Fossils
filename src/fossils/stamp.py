@@ -97,10 +97,14 @@ def list_pending_ids(repo: Repo) -> tuple[str, ...]:
 
 def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
     """Return read-only summaries for local pending directories without failing on bad items."""
+    pending_dirs = _iter_pending_dirs(repo)
+    if not pending_dirs:
+        return ()
+    pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
     entries: list[PendingSummary] = []
-    for req_dir in _iter_pending_dirs(repo):
+    for req_dir in pending_dirs:
         req_id = req_dir.name
-        ref_commit = repo.resolve_commit(f"{PENDING_REF_PREFIX}{req_id}")
+        ref_commit = pending_refs.get(f"{PENDING_REF_PREFIX}{req_id}")
         meta_path = req_dir / "meta.json"
         if not meta_path.is_file():
             entries.append(
