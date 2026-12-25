@@ -17,7 +17,6 @@ from conftest import (
 
 from fossils.cli import main
 from fossils.config import Config
-from fossils.merkle import format_merkle_v1, merkle_from_tree
 from fossils.git import (
     ConfigError,
     ConflictError,

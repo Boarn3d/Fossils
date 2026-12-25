@@ -58,7 +58,6 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
     v1_raw = merkle_from_tree(repo, v1_oid).root
-    v1_m1 = format_merkle_v1(v1_raw).decode("ascii").strip()
     v1_hex = digest_hex(v1_raw)
 
     # Step 1: Stamp v1 (pending).
