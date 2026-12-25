@@ -20,7 +20,7 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from fossils.git import ConfigError, FossilsError, VerificationError, redact_url
 
@@ -88,8 +88,13 @@ def _parse_and_validate_url(
     url: str,
     *,
     error_cls: type[FossilsError],
+    context: str = "URL",
+    allow_query_fragment: bool = True,
+    allow_http: Literal["none", "localhost", "private", "any"] = "none",
+    credential_error: str | None = None,
+    http_error: str | None = None,
 ) -> urllib.parse.SplitResult:
-    """Strictly parse an ASCII HTTP(S) URL with valid hostname and port (no whitespace/backslash)."""
+    """Strictly parse an ASCII HTTP(S) URL and enforce credential, query/fragment, and HTTP policy."""
     if not url or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch == "\\" for ch in url):
         raise error_cls(
             f"invalid character in URL (printable ASCII without whitespace/backslash required): "
@@ -102,6 +107,22 @@ def _parse_and_validate_url(
         _ = parsed.port
     except ValueError as exc:
         raise error_cls(f"invalid port in URL {_sanitize_remote_text(url)!r}: {exc}") from exc
+    if parsed.username is not None or parsed.password is not None:
+        raise error_cls(
+            credential_error or f"credentials not allowed in {context}: {redact_url(url)!r}"
+        )
+    if not allow_query_fragment and (parsed.query or parsed.fragment):
+        raise error_cls(f"query/fragment not allowed in {context}: {redact_url(url)!r}")
+    if parsed.scheme == "http":
+        http_allowed = (
+            allow_http == "any"
+            or (allow_http == "localhost" and parsed.hostname in _LOCAL_HTTP_HOSTS)
+            or (allow_http == "private" and _is_private_rpc_host(parsed.hostname))
+        )
+        if not http_allowed:
+            raise error_cls(
+                http_error or f"plaintext HTTP not allowed for {_sanitize_remote_text(url)!r}"
+            )
     return parsed
 
 
@@ -157,9 +178,12 @@ def _http_request(
     error_context: str | None = None,
 ) -> bytes | None:
     """Execute a hardened, redirect-free, size- and total-time-bounded HTTP(S) request."""
-    parsed = _parse_and_validate_url(url, error_cls=FossilsError)
-    if parsed.scheme == "http" and not allow_http:
-        raise FossilsError(f"plaintext HTTP not allowed for {_sanitize_remote_text(url)!r}")
+    _parse_and_validate_url(
+        url,
+        error_cls=FossilsError,
+        allow_query_fragment=True,
+        allow_http="any" if allow_http else "none",
+    )
 
     req_headers = {"User-Agent": _USER_AGENT}
     if headers:
@@ -372,29 +396,21 @@ def _validate_public_source_entry(entry: str) -> tuple[str, Callable[[int, float
     if entry == "blockcypher.com":
         return entry, _fetch_blockcypher_header
 
-    parsed = _parse_and_validate_url(entry, error_cls=ConfigError)
-    if parsed.username is not None or parsed.password is not None:
-        raise ConfigError(
-            f"credentials not allowed in [ots].public_sources URL: {redact_url(entry)!r}"
-        )
-    if parsed.query or parsed.fragment:
-        raise ConfigError(
-            f"query/fragment not allowed in [ots].public_sources URL: {redact_url(entry)!r}"
-        )
-    if parsed.scheme == "https":
-        label = redact_url(entry).rstrip("/")
-        return label, lambda h, t, lbl=label, url=entry: _fetch_esplora_header(
-            lbl, url, h, t, allow_http=False
-        )
-    if parsed.scheme == "http" and parsed.hostname in _LOCAL_HTTP_HOSTS:
-        label = redact_url(entry).rstrip("/")
-        return label, lambda h, t, lbl=label, url=entry: _fetch_esplora_header(
-            lbl, url, h, t, allow_http=True
-        )
-
-    raise ConfigError(
-        f"unsupported [ots].public_sources entry {_sanitize_remote_text(entry)!r}; use a built-in "
-        f"source ({', '.join(DEFAULT_PUBLIC_SOURCES)}) or an HTTPS Esplora API base URL"
+    parsed = _parse_and_validate_url(
+        entry,
+        error_cls=ConfigError,
+        context="[ots].public_sources URL",
+        allow_query_fragment=False,
+        allow_http="localhost",
+        http_error=(
+            f"unsupported [ots].public_sources entry {_sanitize_remote_text(entry)!r}; use a built-in "
+            f"source ({', '.join(DEFAULT_PUBLIC_SOURCES)}) or an HTTPS Esplora API base URL"
+        ),
+    )
+    label = redact_url(entry).rstrip("/")
+    allow_http = parsed.scheme == "http"
+    return label, lambda h, t, lbl=label, url=entry, allow=allow_http: _fetch_esplora_header(
+        lbl, url, h, t, allow_http=allow
     )
 
 
@@ -495,22 +511,22 @@ class BitcoinCoreRpcVerifier:
         rpc_password: str | None = None,
         timeout: float = _HTTP_TIMEOUT_SECONDS,
     ) -> None:
-        parsed = _parse_and_validate_url(rpc_url, error_cls=ConfigError)
-        if parsed.username is not None or parsed.password is not None:
-            raise ConfigError(
+        parsed = _parse_and_validate_url(
+            rpc_url,
+            error_cls=ConfigError,
+            context="[ots].bitcoin_rpc_url",
+            allow_query_fragment=False,
+            allow_http="private",
+            credential_error=(
                 "do not embed credentials in [ots].bitcoin_rpc_url; "
                 "use [ots].bitcoin_rpc_cookie or FOSSILS_BITCOIN_RPC_PASSWORD"
-            )
-        if parsed.query or parsed.fragment:
-            raise ConfigError(
-                f"query/fragment not allowed in [ots].bitcoin_rpc_url: {redact_url(rpc_url)!r}"
-            )
-        if parsed.scheme == "http" and not _is_private_rpc_host(parsed.hostname or ""):
-            raise ConfigError(
+            ),
+            http_error=(
                 f"plaintext HTTP [ots].bitcoin_rpc_url is only allowed for loopback, private/LAN, "
                 f"or Tailscale/VPN hosts (got {redact_url(rpc_url)!r}); use HTTPS, an SSH tunnel, "
                 f"or a private WireGuard/Tailscale address"
-            )
+            ),
+        )
         self._url = rpc_url
         self._allow_http = parsed.scheme == "http"
         self._cookie_path = cookie_path
