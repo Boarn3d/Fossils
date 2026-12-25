@@ -383,3 +383,66 @@ def test_cli_version_status_and_error_exit_code(
     monkeypatch.setattr("fossils.cli.collect_status", _boom)
     assert main(["status"]) == 2
     assert "broken config" in capsys.readouterr().err
+
+
+def test_list_pending_entries_batched_refs_fallback_and_unreadable(
+    tmp_git_repo: Path,
+) -> None:
+    """`list_pending_entries` batches refs, peels tags, falls back to meta.json, and isolates bad items."""
+    import json
+    from fossils.stamp import PENDING_REF_PREFIX, PendingSummary, list_pending_entries
+
+    repo = Repo.open(tmp_git_repo)
+    assert list_pending_entries(repo) == ()
+
+    c1 = commit_file(tmp_git_repo, "a.txt", b"v1", "c1")
+    c2 = commit_file(tmp_git_repo, "a.txt", b"v2", "c2")
+    c3 = commit_file(tmp_git_repo, "a.txt", b"v3", "c3")
+
+    git(tmp_git_repo, "update-ref", f"{PENDING_REF_PREFIX}req-1", c1)
+    tag_c2 = git(
+        tmp_git_repo,
+        "mktag",
+        input_bytes=(
+            f"object {c2}\n"
+            "type commit\n"
+            "tag pending-c2\n"
+            "tagger Test <test@example.com> 1700000000 +0000\n\n"
+            "peeled pending ref\n"
+        ).encode("ascii"),
+    )
+    git(tmp_git_repo, "update-ref", f"{PENDING_REF_PREFIX}req-2", tag_c2)
+    git(tmp_git_repo, "update-ref", f"{PENDING_REF_PREFIX}req-4", c3)
+
+    pending_root = repo.common_dir / "fossils" / "pending"
+    # req-1: direct ref takes precedence over stale meta.json commit_oid.
+    (pending_root / "req-1").mkdir(parents=True)
+    (pending_root / "req-1" / "meta.json").write_text(
+        json.dumps({"digest_hex": "1" * 64, "commit_oid": c3}),
+        encoding="utf-8",
+    )
+    # req-2: annotated tag ref peels to c2.
+    (pending_root / "req-2").mkdir(parents=True)
+    (pending_root / "req-2" / "meta.json").write_text(
+        json.dumps({"digest_hex": "2" * 64}),
+        encoding="utf-8",
+    )
+    # req-3: no pending ref -> falls back to meta.json commit_oid.
+    (pending_root / "req-3").mkdir(parents=True)
+    (pending_root / "req-3" / "meta.json").write_text(
+        json.dumps({"digest_hex": "3" * 64, "commit_oid": c3}),
+        encoding="utf-8",
+    )
+    # req-4: corrupt JSON -> isolated as unreadable while keeping ref commit_oid.
+    (pending_root / "req-4").mkdir(parents=True)
+    (pending_root / "req-4" / "meta.json").write_text("{not-json", encoding="utf-8")
+    # req-5: missing meta.json and no ref -> isolated as unreadable with None commit_oid.
+    (pending_root / "req-5").mkdir(parents=True)
+
+    assert list_pending_entries(repo) == (
+        PendingSummary(request_id="req-1", digest_hex="1" * 64, commit_oid=c1, unreadable=False),
+        PendingSummary(request_id="req-2", digest_hex="2" * 64, commit_oid=c2, unreadable=False),
+        PendingSummary(request_id="req-3", digest_hex="3" * 64, commit_oid=c3, unreadable=False),
+        PendingSummary(request_id="req-4", digest_hex=None, commit_oid=c3, unreadable=True),
+        PendingSummary(request_id="req-5", digest_hex=None, commit_oid=None, unreadable=True),
+    )

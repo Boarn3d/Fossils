@@ -510,3 +510,56 @@ def test_ls_remote_head_ignores_unrelated_non_utf8_refs(
     # When `refs/heads/main` is absent, the non-UTF-8 suffix-matching ref must still yield None.
     git(bare_git_repo, "update-ref", "-d", "refs/heads/main")
     assert ls_remote_head(str(bare_git_repo), "main") is None
+
+
+def test_list_commit_refs(tmp_git_repo: Path) -> None:
+    """`list_commit_refs` resolves direct commits and peeled commit tags, ignoring non-commits."""
+    c1 = commit_file(tmp_git_repo, "a.txt", b"one", "c1")
+    c2 = commit_file(tmp_git_repo, "a.txt", b"two", "c2")
+    repo = Repo.open(tmp_git_repo)
+
+    # Direct commit refs inside and outside the target prefix.
+    git(tmp_git_repo, "update-ref", "refs/fossils/pending/direct", c1)
+    git(tmp_git_repo, "update-ref", "refs/fossils/other/ignored", c2)
+
+    # Annotated tag pointing to a commit under the prefix must peel to c2.
+    commit_tag = git(
+        tmp_git_repo,
+        "mktag",
+        input_bytes=(
+            f"object {c2}\n"
+            "type commit\n"
+            "tag annotated-commit\n"
+            "tagger Test <test@example.com> 1700000000 +0000\n\n"
+            "annotated tag to commit\n"
+        ).encode("ascii"),
+    )
+    git(tmp_git_repo, "update-ref", "refs/fossils/pending/tag-commit", commit_tag)
+
+    # Non-commit refs (blob, tree, and annotated tag pointing to a blob) must be omitted.
+    blob_oid = git(tmp_git_repo, "hash-object", "-w", "--stdin", input_bytes=b"payload")
+    tree_oid = git(tmp_git_repo, "rev-parse", f"{c1}^{{tree}}")
+    blob_tag = git(
+        tmp_git_repo,
+        "mktag",
+        input_bytes=(
+            f"object {blob_oid}\n"
+            "type blob\n"
+            "tag annotated-blob\n"
+            "tagger Test <test@example.com> 1700000000 +0000\n\n"
+            "annotated tag to blob\n"
+        ).encode("ascii"),
+    )
+    git(tmp_git_repo, "update-ref", "refs/fossils/pending/blob-ref", blob_oid)
+    git(tmp_git_repo, "update-ref", "refs/fossils/pending/tree-ref", tree_oid)
+    git(tmp_git_repo, "update-ref", "refs/fossils/pending/tag-blob", blob_tag)
+
+    assert repo.list_commit_refs("refs/fossils/pending/") == {
+        "refs/fossils/pending/direct": c1,
+        "refs/fossils/pending/tag-commit": c2,
+    }
+    assert repo.list_commit_refs("refs/fossils/missing/") == {}
+    assert repo.list_commit_refs("") == {}
+    assert repo.list_commit_refs("refs/fossils/pending/\x00bad") == {}
+    assert repo.list_commit_refs("refs/fossils/pending/\nbad") == {}
+    assert repo.list_commit_refs("refs/fossils/pending/\rbad") == {}
