@@ -3,17 +3,84 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
+import errno
 import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _lock_file(handle: IO[bytes]) -> None:
+        while True:
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.EDEADLK, errno.EACCES):
+                    raise
+
+    def _unlock_file(handle: IO[bytes]) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _lock_file(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+    def _unlock_file(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _remove_readonly(func: Callable[[str], object], path: str, exc: BaseException) -> None:
+    if isinstance(exc, PermissionError):
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        func(path)
+        return
+    raise exc
+
+
+def rmtree_force(path: Path, *, ignore_errors: bool = False) -> None:
+    """Remove a directory tree, clearing read-only attributes (e.g. Git packfiles on Windows)."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if ignore_errors:
+        try:
+            shutil.rmtree(path, onexc=_remove_readonly)
+        except OSError:
+            pass
+    else:
+        shutil.rmtree(path, onexc=_remove_readonly)
+
+
+@contextlib.contextmanager
+def temp_dir(*, prefix: str = "tmp", dir: Path | None = None) -> Iterator[Path]:
+    """Create a temporary directory and remove it cleanly even with read-only files inside."""
+    created = Path(tempfile.mkdtemp(prefix=prefix, dir=dir))
+    try:
+        yield created
+    finally:
+        rmtree_force(created, ignore_errors=True)
+
+
+def non_interactive_popen_kwargs() -> dict[str, object]:
+    """Return `subprocess` kwargs that detach a child process from the controlling terminal."""
+    if sys.platform == "win32":
+        return {
+            "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
+        }
+    return {"start_new_session": True}
 
 _CHUNK_SIZE = 65536
 _HASH_OBJECT_BATCH_SIZE = 256
@@ -355,8 +422,8 @@ def detect_remote_object_format(remote_url: str, known_oid: str | None = None) -
             oid_b = line.split(b"\t", 1)[0]
             return "sha256" if len(oid_b) == 64 else "sha1"
     # Completely empty remote (0 objects): bare clone negotiates object-format with zero payload.
-    with tempfile.TemporaryDirectory(prefix="fossils-probe-") as tmpdir:
-        probe_dir = Path(tmpdir) / "probe.git"
+    with temp_dir(prefix="fossils-probe-") as tmpdir:
+        probe_dir = tmpdir / "probe.git"
         _run_git(["clone", "--bare", "--template=", "--", remote_url, str(probe_dir)])
         fmt = _run_git(["rev-parse", "--show-object-format"], cwd=probe_dir)
         return fmt.stdout.decode("ascii", errors="replace").strip() or "sha1"
@@ -409,7 +476,7 @@ class Repo:
                 if fmt_proc.returncode == 0 and actual_fmt == object_format:
                     return cls(toplevel=path, common_dir=path)
 
-        shutil.rmtree(path, ignore_errors=True)
+        rmtree_force(path, ignore_errors=True)
         path.mkdir(parents=True, exist_ok=True)
         cmd = ["init", "--template=", "--bare"]
         if object_format is not None:
@@ -428,9 +495,9 @@ class Repo:
         object_format: str | None = None,
     ) -> Iterator[Repo]:
         """Yield an ephemeral isolated bare `Repo` that is cleaned up automatically on exit."""
-        with tempfile.TemporaryDirectory(prefix="fossils-repo-") as tmpdir:
+        with temp_dir(prefix="fossils-repo-") as tmpdir:
             yield cls.open_bare(
-                Path(tmpdir) / "repo.git",
+                tmpdir / "repo.git",
                 object_format=object_format,
                 git_config={"gc.auto": "0", "maintenance.auto": "false"},
                 rebuild=True,
@@ -1104,12 +1171,12 @@ class WorkRepo(Repo):
         """Acquire an exclusive advisory lock file under `<common_dir>/fossils/<filename>`."""
         lock_path = self.common_dir / "fossils" / filename
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with lock_path.open("a+", encoding="utf-8") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        with lock_path.open("a+b") as handle:
+            _lock_file(handle)
             try:
                 yield
             finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                _unlock_file(handle)
 
     # -- Worktree operations --
 

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import re
-import tempfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +31,7 @@ from fossils.git import (
     detect_remote_object_format,
     ls_remote_head,
     redact_url,
+    temp_dir,
 )
 from fossils.records import (
     RECORDS_REF,
@@ -180,8 +180,7 @@ class _OuterCache:
                 return outer
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".tmp-cache-", dir=self.path.parent) as tmpdir:
-            tmp_root = Path(tmpdir)
+        with temp_dir(prefix=".tmp-cache-", dir=self.path.parent) as tmp_root:
             staged_path = tmp_root / "outer_cache.git"
             staged = Repo.open_bare(
                 staged_path,
@@ -526,7 +525,7 @@ def _epush_full(
     stage_parent.mkdir(parents=True, exist_ok=True)
 
     try:
-        with tempfile.TemporaryDirectory(prefix=".tmp-epush-", dir=stage_parent) as tmpdir:
+        with temp_dir(prefix=".tmp-epush-", dir=stage_parent) as tmpdir:
             reject_git_lfs_pointers(repo, [work_ref])
             validate_tree_paths(repo, work_ref)
             if local_records is None:
@@ -697,7 +696,7 @@ def _epush_delta(
     stage_parent = repo.common_dir / "fossils"
     stage_parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix=".tmp-epush-", dir=stage_parent) as tmpdir:
+    with temp_dir(prefix=".tmp-epush-", dir=stage_parent) as tmpdir:
         bundle_args: list[str] = []
         expected_heads: set[tuple[str, str]] = set()
         if push_work:
@@ -1145,8 +1144,7 @@ def _epull_locked(
 
         stage_parent = repo.common_dir / "fossils"
         stage_parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".tmp-epull-", dir=stage_parent) as tmpdir:
-            tmp_root = Path(tmpdir)
+        with temp_dir(prefix=".tmp-epull-", dir=stage_parent) as tmp_root:
             try:
                 tmp_work, tmp_records, sealed_targets_digest = _replay_encrypted_bundles(
                     outer_repo,
@@ -1380,7 +1378,7 @@ def open_replayed_remote(
 
     with (
         Repo.temporary(object_format=outer_fmt) as outer_repo,
-        tempfile.TemporaryDirectory(prefix="fossils-fsck-remote-") as tmpdir,
+        temp_dir(prefix="fossils-fsck-remote-") as tmp_root,
     ):
         outer_ref = f"refs/fossils/outer/{remote_branch}"
         outer_repo.fetch_ref(remote_url, f"+refs/heads/{remote_branch}:{outer_ref}", depth=1)
@@ -1392,7 +1390,6 @@ def open_replayed_remote(
             )
         layout = _parse_outer_layout(outer_repo, outer_head)
 
-        tmp_root = Path(tmpdir)
         base_bundle = tmp_root / "pkg-0.bundle"
         decrypt_git_blobs_to_file(
             outer_repo,

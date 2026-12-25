@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from fossils.git import FossilsError, VerificationError
+from fossils.git import FossilsError, VerificationError, non_interactive_popen_kwargs
 from fossils.ots.wire import (
     MAX_OTS_BYTES,
     OtsResult,
@@ -52,8 +52,8 @@ class CliOtsBackend:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=_OTS_TIMEOUT_SECONDS,
-                start_new_session=True,
                 check=False,
+                **non_interactive_popen_kwargs(),
             )
         except FileNotFoundError as exc:
             raise FossilsError(f"ots executable not found: {self.ots_bin}") from exc

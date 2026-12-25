@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import fcntl
 import io
+import os
+import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,8 @@ from fossils.git import (
     WorkRepo,
     iter_blob_chunks,
     ls_remote_head,
+    rmtree_force,
+    temp_dir,
 )
 
 
@@ -387,13 +391,26 @@ def test_bundle_list_heads_rejects_malformed_lines(
 
 
 def test_repo_lock_creates_lockfile_and_releases_on_exit_and_exception(tmp_git_repo: Path) -> None:
-    """repo.lock creates `<common_dir>/fossils/<filename>` and releases flock on exit/error."""
+    """repo.lock creates `<common_dir>/fossils/<filename>` and releases lock on exit/error."""
     repo = Repo.open(tmp_git_repo)
     lock_path = repo.common_dir / "fossils" / "test.lock"
     assert not lock_path.exists()
 
     def _try_nonblocking_lock() -> bool:
-        with lock_path.open("a+", encoding="utf-8") as probe:
+        with lock_path.open("a+b") as probe:
+            if sys.platform == "win32":
+                import msvcrt
+
+                probe.seek(0)
+                try:
+                    msvcrt.locking(probe.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return False
+                probe.seek(0)
+                msvcrt.locking(probe.fileno(), msvcrt.LK_UNLCK, 1)
+                return True
+            import fcntl
+
             try:
                 fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -411,6 +428,25 @@ def test_repo_lock_creates_lockfile_and_releases_on_exit_and_exception(tmp_git_r
             assert not _try_nonblocking_lock()
             raise RuntimeError("boom")
     assert _try_nonblocking_lock()
+
+
+def test_rmtree_force_and_temp_dir_clean_readonly_files(tmp_path: Path) -> None:
+    """`rmtree_force` and `temp_dir` remove directories containing read-only files cleanly."""
+    ro_dir = tmp_path / "ro_tree"
+    nested = ro_dir / "objects" / "pack"
+    nested.mkdir(parents=True)
+    ro_file = nested / "pack-test.idx"
+    ro_file.write_bytes(b"pack")
+    os.chmod(ro_file, stat.S_IREAD)
+    rmtree_force(ro_dir)
+    assert not ro_dir.exists()
+
+    with temp_dir(prefix="fossils-ro-", dir=tmp_path) as td:
+        f = td / "readonly.bin"
+        f.write_bytes(b"data")
+        os.chmod(f, stat.S_IREAD)
+        created = td
+    assert not created.exists()
 
 
 def test_push_ref_with_lease_enforces_exact_expected_remote_tip(

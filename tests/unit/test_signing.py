@@ -188,12 +188,8 @@ def test_trusted_fingerprint_set_require_non_empty(tmp_git_repo: Path) -> None:
 def test_sign_digest_passphrase_key_fails_non_interactively_and_prompts_on_tty(
     tmp_path: Path,
 ) -> None:
-    import fcntl
     import os
-    import pty
-    import select
     import sys
-    import termios
 
     key_path = tmp_path / "pass_ed25519"
     passphrase = "test-passphrase-123"
@@ -208,6 +204,14 @@ def test_sign_digest_passphrase_key_fails_non_interactively_and_prompts_on_tty(
     # Non-interactive invocation fails fast with FossilsError instead of hanging.
     with pytest.raises(FossilsError, match="passphrase"):
         sign_digest(digest, key_path)
+
+    if sys.platform == "win32":
+        return
+
+    import fcntl
+    import pty
+    import select
+    import termios
 
     # Interactive PTY invocation prompts for passphrase and produces a valid signature.
     sig_out = tmp_path / "out.sig"

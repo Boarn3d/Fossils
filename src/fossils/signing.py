@@ -12,7 +12,13 @@ import tempfile
 from pathlib import Path
 
 from fossils.config import Config
-from fossils.git import ConfigError, FossilsError, Repo, VerificationError
+from fossils.git import (
+    ConfigError,
+    FossilsError,
+    Repo,
+    VerificationError,
+    non_interactive_popen_kwargs,
+)
 
 SIGNATURE_NAMESPACE = "fossils-v2"
 _KEY_TYPE = b"ssh-ed25519"
@@ -24,7 +30,7 @@ _SSH_TIMEOUT_SECONDS = 30
 
 def _non_interactive_ssh_env() -> dict[str, str]:
     env = os.environ.copy()
-    env["SSH_ASKPASS"] = "/bin/false"
+    env["SSH_ASKPASS"] = "fossils-no-askpass" if sys.platform == "win32" else "/bin/false"
     env["SSH_ASKPASS_REQUIRE"] = "force"
     env["DISPLAY"] = ""
     return env
@@ -42,9 +48,9 @@ def _run_ssh_keygen(
             stdin=None if input_bytes is not None else subprocess.DEVNULL,
             capture_output=True,
             timeout=_SSH_TIMEOUT_SECONDS,
-            start_new_session=True,
             env=_non_interactive_ssh_env(),
             check=False,
+            **non_interactive_popen_kwargs(),
         )
     except FileNotFoundError as exc:
         raise FossilsError("ssh-keygen executable not found in PATH") from exc

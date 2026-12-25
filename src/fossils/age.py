@@ -6,7 +6,6 @@ import contextlib
 import functools
 import hashlib
 import re
-import shutil
 import subprocess
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -19,6 +18,8 @@ from fossils.git import (
     Repo,
     VerificationError,
     iter_blob_chunks,
+    non_interactive_popen_kwargs,
+    rmtree_force,
 )
 
 _IO_CHUNK = 65536
@@ -63,7 +64,7 @@ def _derive_recipients_cached(
             input=raw,
             capture_output=True,
             check=False,
-            start_new_session=True,
+            **non_interactive_popen_kwargs(),
         )
     except FileNotFoundError as exc:
         raise ConfigError(
@@ -157,7 +158,7 @@ def _run_age_pipeline(
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            start_new_session=True,
+            **non_interactive_popen_kwargs(),
         )
     except FileNotFoundError as exc:
         raise FossilsError(f"age executable not found: {age_bin}") from exc
@@ -280,7 +281,7 @@ def encrypt_stream_to_tree(
 
         target = dest_dir / name
         if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
+            rmtree_force(target)
         elif target.exists() or target.is_symlink():
             target.unlink()
         (tmp_dir if chunked else tmp_single).replace(target)
@@ -288,7 +289,7 @@ def encrypt_stream_to_tree(
         if out_file is not None:
             out_file.close()
         tmp_single.unlink(missing_ok=True)
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        rmtree_force(tmp_dir, ignore_errors=True)
         raise
 
 
