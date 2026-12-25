@@ -12,10 +12,17 @@ from conftest import FakeOtsBackend, commit_file, commit_files, git, write_confi
 from fossils.cli import main
 from fossils.config import Config
 from fossils.export import export_proof
-from fossils.git import ConfigError, Repo
+from fossils.git import CommitSummary, ConfigError, Repo
 from fossils.merkle import digest_hex, merkle_from_tree
 from fossils.publish import publish_proofs
-from fossils.search import format_search_csv, format_search_report, search_repo
+from fossils.search import (
+    ProofInfo,
+    SearchEntry,
+    SearchReport,
+    format_search_csv,
+    format_search_report,
+    search_repo,
+)
 from fossils.stamp import stamp
 
 
@@ -199,3 +206,86 @@ def test_search_external_proofs_batch_plain_repo_and_csv(
     # 4. Combining a path target with `--proofs` is rejected cleanly (exit 2).
     assert main(["search", str(pub_checkout), "--proofs", str(pub_checkout)]) == 2
     assert "--proofs" in capsys.readouterr().err
+
+
+def test_search_csv_neutralizes_formula_cells(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CSV export neutralizes formula-prefixed subjects, tags, whitespace-prefixed values, and proof paths."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
+    c_formula = commit_file(tmp_git_repo, "doc.md", b"v1\n", "=1+1")
+    git(tmp_git_repo, "tag", "=2+2", c_formula)
+    c_normal = commit_file(tmp_git_repo, "doc.md", b"v2\n", "normal subject")
+    git(tmp_git_repo, "tag", "v1.0", c_normal)
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=930001, confirmed=True)
+    stamp(repo, cfg, target=c_formula, ots_backend=backend)
+    stamp(repo, cfg, update_only=True, ots_backend=backend)
+
+    export_proof(
+        repo,
+        cfg,
+        version="=2+2",
+        dest=tmp_git_repo / "=3+3",
+        ots_backend=FakeOtsBackend(no_bitcoin_node=True),
+    )
+
+    monkeypatch.chdir(tmp_git_repo)
+
+    out_csv = tmp_path / "formula.csv"
+    assert main(["search", c_formula[:8], "--csv", str(out_csv)]) == 0
+    capsys.readouterr()
+    row = list(csv.DictReader(io.StringIO(out_csv.read_text(encoding="utf-8"))))[0]
+    assert row["commit_subject"] == "'=1+1"
+    assert row["tags"] == "'=2+2"
+    assert row["commit_short"] == c_formula[:8]
+    assert row["proof_status"] == "confirmed"
+    assert row["bitcoin_block"] == "930001"
+
+    ext_csv = tmp_path / "ext.csv"
+    assert main(["search", "=3+3", "--csv", str(ext_csv)]) == 0
+    capsys.readouterr()
+    ext_row = list(csv.DictReader(io.StringIO(ext_csv.read_text(encoding="utf-8"))))[0]
+    assert ext_row["proof_source"].startswith("'=3+3")
+    assert ext_row["commit_subject"] == "'=1+1"
+    assert ext_row["tags"] == "'=2+2"
+
+    normal_csv = tmp_path / "normal.csv"
+    assert main(["search", c_normal[:8], "--csv", str(normal_csv)]) == 0
+    capsys.readouterr()
+    normal_row = list(csv.DictReader(io.StringIO(normal_csv.read_text(encoding="utf-8"))))[0]
+    assert normal_row["commit_subject"] == "normal subject"
+    assert normal_row["tags"] == "v1.0"
+    assert normal_row["proof_source"] == ""
+
+    ws_report = SearchReport(
+        query="ws",
+        batch=False,
+        entries=(
+            SearchEntry(
+                digest_hex="a" * 64,
+                digest_merkle_v1="merkle-v1:test",
+                commits=(
+                    CommitSummary(
+                        oid="b" * 40,
+                        tree_oid="c" * 40,
+                        date_iso="2026-01-01T00:00:00+00:00",
+                        tags=("\t=2+2",),
+                        subject=" =1+1",
+                    ),
+                ),
+                proofs=(ProofInfo(status="external", source=" +3+3"),),
+            ),
+        ),
+    )
+    ws_row = list(csv.DictReader(io.StringIO(format_search_csv(ws_report))))[0]
+    assert ws_row["commit_subject"] == "' =1+1"
+    assert ws_row["tags"] == "'\t=2+2"
+    assert ws_row["proof_source"] == "' +3+3"
+    assert ws_row["proof_id"] == ""

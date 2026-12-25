@@ -456,6 +456,15 @@ def format_search_report(report: SearchReport) -> str:
     return "\n".join(lines)
 
 
+def _neutralize_csv_cell(value: str) -> str:
+    """Prefix leading spreadsheet formula triggers so CSV cells stay inert."""
+    if value.startswith(("=", "+", "-", "@", "\t", "\r")) or value.lstrip(
+        " \t\r\n\v\f"
+    ).startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
 def format_search_csv(report: SearchReport) -> str:
     """Serialize a SearchReport to UTF-8 CSV (one row per digest/commit/proof match)."""
     buf = io.StringIO()
@@ -466,22 +475,21 @@ def format_search_csv(report: SearchReport) -> str:
         proofs: Sequence[ProofInfo | None] = entry.proofs or (None,)
         for commit in commits:
             for proof in proofs:
-                writer.writerow(
-                    [
-                        entry.digest_hex,
-                        entry.digest_merkle_v1,
-                        commit.oid if commit is not None else "",
-                        commit.oid[:8] if commit is not None else "",
-                        ";".join(commit.tags) if commit is not None else "",
-                        commit.date_iso if commit is not None else "",
-                        commit.subject if commit is not None else "",
-                        proof.status if proof is not None else "",
-                        (proof.proof_id or "") if proof is not None else "",
-                        (proof.signer_fingerprint or "") if proof is not None else "",
-                        str(proof.bitcoin_block)
-                        if proof is not None and proof.bitcoin_block is not None
-                        else "",
-                        proof.source if proof is not None else "",
-                    ]
-                )
+                row = [
+                    entry.digest_hex,
+                    entry.digest_merkle_v1,
+                    commit.oid if commit is not None else "",
+                    commit.oid[:8] if commit is not None else "",
+                    ";".join(commit.tags) if commit is not None else "",
+                    commit.date_iso if commit is not None else "",
+                    commit.subject if commit is not None else "",
+                    proof.status if proof is not None else "",
+                    (proof.proof_id or "") if proof is not None else "",
+                    (proof.signer_fingerprint or "") if proof is not None else "",
+                    str(proof.bitcoin_block)
+                    if proof is not None and proof.bitcoin_block is not None
+                    else "",
+                    proof.source if proof is not None else "",
+                ]
+                writer.writerow([_neutralize_csv_cell(cell) for cell in row])
     return buf.getvalue()
