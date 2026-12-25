@@ -12,6 +12,7 @@ from conftest import (
     git,
     init_repo,
     make_age_keypair,
+    unlink_force,
     write_config,
 )
 
@@ -77,7 +78,7 @@ def test_j02_j03_missing_or_corrupt_cache_plus_changed_recipients(
 
     # J03: delete loose base.age blob in outer_cache.git AND add recipient B -> auto-heal then baseline blocks delta!
     base_oid = git(_outer_cache(ra), "rev-parse", f"{r1.outer_commit}:base.age")
-    (_outer_cache(ra) / "objects" / base_oid[:2] / base_oid[2:]).unlink()
+    unlink_force(_outer_cache(ra) / "objects" / base_oid[:2] / base_oid[2:])
     write_config(dev_a, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[id_a], age_recipients=[pub_b])
     commit_file(dev_a, "doc.md", b"v2\n", "v2")
     with pytest.raises(ConflictError, match="epush --full") as exc_j03:

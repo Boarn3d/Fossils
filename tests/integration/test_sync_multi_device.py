@@ -645,6 +645,7 @@ def test_git_mental_model_epush_full_force_and_epull_other_branch(
     dev_master = tmp_path / "dev_master"
     dev_master.mkdir()
     _git(dev_master, "init", "-b", "master")
+    _git(dev_master, "config", "core.autocrlf", "false")
     write_config(
         dev_master,
         work_branch="main",

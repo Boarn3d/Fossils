@@ -13,7 +13,7 @@ from conftest import (
 )
 
 from fossils.config import Config
-from fossils.git import ConfigError, ConflictError, Repo, VerificationError, WorkRepo, rmtree_force
+from fossils.git import ConfigError, ConflictError, Repo, TreeEntry, VerificationError, WorkRepo, rmtree_force
 from fossils.records import RECORDS_REF, ensure_records_root
 from fossils.sync import (
     REMOTE_RECIPIENTS_REF,
@@ -383,8 +383,8 @@ def test_a15_lfs_pointer_rejected_on_full_and_delta(
     assert git(bare_git_repo, "rev-parse", "refs/heads/delta-lfs") == outer_before
 
     # Cross-platform unsafe paths are rejected on both initial full push and delta push.
+    # Build these commits via Git plumbing so Windows NTFS (ADS/reserved names) does not intercept them.
     dev_bad_path = init_repo(tmp_path / "dev_bad_path")
-    commit_file(dev_bad_path, "notes:2026.md", b"colon\n", "bad-path")
     write_config(
         dev_bad_path,
         work_branch="main",
@@ -393,13 +393,17 @@ def test_a15_lfs_pointer_rejected_on_full_and_delta(
         age_identities=[identity],
     )
     repo_bp = Repo.open(dev_bad_path)
+    colon_blob = repo_bp.hash_object_write(b"colon\n")
+    colon_tree = repo_bp.mktree([TreeEntry("100644", "blob", colon_blob, b"notes:2026.md")])
+    colon_commit = repo_bp.commit_tree(colon_tree, [], "bad-path")
+    repo_bp.update_refs_atomic([("refs/heads/main", colon_commit, None)])
     with pytest.raises(VerificationError, match="disallowed cross-platform character") as exc_bp:
         epush(repo_bp, Config.from_repo(repo_bp))
     assert exc_bp.value.exit_code == 3
     assert repo_bp.resolve_ref(RECORDS_REF) is None
 
     dev_delta_bad = init_repo(tmp_path / "dev_delta_bad")
-    commit_file(dev_delta_bad, "ok.md", b"ok\n", "ok")
+    ok_oid = commit_file(dev_delta_bad, "ok.md", b"ok\n", "ok")
     write_config(
         dev_delta_bad,
         work_branch="main",
@@ -410,7 +414,13 @@ def test_a15_lfs_pointer_rejected_on_full_and_delta(
     repo_db = Repo.open(dev_delta_bad)
     epush(repo_db, Config.from_repo(repo_db))
     outer_db_before = git(bare_git_repo, "rev-parse", "refs/heads/delta-bad-path")
-    commit_file(dev_delta_bad, "sub/CON.txt", b"reserved\n", "bad-delta")
+    res_blob = repo_db.hash_object_write(b"reserved\n")
+    sub_tree = repo_db.mktree([TreeEntry("100644", "blob", res_blob, b"CON.txt")])
+    bad_tree = repo_db.mktree(
+        [*repo_db.ls_tree(ok_oid), TreeEntry("040000", "tree", sub_tree, b"sub")]
+    )
+    bad_delta_commit = repo_db.commit_tree(bad_tree, [ok_oid], "bad-delta")
+    repo_db.update_refs_atomic([("refs/heads/main", bad_delta_commit, ok_oid)])
     with pytest.raises(VerificationError, match="Windows reserved device name") as exc_db:
         epush(repo_db, Config.from_repo(repo_db))
     assert exc_db.value.exit_code == 3

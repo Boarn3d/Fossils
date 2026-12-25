@@ -149,7 +149,16 @@ def test_search_external_proofs_batch_plain_repo_and_csv(
         ots_backend=backend,
     )
     pub_checkout = tmp_path / "public_proofs"
-    git(tmp_path, "clone", "--branch", "proofs", str(pub_bare), str(pub_checkout))
+    git(
+        tmp_path,
+        "clone",
+        "-c",
+        "core.longpaths=true",
+        "--branch",
+        "proofs",
+        str(pub_bare),
+        str(pub_checkout),
+    )
 
     # Export single evidence package for c1 to test single proof dir & evidence root lookup.
     evidence_dir = tmp_path / "evidence_v1"

@@ -416,43 +416,46 @@ def test_file_vs_dir_casefold_collision_both_orders(
         with pytest.raises(VerificationError, match="case-folding"):
             validate_path(second, seen)
 
-    root1 = tmp_path / "file_vs_dir_root"
-    (root1 / "FOO").mkdir(parents=True)
-    (root1 / "foo").write_bytes(b"file")
-    (root1 / "FOO" / "bar.txt").write_bytes(b"nested")
-    with pytest.raises(VerificationError, match="case-folding"):
-        merkle_from_directory(root1)
-
-    root2 = tmp_path / "nested_both_orders"
-    (root2 / "a" / "FOO").mkdir(parents=True)
-    (root2 / "a" / "FOO" / "bar.txt").write_bytes(b"nested")
-    (root2 / "A").mkdir(parents=True)
-    (root2 / "A" / "foo").write_bytes(b"file")
-
-    real_scandir = os.scandir
-
-    class _OrderedScanDir:
-        def __init__(self, path: os.PathLike[str] | str, *, reverse: bool) -> None:
-            self._cm = real_scandir(path)
-            self._reverse = reverse
-
-        def __enter__(self) -> list[os.DirEntry[str]]:
-            entries = list(self._cm.__enter__())
-            entries.sort(key=lambda e: e.name, reverse=self._reverse)
-            return entries
-
-        def __exit__(self, *args: object) -> None:
-            self._cm.__exit__(*args)
-
-    for reverse in (False, True):
-        monkeypatch.setattr(
-            os,
-            "scandir",
-            lambda p, _rev=reverse: _OrderedScanDir(p, reverse=_rev),
-        )
+    case_probe = tmp_path / "case_probe_A"
+    case_probe.mkdir()
+    if not (tmp_path / "case_probe_a").exists():
+        root1 = tmp_path / "file_vs_dir_root"
+        (root1 / "FOO").mkdir(parents=True)
+        (root1 / "foo").write_bytes(b"file")
+        (root1 / "FOO" / "bar.txt").write_bytes(b"nested")
         with pytest.raises(VerificationError, match="case-folding"):
-            merkle_from_directory(root2)
-    monkeypatch.setattr(os, "scandir", real_scandir)
+            merkle_from_directory(root1)
+
+        root2 = tmp_path / "nested_both_orders"
+        (root2 / "a" / "FOO").mkdir(parents=True)
+        (root2 / "a" / "FOO" / "bar.txt").write_bytes(b"nested")
+        (root2 / "A").mkdir(parents=True)
+        (root2 / "A" / "foo").write_bytes(b"file")
+
+        real_scandir = os.scandir
+
+        class _OrderedScanDir:
+            def __init__(self, path: os.PathLike[str] | str, *, reverse: bool) -> None:
+                self._cm = real_scandir(path)
+                self._reverse = reverse
+
+            def __enter__(self) -> list[os.DirEntry[str]]:
+                entries = list(self._cm.__enter__())
+                entries.sort(key=lambda e: e.name, reverse=self._reverse)
+                return entries
+
+            def __exit__(self, *args: object) -> None:
+                self._cm.__exit__(*args)
+
+        for reverse in (False, True):
+            monkeypatch.setattr(
+                os,
+                "scandir",
+                lambda p, _rev=reverse: _OrderedScanDir(p, reverse=_rev),
+            )
+            with pytest.raises(VerificationError, match="case-folding"):
+                merkle_from_directory(root2)
+        monkeypatch.setattr(os, "scandir", real_scandir)
 
     repo = Repo.open(tmp_git_repo)
     blob_oid = git(tmp_git_repo, "hash-object", "-w", "--stdin", input_bytes=b"data")

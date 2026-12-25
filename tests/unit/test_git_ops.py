@@ -340,20 +340,27 @@ def test_bundle_list_heads_valid_utf8_and_rejects_non_utf8_ref(
         (c1, utf8_ref),
     }
 
-    bad_ref = b"refs/heads/bad-\xff-ref"
-    subprocess.run(
-        [b"git", b"update-ref", bad_ref, c1.encode("ascii")],
-        cwd=tmp_git_repo,
-        check=True,
-        capture_output=True,
-    )
     bad_bundle = tmp_path / "bad.bundle"
-    subprocess.run(
-        [b"git", b"bundle", b"create", str(bad_bundle).encode("utf-8"), bad_ref],
-        cwd=tmp_git_repo,
-        check=True,
-        capture_output=True,
-    )
+    if sys.platform != "win32":
+        bad_ref = b"refs/heads/bad-\xff-ref"
+        subprocess.run(
+            [b"git", b"update-ref", bad_ref, c1.encode("ascii")],
+            cwd=tmp_git_repo,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [b"git", b"bundle", b"create", str(bad_bundle).encode("utf-8"), bad_ref],
+            cwd=tmp_git_repo,
+            check=True,
+            capture_output=True,
+        )
+    else:
+        # Windows cannot pass raw non-UTF-8 bytes in argv; patch the bundle header bytes directly.
+        raw_bundle = valid_bundle.read_bytes()
+        patched = raw_bundle.replace(b"refs/heads/main\n", b"refs/heads/bad-\xff-ref\n", 1)
+        assert patched != raw_bundle
+        bad_bundle.write_bytes(patched)
     repo.bundle_verify(bad_bundle)
     with pytest.raises(VerificationError) as exc_info:
         repo.bundle_list_heads(bad_bundle)

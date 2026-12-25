@@ -12,6 +12,7 @@ from conftest import (
     git as _git,
     init_repo as _init_dev,
     push_rogue_encrypted_bundle,
+    unlink_force,
     write_config,
 )
 
@@ -68,7 +69,7 @@ def test_01_global_gitignore_delta_never_drops_upload(
     global_ignore = tmp_path / "global_ignore"
     global_ignore.write_text("delta/\n*.age\n", encoding="utf-8")
     global_cfg = tmp_path / "global_gitconfig"
-    global_cfg.write_text(f"[core]\n\texcludesFile = {global_ignore}\n", encoding="utf-8")
+    global_cfg.write_text(f"[core]\n\texcludesFile = {global_ignore.as_posix()}\n", encoding="utf-8")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
 
     dev_a = _init_dev(tmp_path / "dev_a")
@@ -710,7 +711,7 @@ def test_outer_cache_missing_loose_blob_self_heals_on_epush_and_epull(
     base_blob_oid = _git(cache_a, "rev-parse", f"{res1.outer_commit}:base.age")
     loose_blob = cache_a / "objects" / base_blob_oid[:2] / base_blob_oid[2:]
     assert loose_blob.is_file()
-    loose_blob.unlink()
+    unlink_force(loose_blob)
 
     # Next delta epush must detect the missing blob, rebuild outer_cache.git, and succeed!
     _commit(dev_a, "book.md", b"v2\n", "v2")

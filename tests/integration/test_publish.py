@@ -616,7 +616,7 @@ def test_publish_merges_when_remote_advances_between_ls_remote_and_fetch(
     # Tampering one remote proof file (mismatching its <proof-id> folder name) must be
     # rejected even when publishing a DIFFERENT proof with --all!
     tamper_ws = tmp_path / "tamper_ws"
-    _git(tmp_path, "clone", "--branch", "proofs", str(pub_bare), str(tamper_ws))
+    _git(tmp_path, "clone", "-c", "core.longpaths=true", "--branch", "proofs", str(pub_bare), str(tamper_ws))
     _git(tamper_ws, "config", "user.name", "Attacker")
     _git(tamper_ws, "config", "user.email", "a@example.com")
     target_sig = tamper_ws / "proofs" / "merkle-v1" / h1 / pid1 / "work.sig"

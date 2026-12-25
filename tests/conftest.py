@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -197,6 +198,12 @@ def run_verify_md_merkle_script(bundle_dir: Path) -> subprocess.CompletedProcess
     )
 
 
+def unlink_force(path: Path) -> None:
+    """Remove a single file, clearing read-only attributes (e.g. Git loose objects on Windows)."""
+    os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    path.unlink()
+
+
 def git(repo_dir: Path, *args: str, input_bytes: bytes | None = None) -> str:
     """Run git in `repo_dir` and return stripped UTF-8 stdout."""
     proc = subprocess.run(
@@ -218,6 +225,7 @@ def init_repo(path: Path, *, object_format: str = "sha1") -> Path:
         cmd.append(f"--object-format={object_format}")
     git(path, *cmd)
     git(path, "config", "core.autocrlf", "false")
+    git(path, "config", "core.longpaths", "true")
     git(path, "config", "user.name", "Author")
     git(path, "config", "user.email", "author@example.com")
     return path

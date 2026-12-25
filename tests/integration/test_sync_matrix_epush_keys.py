@@ -10,6 +10,7 @@ from conftest import (
     git,
     init_repo,
     make_age_keypair,
+    unlink_force,
     write_config,
 )
 
@@ -80,7 +81,7 @@ def test_b01_b02_b03_unchanged_keys_across_warm_deleted_and_missing_blob_cache(
     base_oid = git(_outer_cache(repo_a), "rev-parse", f"{r2.outer_commit}:base.age")
     loose = _outer_cache(repo_a) / "objects" / base_oid[:2] / base_oid[2:]
     assert loose.is_file()
-    loose.unlink()
+    unlink_force(loose)
     commit_file(dev_a, "doc.md", b"v4\n", "v4")
     r3 = epush(repo_a, Config.from_repo(repo_a))
     assert r3.mode == "delta"
