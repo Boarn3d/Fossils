@@ -9,8 +9,10 @@ import hashlib
 import http.client
 import json
 import re
+import ssl
 import struct
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,7 +21,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from fossils import __version__
 from fossils.git import ConfigError, FossilsError, VerificationError, redact_url
 
 _HTTP_TIMEOUT_SECONDS = 15.0
@@ -45,7 +46,100 @@ _BUILTIN_ESPLORA_BASES: dict[str, str] = {
     "mempool.emzy.de": "https://mempool.emzy.de/api",
 }
 
-_USER_AGENT = f"fossils/{__version__}"
+_USER_AGENT = "fossils"
+_READ_CHUNK_BYTES = 8192
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail closed on any HTTP 3xx redirect to prevent whitelist bypass and SSRF."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> None:
+        raise FossilsError(f"unexpected HTTP {code} redirect from {redact_url(req.full_url)}")
+
+
+def _build_hardened_opener(*, bypass_proxy: bool) -> urllib.request.OpenerDirector:
+    """Build an HTTP/HTTPS-only opener (TLS >= 1.2, zero redirects, no file/ftp handlers)."""
+    tls_ctx = ssl.create_default_context()
+    tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.ProxyHandler({}) if bypass_proxy else urllib.request.ProxyHandler())
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(urllib.request.HTTPSHandler(context=tls_ctx))
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(_NoRedirectHandler())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    return opener
+
+
+def _reject_unsafe_url_chars(url: str, error_cls: type[FossilsError]) -> None:
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        raise error_cls(f"whitespace or control character not allowed in URL: {redact_url(url)!r}")
+
+
+def _http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = _HTTP_TIMEOUT_SECONDS,
+    max_bytes: int = _MAX_HTTP_BYTES,
+    allow_404: bool = False,
+    bypass_proxy: bool = False,
+    error_context: str | None = None,
+) -> bytes | None:
+    """Execute a hardened, redirect-free, size- and total-time-bounded HTTP(S) request."""
+    _reject_unsafe_url_chars(url, FossilsError)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise FossilsError(f"unsupported URL scheme or host: {redact_url(url)!r}")
+
+    req_headers = {"User-Agent": _USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+    opener = _build_hardened_opener(bypass_proxy=bypass_proxy)
+    label = error_context or redact_url(url)
+    deadline = time.monotonic() + timeout
+
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            if allow_404 and resp.status == 404:
+                return None
+            if resp.status != 200:
+                raise FossilsError(f"HTTP {resp.status} from {label}")
+            buf = bytearray()
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise FossilsError(f"request timed out reading response from {label}")
+                need = (max_bytes + 1) - len(buf)
+                chunk = resp.read(min(_READ_CHUNK_BYTES, need))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise VerificationError(f"response from {label} exceeded {max_bytes} bytes")
+                if time.monotonic() > deadline:
+                    raise FossilsError(f"request timed out reading response from {label}")
+    except FossilsError:
+        raise
+    except urllib.error.HTTPError as exc:
+        if allow_404 and exc.code == 404:
+            return None
+        raise FossilsError(f"HTTP {exc.code} from {label}") from exc
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        raise FossilsError(f"request failed for {label}: {exc}") from exc
+    return bytes(buf)
 
 
 @dataclass(frozen=True)
@@ -116,18 +210,8 @@ def parse_raw_block_header(
 
 
 def _http_get_bytes(url: str, *, timeout: float = _HTTP_TIMEOUT_SECONDS) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                raise FossilsError(f"HTTP {resp.status} from {redact_url(url)}")
-            data = resp.read(_MAX_HTTP_BYTES + 1)
-    except urllib.error.HTTPError as exc:
-        raise FossilsError(f"HTTP {exc.code} from {redact_url(url)}") from exc
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-        raise FossilsError(f"request failed for {redact_url(url)}: {exc}") from exc
-    if len(data) > _MAX_HTTP_BYTES:
-        raise VerificationError(f"response from {redact_url(url)} exceeded {_MAX_HTTP_BYTES} bytes")
+    data = _http_request(url, method="GET", timeout=timeout, max_bytes=_MAX_HTTP_BYTES)
+    assert data is not None
     return data
 
 
@@ -208,17 +292,22 @@ def _fetch_blockcypher_header(height: int, timeout: float) -> BlockHeader:
 
 
 def _validate_public_source_entry(entry: str) -> tuple[str, Callable[[int, float], BlockHeader]]:
-    cleaned = entry.strip()
-    if cleaned in _BUILTIN_ESPLORA_BASES:
-        base_url = _BUILTIN_ESPLORA_BASES[cleaned]
-        return cleaned, lambda h, t, lbl=cleaned, url=base_url: _fetch_esplora_header(lbl, url, h, t)
-    if cleaned == "blockcypher.com":
-        return cleaned, _fetch_blockcypher_header
+    _reject_unsafe_url_chars(entry, ConfigError)
+    if entry in _BUILTIN_ESPLORA_BASES:
+        base_url = _BUILTIN_ESPLORA_BASES[entry]
+        return entry, lambda h, t, lbl=entry, url=base_url: _fetch_esplora_header(lbl, url, h, t)
+    if entry == "blockcypher.com":
+        return entry, _fetch_blockcypher_header
 
+    cleaned = entry
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.username is not None or parsed.password is not None:
         raise ConfigError(
             f"credentials not allowed in [ots].public_sources URL: {redact_url(cleaned)!r}"
+        )
+    if parsed.query or parsed.fragment:
+        raise ConfigError(
+            f"query/fragment not allowed in [ots].public_sources URL: {redact_url(cleaned)!r}"
         )
     if parsed.scheme == "https" and parsed.netloc:
         label = redact_url(cleaned).rstrip("/")
@@ -330,6 +419,7 @@ class BitcoinCoreRpcVerifier:
         rpc_password: str | None = None,
         timeout: float = _HTTP_TIMEOUT_SECONDS,
     ) -> None:
+        _reject_unsafe_url_chars(rpc_url, ConfigError)
         parsed = urllib.parse.urlsplit(rpc_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ConfigError(f"invalid [ots].bitcoin_rpc_url: {redact_url(rpc_url)!r}")
@@ -374,29 +464,22 @@ class BitcoinCoreRpcVerifier:
         body = json.dumps({"jsonrpc": "1.0", "id": "fossils", "method": method, "params": params}).encode(
             "utf-8"
         )
-        req = urllib.request.Request(
+        # Always bypass system HTTP_PROXY for private Bitcoin Core RPC (localhost, SSH tunnel,
+        # LAN, or Tailscale/WireGuard) so Basic Auth credentials are never sent to a proxy.
+        raw = _http_request(
             self._url,
-            data=body,
+            method="POST",
             headers={
                 "Content-Type": "text/plain",
                 "Authorization": self._auth_header(),
-                "User-Agent": _USER_AGENT,
             },
-            method="POST",
+            body=body,
+            timeout=self._timeout,
+            max_bytes=_MAX_HTTP_BYTES,
+            bypass_proxy=True,
+            error_context=f"Bitcoin Core RPC {method} at {redact_url(self._url)}",
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                raw = resp.read(_MAX_HTTP_BYTES + 1)
-        except urllib.error.HTTPError as exc:
-            raise FossilsError(
-                f"Bitcoin Core RPC {method} failed (HTTP {exc.code}) at {redact_url(self._url)}"
-            ) from exc
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-            raise FossilsError(
-                f"Bitcoin Core RPC {method} unreachable at {redact_url(self._url)}: {exc}"
-            ) from exc
-        if len(raw) > _MAX_HTTP_BYTES:
-            raise VerificationError(f"Bitcoin Core RPC {method} response exceeded size limit")
+        assert raw is not None
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:

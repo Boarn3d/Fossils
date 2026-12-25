@@ -10,6 +10,7 @@ import os
 import socket
 import struct
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,7 @@ from fossils.ots import (
     parse_raw_block_header,
     serialize_ots_proof,
 )
+from fossils.ots.verifier import _http_request
 from fossils.ots.wire import (
     OP_APPEND,
     OP_HEXLIFY,
@@ -534,6 +536,124 @@ def test_upgrade_enforces_calendar_whitelist_and_survives_single_corrupt_calenda
     monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_cal_req)
     upgraded = default_backend.upgrade(multi_pending)
     assert default_backend.inspect_structure(upgraded).block_height == 1
+
+
+def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc_proxy_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify HTTP hardening: zero redirects, no file://, no CRLF, total read deadline, RPC bypasses HTTP_PROXY."""
+    # 1. Non-HTTP scheme (`file://`) and URL CRLF/whitespace injection fail closed.
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_text("top-secret", encoding="utf-8")
+    with pytest.raises(FossilsError, match="unsupported URL scheme"):
+        _http_request(f"file://{secret_file}")
+
+    for bad_url in (
+        "https://example.com/api\r\nX-Injected: 1",
+        "https://example.com/api bad",
+        "http://127.0.0.1:8332\n",
+    ):
+        with pytest.raises(ConfigError, match="whitespace or control character"):
+            BitcoinCoreRpcVerifier(rpc_url=bad_url)
+    with pytest.raises(ConfigError, match="whitespace or control character"):
+        PublicQuorumVerifier(sources=["https://example.com/api\r\n"], quorum=1)
+    with pytest.raises(ConfigError, match="whitespace or control character"):
+        NativeOtsBackend(calendars=["https://cal.example/foo bar"])
+
+    # 2. HTTP 302 redirect is rejected outright (never followed to redirected target!).
+    redirect_target_hit = {"hit": False}
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/secret":
+                redirect_target_hit["hit"] = True
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"leaked")
+                return
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/secret")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    redir_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    redir_thread = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+    redir_thread.start()
+    try:
+        rport = redir_srv.server_address[1]
+        with pytest.raises(FossilsError, match="unexpected HTTP 302 redirect"):
+            _http_request(f"http://127.0.0.1:{rport}/block-height/1", timeout=5.0)
+        assert redirect_target_hit["hit"] is False
+    finally:
+        redir_srv.shutdown()
+        redir_srv.server_close()
+
+    # 3. Slowloris drip-feed response hits total read deadline cleanly with FossilsError.
+    slow_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    slow_sock.bind(("127.0.0.1", 0))
+    slow_sock.listen(4)
+    sport = slow_sock.getsockname()[1]
+    stop_slow = threading.Event()
+
+    def _drip() -> None:
+        conn, _ = slow_sock.accept()
+        with conn:
+            conn.recv(4096)
+            try:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+                for _ in range(40):
+                    if stop_slow.is_set():
+                        break
+                    conn.sendall(b"x")
+                    time.sleep(0.05)
+            except OSError:
+                pass
+
+    slow_thread = threading.Thread(target=_drip, daemon=True)
+    slow_thread.start()
+    try:
+        with pytest.raises(FossilsError, match="timed out"):
+            _http_request(f"http://127.0.0.1:{sport}/slow", timeout=0.25)
+    finally:
+        stop_slow.set()
+        slow_thread.join(timeout=5)
+        slow_sock.close()
+
+    # 4. BitcoinCoreRpcVerifier bypasses HTTP_PROXY (protects Basic Auth & works over LAN/Tailscale).
+    cookie_file = tmp_path / ".cookie"
+    cookie_file.write_text("__cookie__:rpcsecret\n", encoding="utf-8")
+
+    class _RpcOkHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            res = _BLOCK1_HASH if req["method"] == "getblockhash" else _BLOCK1_HEADER_RAW.hex()
+            body = json.dumps({"result": res, "error": None, "id": "fossils"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    rpc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RpcOkHandler)
+    rpc_thread = threading.Thread(target=rpc_srv.serve_forever, daemon=True)
+    rpc_thread.start()
+    try:
+        # Point HTTP_PROXY at an unreachable blackhole proxy; RPC MUST bypass it and succeed!
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        verifier = BitcoinCoreRpcVerifier(
+            rpc_url=f"http://127.0.0.1:{rpc_srv.server_address[1]}",
+            cookie_path=cookie_file,
+        )
+        assert verifier.get_block_header(1).block_hash == _BLOCK1_HASH
+    finally:
+        rpc_srv.shutdown()
+        rpc_srv.server_close()
 
 
 @pytest.mark.live_ots

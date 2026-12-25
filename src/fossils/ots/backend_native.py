@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
-import http.client
 import secrets
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Sequence
 
 from fossils.git import ConfigError, FossilsError, VerificationError, redact_url
 from fossils.ots.verifier import (
     _LOCAL_HTTP_HOSTS,
-    _USER_AGENT,
+    _http_request,
+    _reject_unsafe_url_chars,
     BitcoinVerifier,
     PublicQuorumVerifier,
 )
@@ -53,7 +51,8 @@ def _validate_calendar_url(
     allow_localhost_http: bool,
     error_cls: type[FossilsError],
 ) -> str:
-    cleaned = url.strip().rstrip("/")
+    _reject_unsafe_url_chars(url, error_cls)
+    cleaned = url.rstrip("/")
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.username is not None or parsed.password is not None:
         raise error_cls(f"credentials not allowed in OTS calendar URL: {redact_url(cleaned)!r}")
@@ -75,29 +74,25 @@ def _calendar_request(
     body: bytes | None = None,
     allow_404: bool = False,
 ) -> bytes | None:
-    """Perform a bounded HTTP request against an OTS calendar server."""
-    headers = {"Accept": _OTS_ACCEPT, "User-Agent": _USER_AGENT}
+    """Perform a hardened, bounded HTTP request against an OTS calendar server."""
+    headers = {"Accept": _OTS_ACCEPT}
     if body is not None:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
-    req = urllib.request.Request(
+    data = _http_request(
         f"{calendar_url}{path}",
-        data=body,
-        headers=headers,
         method=method,
+        headers=headers,
+        body=body,
+        timeout=timeout,
+        max_bytes=MAX_OTS_BYTES,
+        allow_404=allow_404,
+        bypass_proxy=False,
+        error_context=f"calendar {redact_url(calendar_url)}",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                raise FossilsError(f"calendar {redact_url(calendar_url)} returned HTTP {resp.status}")
-            data = resp.read(MAX_OTS_BYTES + 1)
-    except urllib.error.HTTPError as exc:
-        if allow_404 and exc.code == 404:
-            return None
-        raise FossilsError(f"calendar {redact_url(calendar_url)} returned HTTP {exc.code}") from exc
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-        raise FossilsError(f"calendar {redact_url(calendar_url)} unreachable: {exc}") from exc
-    if not data or len(data) > MAX_OTS_BYTES:
-        raise VerificationError(f"invalid response size from calendar {redact_url(calendar_url)}")
+    if data is None:
+        return None
+    if not data:
+        raise VerificationError(f"empty response from calendar {redact_url(calendar_url)}")
     return data
 
 
