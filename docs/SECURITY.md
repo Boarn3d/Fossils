@@ -68,6 +68,8 @@ Fossils' built-in pure-Python HTTP client ([src/fossils/ots/verifier.py](../src/
 
 ## 4. Network & Metadata Privacy
 
+**Encrypted sync data scope**: `epush` / `epull` include only the configured `[sync].work_branch` Git history and admitted `refs/fossils/records` (formal proofs + normalized snapshots). Uncommitted working-tree edits, untracked files, other Git branches, unconfirmed `.git/fossils/pending/` requests, `.git/fossils/config.toml`, signing/decryption private keys, and external Git LFS objects are never included (Git LFS pointers are rejected fail-closed by `stamp`, `verify`, and `epush`).
+
 | Channel | What External Parties Can See | What Remains Hidden | How to Tighten |
 | --- | --- | --- | --- |
 | **Encrypted sync remote** | Ciphertext sizes, `.part` counts, push timestamps/frequency, outer commit history, account/IP metadata | Work contents, filenames, private commit messages, inner Git history, recipient list | Use a self-hosted remote or VPN/SSH proxy; Fossils does not pad traffic |
