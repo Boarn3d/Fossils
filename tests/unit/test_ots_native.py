@@ -33,6 +33,7 @@ from fossils.ots import (
 )
 from fossils.ots.verifier import _build_hardened_opener, _http_request, _sanitize_remote_text
 from fossils.ots.wire import (
+    _MAX_OTS_NODES,
     OP_APPEND,
     OP_HEXLIFY,
     OP_PREPEND,
@@ -46,6 +47,7 @@ from fossils.ots.wire import (
     OtsOp,
     PendingAttestation,
     Timestamp,
+    UnknownAttestation,
     _encode_varbytes,
     _ripemd160,
 )
@@ -139,6 +141,41 @@ def test_ripemd160_official_vectors_and_all_ots_opcodes() -> None:
     bad_uri_bytes = OTS_V1_SHA256_PREFIX + root_msg + b"\x00" + PENDING_ATTESTATION_TAG + bad_uri_payload
     with pytest.raises(VerificationError, match="invalid character in OTS calendar URI"):
         parse_ots_proof(bad_uri_bytes)
+
+
+def test_parse_ots_proof_deduplicates_attestations_in_order_and_enforces_node_limit() -> None:
+    root_msg = hashlib.sha256(b"attestation-dedup-and-limit").digest()
+
+    # Duplicate attestations are deduplicated while preserving first-seen order.
+    att_a = BitcoinAttestation(height=100)
+    att_b = PendingAttestation(uri="https://alice.btc.calendar.opentimestamps.org")
+    att_c = UnknownAttestation(tag=b"\x01\x02\x03\x04\x05\x06\x07\x08", payload=b"meta")
+    dup_raw = serialize_ots_proof(
+        Timestamp(msg=root_msg, attestations=[att_a, att_b, att_a, att_c, att_b])
+    )
+    parsed = parse_ots_proof(dup_raw, expected_signed_sha256=root_msg)
+    assert parsed.attestations == [att_a, att_b, att_c]
+
+    # Single Timestamp node counts as 1 node: _MAX_OTS_NODES - 1 attestations succeed.
+    at_limit = [BitcoinAttestation(height=i + 1) for i in range(_MAX_OTS_NODES - 1)]
+    parsed_max = parse_ots_proof(
+        serialize_ots_proof(Timestamp(msg=root_msg, attestations=at_limit)),
+        expected_signed_sha256=root_msg,
+    )
+    assert len(parsed_max.attestations) == _MAX_OTS_NODES - 1
+
+    # _MAX_OTS_NODES attestations (unique or repeated duplicates) exceed the node cap.
+    over_unique = serialize_ots_proof(
+        Timestamp(msg=root_msg, attestations=at_limit + [BitcoinAttestation(height=_MAX_OTS_NODES)])
+    )
+    with pytest.raises(VerificationError, match="maximum node count"):
+        parse_ots_proof(over_unique, expected_signed_sha256=root_msg)
+
+    over_dup = serialize_ots_proof(
+        Timestamp(msg=root_msg, attestations=[att_a] * _MAX_OTS_NODES)
+    )
+    with pytest.raises(VerificationError, match="maximum node count"):
+        parse_ots_proof(over_dup, expected_signed_sha256=root_msg)
 
 
 def test_parse_raw_block_header_real_bitcoin_block1_and_pow_tamper() -> None:

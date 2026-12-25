@@ -387,13 +387,20 @@ def _deserialize_timestamp(reader: _Reader, msg: bytes, depth: int) -> Timestamp
         raise VerificationError(f"OTS timestamp tree exceeds maximum node count {_MAX_OTS_NODES}")
 
     ts = Timestamp(msg=msg)
+    seen_attestations: set[Attestation] = set()
     while True:
         tag = reader.read_byte()
         more = tag == 0xFF
         entry_tag = reader.read_byte() if more else tag
         if entry_tag == 0x00:
+            reader.nodes += 1
+            if reader.nodes > _MAX_OTS_NODES:
+                raise VerificationError(
+                    f"OTS timestamp tree exceeds maximum node count {_MAX_OTS_NODES}"
+                )
             att = _deserialize_attestation(reader)
-            if att not in ts.attestations:
+            if att not in seen_attestations:
+                seen_attestations.add(att)
                 ts.attestations.append(att)
         elif entry_tag in _UNARY_OPCODES:
             op = OtsOp(entry_tag)
