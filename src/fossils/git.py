@@ -170,6 +170,15 @@ def _validate_remote_url(url: str) -> str:
     return url
 
 
+def is_local_remote_target(target: str) -> bool:
+    """Return True if a Git remote target is a local path rather than a URL or SCP spec."""
+    if "://" in target:
+        return False
+    if (len(target) >= 2 and target[0].isalpha() and target[1] == ":") or target.startswith("\\\\"):
+        return True
+    return ":" not in target.split("/", 1)[0]
+
+
 def _parse_ls_tree_output(data: bytes) -> list[TreeEntry]:
     entries: list[TreeEntry] = []
     for record in data.split(b"\x00"):
@@ -1176,7 +1185,7 @@ class WorkRepo(Repo):
 
     def _normalize_local_target(self, target: str) -> str:
         _validate_remote_url(target)
-        if "://" not in target and ":" not in target.split("/", 1)[0]:
+        if is_local_remote_target(target):
             candidate = Path(target).expanduser()
             if not candidate.is_absolute():
                 candidate = (self.toplevel / candidate).resolve()

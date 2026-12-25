@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 from fossils.config import Config
 from fossils.git import (
@@ -15,6 +17,7 @@ from fossils.git import (
     VerificationError,
     WorkRepo,
     detect_remote_object_format,
+    is_local_remote_target,
     ls_remote_head,
     redact_url,
 )
@@ -61,8 +64,8 @@ class PublicAuditResult:
 
 
 def _strip_git_suffix(path: str) -> str:
-    path = path.rstrip("/")
-    if path.endswith("/.git"):
+    path = path.rstrip("/\\")
+    if path.endswith(("/.git", "\\.git")):
         return path[: -len("/.git")]
     if path.endswith(".git"):
         return path[: -len(".git")]
@@ -99,18 +102,24 @@ def _parse_network_url(url: str) -> tuple[str, int | None, str]:
 def _normalize_url_key(url: str) -> str:
     """Normalize local, `file://`, HTTP(S), and SSH URLs into a scheme-independent key."""
     text = url.strip()
-    if text.startswith("file://"):
+    if text.lower().startswith("file://"):
         try:
             parsed = urlsplit(text)
-        except ValueError as exc:
+            raw_path = (
+                f"//{parsed.netloc}{parsed.path}"
+                if parsed.netloc and parsed.netloc.lower() != "localhost"
+                else parsed.path
+            )
+            local_path = url2pathname(raw_path)
+        except (ValueError, OSError) as exc:
             raise ConfigError(f"invalid URL: {redact_url(url)!r}") from exc
-        return _strip_git_suffix(str(Path(unquote(parsed.path)).resolve()))
-    if "://" in text or ":" in text.split("/", 1)[0]:
+        return _strip_git_suffix(os.path.normcase(str(Path(local_path).resolve())))
+    if not is_local_remote_target(text):
         host, port, path = _parse_network_url(text)
         host_fmt = f"[{host}]" if ":" in host else host
         netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
         return f"net://{netloc}/{path}"
-    return _strip_git_suffix(str(Path(text).expanduser().resolve()))
+    return _strip_git_suffix(os.path.normcase(str(Path(text).expanduser().resolve())))
 
 
 def _guard_publish_target(repo: WorkRepo, config: Config, target_url: str, branch: str) -> None:

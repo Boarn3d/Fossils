@@ -357,7 +357,7 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
     dev = _init_repo(tmp_path / "dev")
     _git(dev, "remote", "add", "vault", str(bare_git_repo))
     # Different alias with file:// URL pointing to the SAME encrypted bare repo!
-    _git(dev, "remote", "add", "vault_alias", f"file://{bare_git_repo}/")
+    _git(dev, "remote", "add", "vault_alias", f"{bare_git_repo.as_uri()}/")
     write_config(
         dev,
         signing_key=ssh_ed25519_key,
@@ -395,6 +395,8 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
     assert _normalize_url_key("https://example.com/org/repo.git") == _normalize_url_key(
         "ssh://git@example.com:22/org/repo/"
     )
+    assert _normalize_url_key(str(bare_git_repo)) == _normalize_url_key(bare_git_repo.as_uri())
+    assert not _normalize_url_key(r"C:\Users\alice\vault.git").startswith("net://")
     write_config(
         dev,
         signing_key=ssh_ed25519_key,

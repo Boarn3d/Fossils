@@ -621,3 +621,15 @@ def test_lfs_pointer_rejected_in_tree_and_skipped_in_batch_roots(tmp_git_repo: P
         valid_tree: digest_hex(merkle_from_tree(repo, valid_tree).root),
         _EMPTY_TREE_OID: digest_hex(EMPTY_TREE_ROOT),
     }
+
+
+def test_directory_hash_preserves_crlf_and_ctrl_z_bytes(tmp_git_repo: Path, tmp_path: Path) -> None:
+    """`open_regular_file` must open in binary mode so CRLF and 0x1A (Ctrl-Z) are never altered."""
+    payload = b"line1\r\nline2\x1a\x00after-ctrl-z\r\n"
+    commit_oid = commit_files(tmp_git_repo, {"bin.dat": payload})
+    export_dir = tmp_path / "binary_work"
+    export_dir.mkdir()
+    (export_dir / "bin.dat").write_bytes(payload)
+
+    repo = Repo.open(tmp_git_repo)
+    assert merkle_from_directory(export_dir).root == merkle_from_tree(repo, commit_oid).root

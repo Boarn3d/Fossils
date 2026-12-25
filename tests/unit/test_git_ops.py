@@ -563,3 +563,27 @@ def test_list_commit_refs(tmp_git_repo: Path) -> None:
     assert repo.list_commit_refs("refs/fossils/pending/\x00bad") == {}
     assert repo.list_commit_refs("refs/fossils/pending/\nbad") == {}
     assert repo.list_commit_refs("refs/fossils/pending/\rbad") == {}
+
+
+def test_is_local_remote_target_distinguishes_windows_paths_from_urls() -> None:
+    from fossils.git import is_local_remote_target
+
+    for local in (
+        "/tmp/vault.git",
+        "../vault.git",
+        "./dir:with:colon/vault.git",
+        r"C:\Users\alice\vault.git",
+        "D:/repos/vault.git",
+        r"\\server\share\vault.git",
+    ):
+        assert is_local_remote_target(local) is True, local
+
+    for remote in (
+        "https://example.com/org/repo.git",
+        "ssh://git@example.com/org/repo.git",
+        "file:///C:/Users/alice/vault.git",
+        "git@github.com:org/repo.git",
+        "myhost:repos/vault.git",
+        "[2001:db8::1]:repos/vault.git",
+    ):
+        assert is_local_remote_target(remote) is False, remote
