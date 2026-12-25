@@ -244,7 +244,7 @@ _HEADER_COMMENT = """\
 
 _BEFORE_SECTION: dict[str, str] = {
     "[ots]": (
-        "# [publish]\n"
+        "[publish]\n"
         "# Optional: default target for `fossils publish` (otherwise pass --remote and --branch).\n"
         '# remote = "<remote-name-or-url>"\n'
         '# branch = "<public-proofs-branch>"\n'

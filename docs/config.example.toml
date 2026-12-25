@@ -33,7 +33,7 @@ remote = ""
 remote_branch = ""
 chunk_size_mib = 32
 
-# [publish]
+[publish]
 # Optional: default target for `fossils publish` (otherwise pass --remote and --branch).
 # remote = "<remote-name-or-url>"
 # branch = "<public-proofs-branch>"

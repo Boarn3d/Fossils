@@ -76,18 +76,19 @@ def test_load_config_full_toml_and_list_order(tmp_git_repo: Path) -> None:
     )
     assert Config.from_toml(repo, tricky.to_toml()) == tricky
 
-    # Pure blank TOML has no comments and parses to the exact same dict after comment decoration;
-    # comment anchors are value-independent (changing chunk_size_mib default keeps all hints).
+    # Pure blank TOML has no comments and parses to the same non-empty values after decoration
+    # (decoration may include empty optional section headers like `[publish]`).
     pure_blank = Config.blank().to_toml()
     assert "#" not in pure_blank
     annotated = annotate_blank_config(pure_blank)
-    assert tomllib.loads(annotated) == tomllib.loads(pure_blank)
+    assert {k: v for k, v in tomllib.loads(annotated).items() if v} == tomllib.loads(pure_blank)
+    assert tomllib.loads(annotated)["publish"] == {}
     alt_blank = Config(
         signing_key="", work_branch="", remote="", remote_branch="", chunk_size_mib=64
     ).to_toml()
     alt_annotated = annotate_blank_config(alt_blank)
-    assert "# [publish]" in alt_annotated
-    assert tomllib.loads(alt_annotated) == tomllib.loads(alt_blank)
+    assert "\n[publish]\n" in alt_annotated
+    assert {k: v for k, v in tomllib.loads(alt_annotated).items() if v} == tomllib.loads(alt_blank)
 
 
 @pytest.mark.parametrize(
