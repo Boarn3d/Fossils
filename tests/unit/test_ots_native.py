@@ -34,7 +34,11 @@ from fossils.ots import (
     serialize_ots_proof,
 )
 from fossils.ots.backend_native import _MAX_PENDING_ATTESTATIONS, _MAX_UPGRADE_WORKERS
-from fossils.ots.verifier import _build_hardened_opener, _http_request, _sanitize_remote_text
+from fossils.ots._http import (
+    _build_hardened_opener,
+    http_request as _http_request,
+    sanitize_remote_text as _sanitize_remote_text,
+)
 from fossils.ots.wire import (
     _MAX_OTS_DEPTH,
     _MAX_OTS_NODES,

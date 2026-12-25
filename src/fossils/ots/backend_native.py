@@ -10,9 +10,8 @@ import urllib.parse
 from collections.abc import Sequence
 
 from fossils.git import ConfigError, FossilsError, VerificationError, redact_url
+from fossils.ots._http import http_request, parse_and_validate_url
 from fossils.ots.verifier import (
-    _http_request,
-    _parse_and_validate_url,
     BitcoinVerifier,
     BlockHeader,
     PublicQuorumVerifier,
@@ -55,7 +54,7 @@ def _validate_calendar_url(
     allow_localhost_http: bool,
     error_cls: type[FossilsError],
 ) -> str:
-    _parse_and_validate_url(
+    parse_and_validate_url(
         url,
         error_cls=error_cls,
         context="OTS calendar URL",
@@ -80,7 +79,7 @@ def _calendar_request(
     headers = {"Accept": _OTS_ACCEPT}
     if body is not None:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
-    data = _http_request(
+    data = http_request(
         f"{calendar_url}{path}",
         method=method,
         headers=headers,
