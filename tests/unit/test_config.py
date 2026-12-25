@@ -225,7 +225,7 @@ def test_config_cli_init_path_show_and_template_unconfigured(
     except OSError:
         return
     assert main(["config", "init"]) == 2
-    assert "already exists" in capsys.readouterr().err
+    assert "symlink" in capsys.readouterr().err
     assert not leaked_target.exists()
     assert main(["config", "edit"]) == 2
     assert "symlink" in capsys.readouterr().err

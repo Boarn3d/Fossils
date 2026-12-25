@@ -304,6 +304,8 @@ def _cmd_config(args: argparse.Namespace) -> int:
         return 0
 
     if args.action == "init":
+        if cfg_path.is_symlink():
+            raise ConfigError(f"refusing to initialize symlink config: {cfg_path}")
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with cfg_path.open("x", encoding="utf-8", newline="\n") as handle:
