@@ -1204,7 +1204,7 @@ def test_epull_strict_raises_explicit_errors_and_recovers_after_fixing_condition
     assert exc_dirty.value.exit_code == 4
     assert repo_b.resolve_ref(RECORDS_REF) == records_before_dirty
 
-    monkeypatch.setattr("fossils.records.CliOtsBackend", lambda _bin="ots": backend_ok)
+    monkeypatch.setattr("fossils.records.build_ots_backend", lambda _cfg=None: backend_ok)
     monkeypatch.chdir(dev_b)
     assert main(["epull", "--strict"]) == 4
     assert repo_b.resolve_ref(RECORDS_REF) == records_before_dirty

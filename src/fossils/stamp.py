@@ -28,9 +28,9 @@ from fossils.git import (
     WorkRepo,
 )
 from fossils.ots import (
-    CliOtsBackend,
     OtsBackend,
     PendingOtsError,
+    build_ots_backend,
     validate_ots_receipt_prefix,
 )
 from fossils.records import (
@@ -179,12 +179,13 @@ def _advance_pending_item(
             candidate.signed_ots,
             expected_signed_sha256=hashlib.sha256(candidate.signed_bytes).digest(),
         )
-        m_hex, proof_id, block_height = verify_proof_materials(
+        m_hex, proof_id, ots_res = verify_proof_materials(
             candidate,
             trusted_fps=trusted_fps,
             ots_backend=backend,
             strict_ots=True,
         )
+        block_height = ots_res.block_height
         commit_admitted_proof(
             repo,
             commit_oid=resolved_commit,
@@ -251,7 +252,7 @@ def _stamp_locked(
     update_only: bool,
     ots_backend: OtsBackend | None,
 ) -> StampReport:
-    backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(config.ots_bin)
+    backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
 
     admitted: list[tuple[str, str, int]] = []
     pending_remaining: list[str] = []

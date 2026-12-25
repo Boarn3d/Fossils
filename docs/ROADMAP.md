@@ -39,16 +39,16 @@ Allow proving that a **single file, chosen subset of files, or selected director
   - RFC 6962 canonical tree splitting with strict domain separation (`0x00` leaves, `0x01` internal nodes, `0x02` empty tree) to prevent second-preimage attacks.
   - Self-contained `VERIFY.md` with compact, zero-dependency Python verification scripts for both full snapshots and selective-disclosure inclusion proofs.
 
-### 2. Native OpenTimestamps Backend & Multi-Source Bitcoin Verification
+### 2. Native OpenTimestamps Backend & Multi-Source Bitcoin Verification *(Completed)*
 
 Lowering the steepest operational barrier—installing external `ots` and running a local Bitcoin full node—while keeping verification trust boundaries explicit:
 
-- **Built-in pure-Python OTS v1 backend**: Implement OpenTimestamps v1 calendar submission, proof upgrading, binary parsing, and Merkle-path evaluation using Python stdlib (`hashlib`, `urllib.request`) behind `OtsBackend`. Keep `CliOtsBackend` as an optional swappable backend.
-- **Multi-source Bitcoin verification (≥ 3 independent sources) + local node option**:
-  - **Local Bitcoin Core RPC** (highest trust; zero third-party network dependency).
-  - **Public API quorum (defaulting to ≥ 3 independent sources)** querying independent Bitcoin block-header APIs (e.g., `mempool.space`, `blockstream.info`, and a third independent source), requiring strict agreement on block hash, Merkle root, and block timestamp before accepting a proof.
-  - **Explicit `--offline` mode** verifying OTS header/structure/root binding only, clearly reporting that on-chain verification was skipped.
-- **Transparent reporting**: Verification output (`stamp`, `verify`, `epull`, `fsck`) must always state *how* the Bitcoin block was verified (local node vs. N/M public API quorum vs. offline-only).
+- **Built-in pure-Python OTS v1 backend (`fossils/ots/`)**: Implemented OpenTimestamps v1 calendar submission, proof upgrading, binary parsing/serialization, pure-Python RIPEMD-160, and Merkle-path evaluation using Python stdlib (`hashlib`, `urllib.request`) in `NativeOtsBackend` behind `OtsBackend`, keeping `CliOtsBackend` as an optional swappable backend.
+- **Pluggable `BitcoinVerifier` Protocol with local node + multi-source quorum**:
+  - **`BitcoinCoreRpcVerifier`** (highest trust; zero third-party network dependency; supports `.cookie` auth, `FOSSILS_BITCOIN_RPC_PASSWORD` env var, and SSH-tunneled remote nodes).
+  - **`PublicQuorumVerifier`** (default 3-of-4 independent sources: `mempool.space`, `blockstream.info`, `mempool.emzy.de`, `blockcypher.com`, plus configurable custom Esplora HTTPS URLs), validating 80-byte raw PoW block headers and failing closed on any source disagreement or quorum shortfall.
+  - **Explicit `--offline` mode** verifying OTS v1 header/structure/root binding purely offline with zero external `ots` binary required.
+- **Transparent reporting**: Verification output (`verify`, `fsck`, `status`) explicitly states *how* Bitcoin block headers are verified.
 
 ### 3. Windows Support
 

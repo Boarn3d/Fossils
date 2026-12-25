@@ -16,9 +16,14 @@ _PUBLIC_ENTRY_POINTS = frozenset({("cli", "main")})
 
 def _parse_src_modules() -> dict[str, tuple[Path, str, ast.Module]]:
     modules: dict[str, tuple[Path, str, ast.Module]] = {}
-    for py_file in sorted(_SRC_DIR.glob("*.py")):
+    for py_file in sorted(_SRC_DIR.rglob("*.py")):
+        rel = py_file.relative_to(_SRC_DIR)
+        parts = list(rel.with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        mod_name = ".".join(parts) if parts else "__init__"
         text = py_file.read_text(encoding="utf-8")
-        modules[py_file.stem] = (py_file, text, ast.parse(text, filename=str(py_file)))
+        modules[mod_name] = (py_file, text, ast.parse(text, filename=str(py_file)))
     return modules
 
 

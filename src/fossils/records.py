@@ -30,7 +30,7 @@ from fossils.git import (
     TreeEntry,
     VerificationError,
 )
-from fossils.ots import MAX_OTS_BYTES, CliOtsBackend, OtsBackend
+from fossils.ots import MAX_OTS_BYTES, OtsBackend, OtsResult, build_ots_backend
 from fossils.signing import (
     normalize_public_key,
     public_key_fingerprint,
@@ -233,7 +233,7 @@ def verify_proof_materials(
     strict_ots: bool,
     expected_m: str | None = None,
     expected_pid: str | None = None,
-) -> tuple[str, str, int]:
+) -> tuple[str, str, OtsResult]:
     """Verify digest, public key format/trust, OpenSSH signature, and OTS attestation."""
     _validate_proof_sizes(materials)
     m_hex = validate_digest_merkle_v1(materials.digest_merkle_v1)
@@ -265,7 +265,7 @@ def verify_proof_materials(
             expected_signed_sha256=expected_sha256,
         )
 
-    return m_hex, proof_id, ots_result.block_height
+    return m_hex, proof_id, ots_result
 
 
 def _expect_single_dir(entries: list[TreeEntry], expected_name: bytes, context: str) -> str:
@@ -577,7 +577,7 @@ def select_earliest_proof(
     candidates: list[tuple[int, str, ProofMaterials]] = []
     for pid in sorted_pids:
         materials = materials_by_pid[pid]
-        _, _, block_height = verify_proof_materials(
+        _, _, ots_res = verify_proof_materials(
             materials,
             trusted_fps=trusted_fps,
             ots_backend=ots_backend,
@@ -585,7 +585,7 @@ def select_earliest_proof(
             expected_m=m_hex,
             expected_pid=pid,
         )
-        candidates.append((block_height, pid, materials))
+        candidates.append((ots_res.block_height, pid, materials))
 
     candidates.sort(key=lambda item: (item[0], item[1]))
     height, chosen_pid, chosen_materials = candidates[0]
@@ -723,11 +723,11 @@ def validate_records_tree(
     *,
     trusted_fps: frozenset[str],
     ots_backend: OtsBackend | None = None,
-    ots_bin: str = "ots",
+    config: Config | None = None,
     strict_ots: bool = True,
 ) -> RecordsMap:
     """Enforce all Fossils admission rules on a records tree and return its `RecordsMap`."""
-    backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(ots_bin)
+    backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
     rmap = load_records_map(repo, tree_oid)
 
     for h_hex, snap_oid in sorted(rmap.snapshots.items()):
@@ -810,7 +810,7 @@ def merge_records_commits(
     *,
     trusted_fps: frozenset[str],
     ots_backend: OtsBackend | None = None,
-    ots_bin: str = "ots",
+    config: Config | None = None,
     local_map: RecordsMap | None = None,
     remote_map: RecordsMap | None = None,
 ) -> str:
@@ -855,7 +855,7 @@ def merge_records_commits(
     ]
 
     if new_snapshots or new_proofs:
-        backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(ots_bin)
+        backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
         for h_hex, snap_oid in new_snapshots:
             validate_normalized_snapshot(repo, snap_oid, h_hex)
         if new_proofs:
@@ -937,7 +937,7 @@ def sync_pulled_records(
                 remote_records,
                 trusted_fps=trusted_fps,
                 ots_backend=ots_backend,
-                ots_bin=config.ots_bin,
+                config=config,
             )
         except ConflictError:
             raise
@@ -955,7 +955,7 @@ def sync_pulled_records(
             remote_records,
             trusted_fps=trusted_fps,
             ots_backend=ots_backend,
-            ots_bin=config.ots_bin,
+            config=config,
             local_map=local_rmap,
             remote_map=remote_rmap,
         )

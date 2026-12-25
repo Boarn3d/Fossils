@@ -31,7 +31,7 @@ from fossils.merkle import (
     select_snapshot_indices,
     verify_inclusion_proof,
 )
-from fossils.ots import CliOtsBackend, OtsBackend
+from fossils.ots import OtsBackend, build_ots_backend
 from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
@@ -72,6 +72,8 @@ class VerifyResult:
     verified_files: int = 0
     total_files: int = 0
     matched_path: str | None = None
+    block_time: int | None = None
+    verified_by: str | None = None
 
 
 def _current_umask() -> int:
@@ -133,7 +135,7 @@ def export_proof(
     ots_backend: OtsBackend | None = None,
 ) -> ExportResult:
     """Offline-verify a formal record and atomically export `work/`, `proof/`, and `VERIFY.md`."""
-    backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(config.ots_bin)
+    backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
     trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
 
     records_oid = repo.resolve_ref(RECORDS_REF)
@@ -221,13 +223,14 @@ def export_proof_from_dir(
 ) -> ExportResult:
     """Export full or selective evidence directly from an unencrypted directory + proof folder."""
     materials = read_proof_dir(proof_dir)
-    backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend()
-    m_hex, proof_id, block_height = verify_proof_materials(
+    backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend()
+    m_hex, proof_id, ots_res = verify_proof_materials(
         materials,
         trusted_fps=None,
         ots_backend=backend,
         strict_ots=False,
     )
+    block_height = ots_res.block_height
 
     scanned = scan_directory_files(work_dir)
     tree = build_merkle_tree(
@@ -297,13 +300,14 @@ def verify_proof_dir(
 ) -> VerifyResult:
     """Strictly verify a proof directory and optionally verify full or selectively disclosed work."""
     materials = read_proof_dir(proof_dir)
-    backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend()
-    m_hex, proof_id, block_height = verify_proof_materials(
+    backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend()
+    m_hex, proof_id, ots_res = verify_proof_materials(
         materials,
         trusted_fps=trusted_fps,
         ots_backend=backend,
         strict_ots=True,
     )
+    block_height = ots_res.block_height
     inclusion = _read_optional_inclusion(proof_dir, materials.digest_merkle_v1)
 
     if work_dir is None:
@@ -313,6 +317,8 @@ def verify_proof_dir(
             author_fingerprint=public_key_fingerprint(materials.author_pub),
             block_height=block_height,
             work_verified=False,
+            block_time=ots_res.block_time,
+            verified_by=ots_res.verified_by,
         )
 
     if inclusion is None:
@@ -331,6 +337,8 @@ def verify_proof_dir(
             work_mode="full",
             verified_files=len(tree.leaves),
             total_files=len(tree.leaves),
+            block_time=ots_res.block_time,
+            verified_by=ots_res.verified_by,
         )
 
     expected_root = bytes.fromhex(m_hex)
@@ -369,6 +377,8 @@ def verify_proof_dir(
             work_mode="selective",
             verified_files=len(inclusion.files),
             total_files=inclusion.tree_size,
+            block_time=ots_res.block_time,
+            verified_by=ots_res.verified_by,
         )
 
     if work_dir.is_file():
@@ -397,6 +407,8 @@ def verify_proof_dir(
             verified_files=1,
             total_files=inclusion.tree_size,
             matched_path=entry.path.decode("utf-8"),
+            block_time=ots_res.block_time,
+            verified_by=ots_res.verified_by,
         )
 
     raise VerificationError(f"expected directory or regular file: {work_dir}")

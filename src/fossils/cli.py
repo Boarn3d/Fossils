@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import os
 import shlex
 import subprocess
@@ -16,7 +17,7 @@ from fossils.config import Config, annotate_blank_config
 from fossils.export import export_proof, export_proof_from_dir, verify_proof_dir
 from fossils.fsck import format_fsck, run_fsck
 from fossils.git import ConfigError, FossilsError, Repo, redact_url
-from fossils.ots import CliOtsBackend
+from fossils.ots import build_ots_backend
 from fossils.publish import publish_proofs
 from fossils.signing import trusted_fingerprint_set
 from fossils.stamp import StampReport, list_pending_ids, stamp
@@ -233,6 +234,15 @@ def _format_config(cfg_path: Path, cfg: Config) -> str:
             "[publish]",
             f"  remote               = {redact_url(cfg.publish_remote) if cfg.publish_remote else '(not set)'}",
             f"  branch               = {_opt(cfg.publish_branch)}",
+            "[ots]",
+            f"  backend              = {cfg.ots_backend}",
+            f"  verify_mode          = {cfg.ots_verify_mode}",
+            f"  quorum               = {cfg.ots_quorum}",
+            f"  public_sources       = {_opt_list(cfg.ots_public_sources)}",
+            f"  calendars            = {_opt_list(cfg.ots_calendars)}",
+            f"  bitcoin_rpc_url      = {redact_url(cfg.bitcoin_rpc_url) if cfg.bitcoin_rpc_url else '(not set)'}",
+            f"  bitcoin_rpc_cookie   = {_opt(cfg.bitcoin_rpc_cookie)}",
+            f"  bitcoin_rpc_user     = {_opt(cfg.bitcoin_rpc_user)}",
             "[tools]",
             f"  ots_bin              = {cfg.ots_bin}",
             f"  age_bin              = {cfg.age_bin}",
@@ -436,18 +446,16 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 "standalone export expects exactly one destination argument: "
                 "fossils export --work <work_dir> --proof <proof_dir> <dest> [--only ...]"
             )
-        ots_bin = "ots"
         repo = None
         with contextlib.suppress(ConfigError):
             repo = Repo.open()
-        if repo is not None:
-            ots_bin = Config.from_repo(repo).ots_bin
+        cfg = Config.from_repo(repo) if repo is not None else None
         result = export_proof_from_dir(
             work_dir=Path(args.work),
             proof_dir=Path(args.proof),
             dest=Path(args.args[0]),
             only=args.only,
-            ots_backend=CliOtsBackend(ots_bin),
+            ots_backend=build_ots_backend(cfg),
         )
     else:
         if len(args.args) != 2:
@@ -483,14 +491,13 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     work_raw = args.work_dir if args.work_dir is not None else args.work_opt
     work_path = Path(work_raw) if work_raw is not None else None
 
-    ots_bin = "ots"
     local_trusted: frozenset[str] | None = None
+    cfg: Config | None = None
     repo = None
     with contextlib.suppress(ConfigError):
         repo = Repo.open()
     if repo is not None:
         cfg = Config.from_repo(repo)
-        ots_bin = cfg.ots_bin
         with contextlib.suppress(ConfigError):
             if fps := trusted_fingerprint_set(repo, cfg):
                 local_trusted = fps
@@ -506,7 +513,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         Path(args.proof_dir),
         work_dir=work_path,
         trusted_fps=required_fps,
-        ots_backend=CliOtsBackend(ots_bin),
+        ots_backend=build_ots_backend(cfg),
     )
     if not result.work_verified:
         work_line = "not checked"
@@ -524,11 +531,25 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     else:
         work_line = f"verified (full snapshot, {result.verified_files} files)"
 
+    btc_meta: list[str] = []
+    if result.block_time is not None:
+        iso_time = datetime.datetime.fromtimestamp(
+            result.block_time, tz=datetime.timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        btc_meta.append(iso_time)
+    if result.verified_by is not None:
+        btc_meta.append(f"verified via {result.verified_by}")
+    btc_line = (
+        f"block {result.block_height} ({', '.join(btc_meta)})"
+        if btc_meta
+        else f"block {result.block_height}"
+    )
+
     lines = [
         f"digest:      merkle-v1/{result.digest_hex}",
         f"proof-id:    {result.proof_id}",
         f"author key:  {result.author_fingerprint}",
-        f"bitcoin:     block {result.block_height}",
+        f"bitcoin:     {btc_line}",
         f"work:        {work_line}",
     ]
     if local_trusted is not None:

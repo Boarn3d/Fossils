@@ -1,0 +1,433 @@
+"""Pluggable `BitcoinVerifier` Protocol, 80-byte PoW header validation, RPC, and public quorum."""
+
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import datetime
+import hashlib
+import http.client
+import json
+import re
+import struct
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from fossils import __version__
+from fossils.git import ConfigError, FossilsError, VerificationError, redact_url
+
+_HTTP_TIMEOUT_SECONDS = 15.0
+_MAX_HTTP_BYTES = 65536
+_HEX64_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
+_HEX160_RE = re.compile(r"\A[0-9a-fA-F]{160}\Z")
+# Bitcoin mainnet maximum PoW target (compact bits 0x1d00ffff).
+_BITCOIN_MAX_TARGET = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
+_LOCAL_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+DEFAULT_BITCOIN_RPC_URL = "http://127.0.0.1:8332"
+DEFAULT_PUBLIC_SOURCES: tuple[str, ...] = (
+    "mempool.space",
+    "blockstream.info",
+    "mempool.emzy.de",
+    "blockcypher.com",
+)
+DEFAULT_PUBLIC_QUORUM = 3
+
+_BUILTIN_ESPLORA_BASES: dict[str, str] = {
+    "mempool.space": "https://mempool.space/api",
+    "blockstream.info": "https://blockstream.info/api",
+    "mempool.emzy.de": "https://mempool.emzy.de/api",
+}
+
+_USER_AGENT = f"fossils/{__version__}"
+
+
+@dataclass(frozen=True)
+class BlockHeader:
+    """Validated Bitcoin block header fields required to verify an OTS attestation."""
+
+    height: int
+    block_hash: str  # 64-char lowercase big-endian hex
+    merkle_root: bytes  # 32-byte little-endian raw merkle root (matches OTS leaf directly)
+    block_time: int  # Unix timestamp (seconds)
+    source: str  # Human-readable verification provenance
+
+
+class BitcoinVerifier(Protocol):
+    """Pluggable boundary for fetching and verifying authoritative Bitcoin block headers."""
+
+    def get_block_header(self, height: int) -> BlockHeader: ...
+
+
+def _compact_bits_to_target(bits: int) -> int:
+    exponent = bits >> 24
+    mantissa = bits & 0x007FFFFF
+    if mantissa == 0 or (bits & 0x00800000) or exponent > 32:
+        raise VerificationError(f"invalid Bitcoin compact PoW target bits: 0x{bits:08x}")
+    target = mantissa << (8 * (exponent - 3)) if exponent >= 3 else mantissa >> (8 * (3 - exponent))
+    if target <= 0 or target > _BITCOIN_MAX_TARGET:
+        raise VerificationError(f"Bitcoin PoW target out of mainnet bounds: 0x{bits:08x}")
+    return target
+
+
+def parse_raw_block_header(
+    height: int,
+    raw_header: bytes,
+    *,
+    expected_block_hash: str | None = None,
+    source: str,
+) -> BlockHeader:
+    """Validate an 80-byte raw Bitcoin block header (hash consistency + PoW target)."""
+    if height <= 0:
+        raise VerificationError(f"invalid Bitcoin block height: {height}")
+    if len(raw_header) != 80:
+        raise VerificationError(f"expected 80-byte Bitcoin block header, got {len(raw_header)}")
+
+    block_hash_le = hashlib.sha256(hashlib.sha256(raw_header).digest()).digest()
+    block_hash = block_hash_le[::-1].hex()
+    if expected_block_hash is not None and block_hash != expected_block_hash.lower():
+        raise VerificationError(
+            f"Bitcoin block header hash mismatch from {source}: "
+            f"expected {expected_block_hash.lower()}, computed {block_hash}"
+        )
+
+    merkle_root = raw_header[36:68]
+    block_time = int.from_bytes(raw_header[68:72], "little")
+    bits = int.from_bytes(raw_header[72:76], "little")
+    target = _compact_bits_to_target(bits)
+    if int.from_bytes(block_hash_le, "little") > target:
+        raise VerificationError(
+            f"Bitcoin block {height} header from {source} failed proof-of-work check"
+        )
+
+    return BlockHeader(
+        height=height,
+        block_hash=block_hash,
+        merkle_root=merkle_root,
+        block_time=block_time,
+        source=source,
+    )
+
+
+def _http_get_bytes(url: str, *, timeout: float = _HTTP_TIMEOUT_SECONDS) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise FossilsError(f"HTTP {resp.status} from {redact_url(url)}")
+            data = resp.read(_MAX_HTTP_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        raise FossilsError(f"HTTP {exc.code} from {redact_url(url)}") from exc
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        raise FossilsError(f"request failed for {redact_url(url)}: {exc}") from exc
+    if len(data) > _MAX_HTTP_BYTES:
+        raise VerificationError(f"response from {redact_url(url)} exceeded {_MAX_HTTP_BYTES} bytes")
+    return data
+
+
+def _fetch_esplora_header(label: str, base_url: str, height: int, timeout: float) -> BlockHeader:
+    base = base_url.rstrip("/")
+    hash_text = _http_get_bytes(f"{base}/block-height/{height}", timeout=timeout).decode(
+        "ascii", errors="strict"
+    ).strip()
+    if _HEX64_RE.fullmatch(hash_text) is None:
+        raise VerificationError(f"invalid block hash returned by {label}: {hash_text!r}")
+
+    header_hex = _http_get_bytes(f"{base}/block/{hash_text}/header", timeout=timeout).decode(
+        "ascii", errors="strict"
+    ).strip()
+    if _HEX160_RE.fullmatch(header_hex) is None:
+        raise VerificationError(f"invalid 80-byte block header hex returned by {label}")
+    return parse_raw_block_header(
+        height,
+        bytes.fromhex(header_hex),
+        expected_block_hash=hash_text,
+        source=label,
+    )
+
+
+def _fetch_blockcypher_header(height: int, timeout: float) -> BlockHeader:
+    label = "blockcypher.com"
+    url = f"https://api.blockcypher.com/v1/btc/main/blocks/{height}?txstart=1&limit=1"
+    raw = _http_get_bytes(url, timeout=timeout)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise VerificationError(f"invalid JSON from {label}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise VerificationError(f"unexpected JSON payload from {label}")
+
+    block_hash = payload.get("hash")
+    prev_block = payload.get("prev_block")
+    mrkl_root = payload.get("mrkl_root")
+    version = payload.get("ver")
+    bits = payload.get("bits")
+    nonce = payload.get("nonce")
+    time_raw = payload.get("time")
+    if (
+        not isinstance(block_hash, str)
+        or not isinstance(prev_block, str)
+        or not isinstance(mrkl_root, str)
+        or _HEX64_RE.fullmatch(block_hash) is None
+        or _HEX64_RE.fullmatch(prev_block) is None
+        or _HEX64_RE.fullmatch(mrkl_root) is None
+        or isinstance(version, bool)
+        or not isinstance(version, int)
+        or isinstance(bits, bool)
+        or not isinstance(bits, int)
+        or isinstance(nonce, bool)
+        or not isinstance(nonce, int)
+        or not isinstance(time_raw, str)
+    ):
+        raise VerificationError(f"missing or malformed block header fields from {label}")
+
+    try:
+        parsed_dt = datetime.datetime.fromisoformat(time_raw.replace("Z", "+00:00"))
+        block_time = int(parsed_dt.timestamp())
+        raw_header = (
+            struct.pack("<I", version)
+            + bytes.fromhex(prev_block)[::-1]
+            + bytes.fromhex(mrkl_root)[::-1]
+            + struct.pack("<III", block_time, bits, nonce)
+        )
+    except (ValueError, struct.error) as exc:
+        raise VerificationError(f"failed to assemble 80-byte header from {label}: {exc}") from exc
+
+    return parse_raw_block_header(
+        height,
+        raw_header,
+        expected_block_hash=block_hash,
+        source=label,
+    )
+
+
+def _validate_public_source_entry(entry: str) -> tuple[str, Callable[[int, float], BlockHeader]]:
+    cleaned = entry.strip()
+    if cleaned in _BUILTIN_ESPLORA_BASES:
+        base_url = _BUILTIN_ESPLORA_BASES[cleaned]
+        return cleaned, lambda h, t, lbl=cleaned, url=base_url: _fetch_esplora_header(lbl, url, h, t)
+    if cleaned == "blockcypher.com":
+        return cleaned, _fetch_blockcypher_header
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigError(
+            f"credentials not allowed in [ots].public_sources URL: {redact_url(cleaned)!r}"
+        )
+    if parsed.scheme == "https" and parsed.netloc:
+        label = redact_url(cleaned).rstrip("/")
+        return label, lambda h, t, lbl=label, url=cleaned: _fetch_esplora_header(lbl, url, h, t)
+    if parsed.scheme == "http" and parsed.hostname in _LOCAL_HTTP_HOSTS:
+        label = redact_url(cleaned).rstrip("/")
+        return label, lambda h, t, lbl=label, url=cleaned: _fetch_esplora_header(lbl, url, h, t)
+
+    raise ConfigError(
+        f"unsupported [ots].public_sources entry {entry!r}; use a built-in source "
+        f"({', '.join(DEFAULT_PUBLIC_SOURCES)}) or an HTTPS Esplora API base URL"
+    )
+
+
+class PublicQuorumVerifier:
+    """Verify Bitcoin block headers via concurrent independent public APIs with strict quorum."""
+
+    def __init__(
+        self,
+        sources: Sequence[str] = DEFAULT_PUBLIC_SOURCES,
+        *,
+        quorum: int = DEFAULT_PUBLIC_QUORUM,
+        timeout: float = _HTTP_TIMEOUT_SECONDS,
+    ) -> None:
+        if not sources:
+            raise ConfigError("[ots].public_sources must contain at least one verification source")
+        if quorum <= 0:
+            raise ConfigError("[ots].quorum must be a positive integer")
+        resolved: list[tuple[str, Callable[[int, float], BlockHeader]]] = []
+        seen_labels: set[str] = set()
+        for entry in sources:
+            label, fetcher = _validate_public_source_entry(entry)
+            if label in seen_labels:
+                raise ConfigError(f"duplicate [ots].public_sources entry: {label!r}")
+            seen_labels.add(label)
+            resolved.append((label, fetcher))
+        if quorum > len(resolved):
+            raise ConfigError(
+                f"[ots].quorum ({quorum}) cannot exceed configured public_sources ({len(resolved)})"
+            )
+        self._sources = tuple(resolved)
+        self._quorum = quorum
+        self._timeout = timeout
+        self._cache: dict[int, BlockHeader] = {}
+        self._lock = threading.Lock()
+
+    def get_block_header(self, height: int) -> BlockHeader:
+        if height <= 0:
+            raise VerificationError(f"invalid Bitcoin block height: {height}")
+        with self._lock:
+            cached = self._cache.get(height)
+            if cached is not None:
+                return cached
+
+        headers: list[BlockHeader] = []
+        errors: list[str] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(self._sources)) as pool:
+            future_to_label = {
+                pool.submit(fetcher, height, self._timeout): label
+                for label, fetcher in self._sources
+            }
+            for future in concurrent.futures.as_completed(future_to_label):
+                label = future_to_label[future]
+                try:
+                    headers.append(future.result())
+                except (FossilsError, UnicodeDecodeError, ValueError) as exc:
+                    errors.append(f"{label}: {exc}")
+
+        # Fail closed immediately on any disagreement between responding sources.
+        if headers:
+            canonical = (headers[0].block_hash, headers[0].merkle_root, headers[0].block_time)
+            for other in headers[1:]:
+                if (other.block_hash, other.merkle_root, other.block_time) != canonical:
+                    raise VerificationError(
+                        f"Bitcoin block {height} header disagreement across public APIs: "
+                        f"{headers[0].source} ({headers[0].block_hash[:12]}) != "
+                        f"{other.source} ({other.block_hash[:12]})"
+                    )
+
+        if len(headers) < self._quorum:
+            detail = "; ".join(errors) if errors else "no responses"
+            raise FossilsError(
+                f"Bitcoin block {height} quorum not met ({len(headers)}/{self._quorum} required "
+                f"across {len(self._sources)} public APIs): {detail}"
+            )
+
+        agreed_labels = ", ".join(sorted(h.source for h in headers))
+        result = BlockHeader(
+            height=height,
+            block_hash=headers[0].block_hash,
+            merkle_root=headers[0].merkle_root,
+            block_time=headers[0].block_time,
+            source=f"{len(headers)}/{len(self._sources)} public APIs ({agreed_labels})",
+        )
+        with self._lock:
+            self._cache[height] = result
+        return result
+
+
+class BitcoinCoreRpcVerifier:
+    """Verify Bitcoin block headers directly against a trusted local Bitcoin Core JSON-RPC node."""
+
+    def __init__(
+        self,
+        rpc_url: str = DEFAULT_BITCOIN_RPC_URL,
+        *,
+        cookie_path: Path | None = None,
+        rpc_user: str | None = None,
+        rpc_password: str | None = None,
+        timeout: float = _HTTP_TIMEOUT_SECONDS,
+    ) -> None:
+        parsed = urllib.parse.urlsplit(rpc_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ConfigError(f"invalid [ots].bitcoin_rpc_url: {redact_url(rpc_url)!r}")
+        if parsed.username is not None or parsed.password is not None:
+            raise ConfigError(
+                "do not embed credentials in [ots].bitcoin_rpc_url; "
+                "use [ots].bitcoin_rpc_cookie or FOSSILS_BITCOIN_RPC_PASSWORD"
+            )
+        self._url = rpc_url
+        self._cookie_path = cookie_path
+        self._rpc_user = rpc_user
+        self._rpc_password = rpc_password
+        self._timeout = timeout
+        self._cache: dict[int, BlockHeader] = {}
+        self._lock = threading.Lock()
+
+    def _auth_header(self) -> str:
+        if self._rpc_user is not None:
+            if not self._rpc_password:
+                raise ConfigError(
+                    "[ots].bitcoin_rpc_user is set, but FOSSILS_BITCOIN_RPC_PASSWORD is empty"
+                )
+            token = f"{self._rpc_user}:{self._rpc_password}".encode("utf-8")
+        elif self._cookie_path is not None:
+            try:
+                cookie = self._cookie_path.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise FossilsError(
+                    f"cannot read Bitcoin Core RPC cookie {self._cookie_path}: {exc}"
+                ) from exc
+            if ":" not in cookie:
+                raise ConfigError(f"invalid Bitcoin Core RPC cookie format: {self._cookie_path}")
+            token = cookie.encode("utf-8")
+        else:
+            raise ConfigError(
+                "Bitcoin Core RPC requires [ots].bitcoin_rpc_cookie or "
+                "[ots].bitcoin_rpc_user with FOSSILS_BITCOIN_RPC_PASSWORD"
+            )
+        return "Basic " + base64.b64encode(token).decode("ascii")
+
+    def _rpc_call(self, method: str, params: list[object]) -> object:
+        body = json.dumps({"jsonrpc": "1.0", "id": "fossils", "method": method, "params": params}).encode(
+            "utf-8"
+        )
+        req = urllib.request.Request(
+            self._url,
+            data=body,
+            headers={
+                "Content-Type": "text/plain",
+                "Authorization": self._auth_header(),
+                "User-Agent": _USER_AGENT,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                raw = resp.read(_MAX_HTTP_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            raise FossilsError(
+                f"Bitcoin Core RPC {method} failed (HTTP {exc.code}) at {redact_url(self._url)}"
+            ) from exc
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            raise FossilsError(
+                f"Bitcoin Core RPC {method} unreachable at {redact_url(self._url)}: {exc}"
+            ) from exc
+        if len(raw) > _MAX_HTTP_BYTES:
+            raise VerificationError(f"Bitcoin Core RPC {method} response exceeded size limit")
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise VerificationError(f"invalid JSON from Bitcoin Core RPC {method}: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise VerificationError(f"unexpected JSON response from Bitcoin Core RPC {method}")
+        if payload.get("error") is not None:
+            raise FossilsError(f"Bitcoin Core RPC {method} error: {payload['error']}")
+        return payload.get("result")
+
+    def get_block_header(self, height: int) -> BlockHeader:
+        if height <= 0:
+            raise VerificationError(f"invalid Bitcoin block height: {height}")
+        with self._lock:
+            cached = self._cache.get(height)
+            if cached is not None:
+                return cached
+
+        block_hash = self._rpc_call("getblockhash", [height])
+        if not isinstance(block_hash, str) or _HEX64_RE.fullmatch(block_hash) is None:
+            raise VerificationError(f"invalid getblockhash result from Bitcoin Core RPC: {block_hash!r}")
+        header_hex = self._rpc_call("getblockheader", [block_hash, False])
+        if not isinstance(header_hex, str) or _HEX160_RE.fullmatch(header_hex) is None:
+            raise VerificationError("invalid 80-byte getblockheader hex from Bitcoin Core RPC")
+
+        result = parse_raw_block_header(
+            height,
+            bytes.fromhex(header_hex),
+            expected_block_hash=block_hash,
+            source="local Bitcoin Core RPC",
+        )
+        with self._lock:
+            self._cache[height] = result
+        return result

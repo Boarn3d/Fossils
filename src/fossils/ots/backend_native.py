@@ -1,0 +1,306 @@
+"""Native pure-Python OpenTimestamps v1 backend (`NativeOtsBackend`)."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import http.client
+import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Sequence
+
+from fossils.git import ConfigError, FossilsError, VerificationError, redact_url
+from fossils.ots.verifier import (
+    _LOCAL_HTTP_HOSTS,
+    _USER_AGENT,
+    BitcoinVerifier,
+    PublicQuorumVerifier,
+)
+from fossils.ots.wire import (
+    MAX_OTS_BYTES,
+    OP_APPEND,
+    OP_SHA256,
+    OtsOp,
+    OtsResult,
+    PendingOtsError,
+    Timestamp,
+    parse_ots_fragment,
+    parse_ots_proof,
+    serialize_ots_proof,
+)
+
+DEFAULT_CALENDARS: tuple[str, ...] = (
+    "https://a.pool.opentimestamps.org",
+    "https://b.pool.opentimestamps.org",
+    "https://a.pool.eternitywall.com",
+    "https://ots.btc.catallaxy.com",
+)
+# Official OpenTimestamps upstream calendar domain suffixes returned by DEFAULT_CALENDARS pools.
+_DEFAULT_CALENDAR_SUFFIXES: tuple[str, ...] = (
+    ".calendar.opentimestamps.org",
+    ".calendar.eternitywall.com",
+    ".calendar.catallaxy.com",
+)
+_CALENDAR_TIMEOUT_SECONDS = 20.0
+_OTS_ACCEPT = "application/vnd.opentimestamps.v1"
+
+
+def _validate_calendar_url(
+    url: str,
+    *,
+    allow_localhost_http: bool,
+    error_cls: type[FossilsError],
+) -> str:
+    cleaned = url.strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.username is not None or parsed.password is not None:
+        raise error_cls(f"credentials not allowed in OTS calendar URL: {redact_url(cleaned)!r}")
+    if parsed.query or parsed.fragment:
+        raise error_cls(f"query/fragment not allowed in OTS calendar URL: {redact_url(cleaned)!r}")
+    if parsed.scheme == "https" and parsed.netloc:
+        return cleaned
+    if allow_localhost_http and parsed.scheme == "http" and parsed.hostname in _LOCAL_HTTP_HOSTS:
+        return cleaned
+    raise error_cls(f"OTS calendar URL must use HTTPS: {redact_url(cleaned)!r}")
+
+
+def _calendar_request(
+    calendar_url: str,
+    path: str,
+    *,
+    method: str,
+    timeout: float,
+    body: bytes | None = None,
+    allow_404: bool = False,
+) -> bytes | None:
+    """Perform a bounded HTTP request against an OTS calendar server."""
+    headers = {"Accept": _OTS_ACCEPT, "User-Agent": _USER_AGENT}
+    if body is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    req = urllib.request.Request(
+        f"{calendar_url}{path}",
+        data=body,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise FossilsError(f"calendar {redact_url(calendar_url)} returned HTTP {resp.status}")
+            data = resp.read(MAX_OTS_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        if allow_404 and exc.code == 404:
+            return None
+        raise FossilsError(f"calendar {redact_url(calendar_url)} returned HTTP {exc.code}") from exc
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        raise FossilsError(f"calendar {redact_url(calendar_url)} unreachable: {exc}") from exc
+    if not data or len(data) > MAX_OTS_BYTES:
+        raise VerificationError(f"invalid response size from calendar {redact_url(calendar_url)}")
+    return data
+
+
+class NativeOtsBackend:
+    """Built-in pure-Python OpenTimestamps v1 backend using stdlib HTTP and `BitcoinVerifier`."""
+
+    def __init__(
+        self,
+        *,
+        verifier: BitcoinVerifier | None = None,
+        calendars: Sequence[str] = DEFAULT_CALENDARS,
+        min_calendars: int | None = None,
+        timeout: float = _CALENDAR_TIMEOUT_SECONDS,
+        allow_localhost_http: bool = False,
+    ) -> None:
+        if not calendars:
+            raise ConfigError("[ots].calendars must contain at least one calendar URL")
+        validated = tuple(
+            dict.fromkeys(
+                _validate_calendar_url(
+                    c, allow_localhost_http=allow_localhost_http, error_cls=ConfigError
+                )
+                for c in calendars
+            )
+        )
+        required = min(2, len(validated)) if min_calendars is None else min_calendars
+        if required <= 0 or required > len(validated):
+            raise ConfigError(
+                f"invalid min_calendars {required} for {len(validated)} configured calendar(s)"
+            )
+        self._verifier: BitcoinVerifier = verifier if verifier is not None else PublicQuorumVerifier()
+        self._calendars = validated
+        self._calendar_set = frozenset(validated)
+        self._allow_official_suffixes = any(c in DEFAULT_CALENDARS for c in validated)
+        self._min_calendars = required
+        self._timeout = timeout
+        self._allow_localhost_http = allow_localhost_http
+
+    def _validate_whitelisted_pending_uri(self, uri: str) -> str:
+        """Validate a pending attestation URI and enforce configured calendar whitelist."""
+        cal_url = _validate_calendar_url(
+            uri,
+            allow_localhost_http=self._allow_localhost_http,
+            error_cls=VerificationError,
+        )
+        if cal_url in self._calendar_set:
+            return cal_url
+        if self._allow_official_suffixes:
+            parsed = urllib.parse.urlsplit(cal_url)
+            host = (parsed.hostname or "").lower()
+            if (
+                parsed.scheme == "https"
+                and parsed.port is None
+                and parsed.path == ""
+                and any(host.endswith(suffix) and len(host) > len(suffix) for suffix in _DEFAULT_CALENDAR_SUFFIXES)
+            ):
+                return cal_url
+        raise VerificationError(
+            f"OTS pending calendar URI {redact_url(cal_url)!r} is not in the configured calendar whitelist"
+        )
+
+    def inspect_structure(
+        self,
+        ots_bytes: bytes,
+        *,
+        expected_signed_sha256: bytes | None = None,
+    ) -> OtsResult:
+        """Offline-parse `.ots` v1 binary tree and return earliest Bitcoin attestation height."""
+        root = parse_ots_proof(ots_bytes, expected_signed_sha256=expected_signed_sha256)
+        btc_atts = root.bitcoin_attestations()
+        if not btc_atts:
+            raise PendingOtsError("OTS proof contains no complete Bitcoin block attestation")
+        return OtsResult(block_height=min(height for height, _ in btc_atts))
+
+    def stamp(self, signed_bytes: bytes) -> bytes:
+        file_digest = hashlib.sha256(signed_bytes).digest()
+        nonce = secrets.token_bytes(16)
+        op_append = OtsOp(OP_APPEND, nonce)
+        op_sha256 = OtsOp(OP_SHA256)
+        salted = op_append.apply(file_digest)
+        commitment = op_sha256.apply(salted)
+
+        commit_ts = Timestamp(msg=commitment)
+        succeeded = 0
+        errors: list[str] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(self._calendars)) as pool:
+            futures = {
+                pool.submit(
+                    _calendar_request,
+                    cal,
+                    "/digest",
+                    method="POST",
+                    timeout=self._timeout,
+                    body=commitment,
+                ): cal
+                for cal in self._calendars
+            }
+            for future in concurrent.futures.as_completed(futures):
+                cal = futures[future]
+                try:
+                    fragment_bytes = future.result()
+                    assert fragment_bytes is not None
+                    fragment_ts = parse_ots_fragment(fragment_bytes, commitment)
+                    for _, pending in fragment_ts.iter_pending_nodes():
+                        self._validate_whitelisted_pending_uri(pending.uri)
+                    commit_ts.merge(fragment_ts)
+                    succeeded += 1
+                except FossilsError as exc:
+                    errors.append(f"{redact_url(cal)}: {exc}")
+
+        if succeeded < self._min_calendars:
+            detail = "; ".join(errors) if errors else "no responses"
+            raise FossilsError(
+                f"OTS stamp failed: only {succeeded}/{self._min_calendars} required calendar(s) "
+                f"succeeded: {detail}"
+            )
+
+        salted_ts = Timestamp(msg=salted, ops={op_sha256: commit_ts})
+        root = Timestamp(msg=file_digest, ops={op_append: salted_ts})
+        serialized = serialize_ots_proof(root)
+        # Round-trip sanity check before returning receipt bytes.
+        parse_ots_proof(serialized, expected_signed_sha256=file_digest)
+        return serialized
+
+    def upgrade(self, ots_bytes: bytes) -> bytes:
+        root = parse_ots_proof(ots_bytes)
+        pending_nodes = root.iter_pending_nodes()
+        if not pending_nodes:
+            return ots_bytes
+
+        tasks: list[tuple[Timestamp, str, str]] = []
+        whitelist_errors: list[str] = []
+        for node, pending in pending_nodes:
+            try:
+                cal_url = self._validate_whitelisted_pending_uri(pending.uri)
+            except VerificationError as exc:
+                whitelist_errors.append(str(exc))
+                continue
+            tasks.append((node, cal_url, node.msg.hex()))
+
+        if not tasks:
+            raise VerificationError("; ".join(whitelist_errors))
+
+        changed = False
+        reachable = 0
+        errors: list[str] = list(whitelist_errors)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futures = {
+                pool.submit(
+                    _calendar_request,
+                    cal_url,
+                    f"/timestamp/{commit_hex}",
+                    method="GET",
+                    timeout=self._timeout,
+                    allow_404=True,
+                ): (node, cal_url)
+                for node, cal_url, commit_hex in tasks
+            }
+            for future in concurrent.futures.as_completed(futures):
+                node, cal_url = futures[future]
+                try:
+                    fragment_bytes = future.result()
+                    if fragment_bytes is None:
+                        reachable += 1
+                        continue
+                    fragment_ts = parse_ots_fragment(fragment_bytes, node.msg)
+                    if node.merge(fragment_ts):
+                        changed = True
+                    reachable += 1
+                except FossilsError as exc:
+                    errors.append(f"{redact_url(cal_url)}: {exc}")
+
+        if reachable == 0 and errors:
+            raise FossilsError(f"OTS upgrade failed across all calendars: {'; '.join(errors)}")
+        if not changed:
+            return ots_bytes
+        return serialize_ots_proof(root)
+
+    def verify_strict(self, signed_bytes: bytes, ots_bytes: bytes) -> OtsResult:
+        expected_sha = hashlib.sha256(signed_bytes).digest()
+        root = parse_ots_proof(ots_bytes, expected_signed_sha256=expected_sha)
+        btc_atts = root.bitcoin_attestations()
+        if not btc_atts:
+            raise PendingOtsError("OTS proof is still pending Bitcoin confirmation")
+
+        # Verify EVERY Bitcoin attestation branch so a proof can never smuggle a fake earlier height.
+        headers_by_height = {}
+        for height, expected_merkle_root in btc_atts:
+            header = headers_by_height.get(height)
+            if header is None:
+                header = self._verifier.get_block_header(height)
+                headers_by_height[height] = header
+            if header.merkle_root != expected_merkle_root:
+                raise VerificationError(
+                    f"OTS merkle root mismatch for Bitcoin block {height}: "
+                    f"proof computed {expected_merkle_root[::-1].hex()}, "
+                    f"block header has {header.merkle_root[::-1].hex()} ({header.source})"
+                )
+
+        earliest_height = min(headers_by_height)
+        earliest = headers_by_height[earliest_height]
+        return OtsResult(
+            block_height=earliest_height,
+            block_time=earliest.block_time,
+            verified_by=earliest.source,
+        )

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from fossils.config import Config
 from fossils.merkle import reject_git_lfs_pointers
 from fossils.git import Repo, VerificationError, WorkRepo
-from fossils.ots import OtsBackend
+from fossils.ots import OtsBackend, describe_ots_verification
 from fossils.publish import PublicAuditResult, audit_public_branch
 from fossils.records import (
     RECORDS_REF,
@@ -52,6 +52,7 @@ class FsckReport:
     remote: RemoteFsckResult | None = None
     publish: PublicAuditResult | None = None
     skipped: tuple[str, ...] = ()
+    ots_source: str = ""
 
 
 def _compare_local_tip(repo: WorkRepo, local_ref: str, remote_oid: str) -> str:
@@ -88,7 +89,7 @@ def _audit_records(
         records_oid,
         trusted_fps=trusted_fps,
         ots_backend=ots_backend,
-        ots_bin=config.ots_bin,
+        config=config,
         strict_ots=strict_ots,
     )
     return len(rmap.snapshots), sum(len(pm) for pm in rmap.proofs.values())
@@ -230,6 +231,7 @@ def run_fsck(
         remote=remote_res,
         publish=publish_res,
         skipped=tuple(skipped),
+        ots_source=describe_ots_verification(config),
     )
 
 
@@ -238,7 +240,7 @@ def format_fsck(report: FsckReport) -> str:
     ots_line = (
         "offline structure only (Bitcoin verification skipped)"
         if report.offline_ots
-        else "strict (Bitcoin node)"
+        else f"strict ({report.ots_source or 'Bitcoin verifier'})"
     )
     lines = [f"fsck ok (ots: {ots_line})"]
 

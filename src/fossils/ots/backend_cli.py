@@ -1,45 +1,25 @@
-"""OpenTimestamps Protocol boundary and official `ots` CLI backend."""
+"""External official `ots` CLI backend (`CliOtsBackend`)."""
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import subprocess
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
 
 from fossils.git import FossilsError, VerificationError
-
-MAX_OTS_BYTES = 1024 * 1024
-_OTS_TIMEOUT_SECONDS = 60
-# Fixed 33-byte OpenTimestamps v1 header + OpSHA256 file hash opcode (0x08).
-_OTS_V1_SHA256_PREFIX = (
-    b"\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94\x01\x08"
+from fossils.ots.wire import (
+    MAX_OTS_BYTES,
+    OtsResult,
+    PendingOtsError,
+    validate_ots_header,
 )
+
+_OTS_TIMEOUT_SECONDS = 60
 _INFO_SHA256_RE = re.compile(r"^File sha256 hash:\s+([0-9a-f]{64})\s*$", re.MULTILINE)
 _INFO_BTC_RE = re.compile(r"(?m)^[^\n']*verify BitcoinBlockHeaderAttestation\((\d+)\)\s*$")
 _VERIFY_BTC_RE = re.compile(r"(?m)^Success!\s+Bitcoin block (\d+) attests existence\b")
-
-
-def _validate_ots_header(ots_bytes: bytes) -> None:
-    if not ots_bytes:
-        raise VerificationError("empty OTS proof")
-    if len(ots_bytes) < len(_OTS_V1_SHA256_PREFIX) + 32 or not ots_bytes.startswith(
-        _OTS_V1_SHA256_PREFIX
-    ):
-        raise VerificationError("OTS proof must use v1 SHA-256 header")
-
-
-def validate_ots_receipt_prefix(signed_bytes: bytes, ots_bytes: bytes) -> None:
-    """Validate OTS v1 SHA-256 header and root digest against `signed_bytes` (pure offline)."""
-    _validate_ots_header(ots_bytes)
-    prefix_len = len(_OTS_V1_SHA256_PREFIX)
-    embedded_root = ots_bytes[prefix_len : prefix_len + 32]
-    if embedded_root != hashlib.sha256(signed_bytes).digest():
-        raise VerificationError("OTS root digest does not match SHA-256 of signed bytes")
 
 
 def _read_bounded_ots(path: Path) -> bytes:
@@ -49,34 +29,6 @@ def _read_bounded_ots(path: Path) -> bytes:
             f"OTS proof size {size} exceeds maximum allowed {MAX_OTS_BYTES} bytes"
         )
     return path.read_bytes()
-
-
-@dataclass(frozen=True)
-class OtsResult:
-    """Verified OpenTimestamps attestation metadata."""
-
-    block_height: int
-
-
-class PendingOtsError(VerificationError):
-    """Raised when an `.ots` receipt has no complete Bitcoin block attestation yet."""
-
-
-class OtsBackend(Protocol):
-    """Injectable OpenTimestamps client boundary."""
-
-    def stamp(self, signed_bytes: bytes) -> bytes: ...
-
-    def upgrade(self, ots_bytes: bytes) -> bytes: ...
-
-    def verify_strict(self, signed_bytes: bytes, ots_bytes: bytes) -> OtsResult: ...
-
-    def inspect_structure(
-        self,
-        ots_bytes: bytes,
-        *,
-        expected_signed_sha256: bytes | None = None,
-    ) -> OtsResult: ...
 
 
 class CliOtsBackend:
@@ -115,7 +67,7 @@ class CliOtsBackend:
         expected_signed_sha256: bytes | None = None,
     ) -> OtsResult:
         """Offline-parse `.ots` via official `ots info` and return earliest Bitcoin height."""
-        _validate_ots_header(ots_bytes)
+        validate_ots_header(ots_bytes)
 
         with tempfile.TemporaryDirectory(prefix="fossils-ots-info-") as tmpdir:
             tmp_path = Path(tmpdir)
@@ -174,7 +126,7 @@ class CliOtsBackend:
             return _read_bounded_ots(copy_path)
 
     def verify_strict(self, signed_bytes: bytes, ots_bytes: bytes) -> OtsResult:
-        _validate_ots_header(ots_bytes)
+        validate_ots_header(ots_bytes)
 
         with tempfile.TemporaryDirectory(prefix="fossils-ots-verify-") as tmpdir:
             tmp_path = Path(tmpdir)
@@ -239,4 +191,4 @@ class CliOtsBackend:
             raise VerificationError(
                 f"OTS proof contains unverified Bitcoin block attestations: {unverified_list}"
             )
-        return OtsResult(block_height=min_height)
+        return OtsResult(block_height=min_height, verified_by=f"ots CLI ({self.ots_bin})")

@@ -19,7 +19,7 @@ from fossils.git import (
     redact_url,
 )
 from fossils.merkle import DIGEST_SCHEME
-from fossils.ots import CliOtsBackend, OtsBackend
+from fossils.ots import OtsBackend, build_ots_backend
 from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
@@ -286,7 +286,7 @@ def publish_proofs(
     if records_oid is None:
         raise VerificationError("no formal records found in refs/fossils/records")
 
-    backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(config.ots_bin)
+    backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
 
     remote_head = ls_remote_head(target_url, target_branch)
     remote_fmt = detect_remote_object_format(target_url, remote_head)
@@ -387,7 +387,7 @@ def audit_public_branch(
             f"public branch {target_branch!r} not found at {redact_url(target_url)}"
         )
     remote_fmt = detect_remote_object_format(target_url, remote_head)
-    backend: OtsBackend = ots_backend if ots_backend is not None else CliOtsBackend(config.ots_bin)
+    backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
 
     with Repo.temporary(object_format=remote_fmt) as pub_repo:
         fetched_ref = f"refs/remotes/pub/{target_branch}"

@@ -109,6 +109,12 @@ def test_load_config_full_toml_and_list_order(tmp_git_repo: Path) -> None:
         '[sync]\nwork_branch = ""\n',
         '[sync]\nwork_branch = "bad..branch"\n',
         'keys = "not-a-table"\n',
+        '[ots]\nbackend = "unknown"\n',
+        '[ots]\nverify_mode = "magic"\n',
+        '[ots]\nbitcoin_rpc_url = "http://127.0.0.1:8332"\n',
+        '[ots]\nquorum = 0\n',
+        '[ots]\nquorum = 5\n',
+        '[ots]\npublic_sources = ["mempool.space"]\nquorum = 2\n',
     ],
 )
 def test_load_config_rejects_invalid_toml_unknown_keys_and_types(

@@ -486,7 +486,7 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
 
     # 5. CLI smoke tests (mutual exclusion -> exit 2, valid publish -> exit 0, alias & redaction).
     assert "remote_display" not in PublishResult.__dataclass_fields__
-    monkeypatch.setattr("fossils.publish.CliOtsBackend", lambda *_a, **_k: backend)
+    monkeypatch.setattr("fossils.publish.build_ots_backend", lambda *_a, **_k: backend)
     monkeypatch.chdir(dev)
     assert main(["publish", "--all", "HEAD", "--remote", str(pub_bare)]) == 2
     capsys.readouterr()

@@ -89,8 +89,15 @@ def test_status_missing_tools_degrade_gracefully(
     tmp_git_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Default native OTS backend reports built-in availability even without external `ots` binary.
+    native_report = collect_status(tmp_git_repo)
+    native_by_name = {t.name: t for t in native_report.tools}
+    assert native_by_name["ots"].available is True
+    assert "built-in native" in (native_by_name["ots"].version or "")
+
     write_config(
         tmp_git_repo,
+        ots_backend="cli",
         ots_bin="nonexistent-ots-binary-xyz",
         age_bin="nonexistent-age-binary-xyz",
     )

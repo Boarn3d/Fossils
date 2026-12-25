@@ -143,7 +143,7 @@ def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.Monk
     monkeypatch.setattr(subprocess, "run", _fake_run)
     backend = CliOtsBackend("/usr/local/bin/ots")
     result = backend.verify_strict(signed, valid_ots)
-    assert result == OtsResult(block_height=820000)
+    assert result == OtsResult(block_height=820000, verified_by="ots CLI (/usr/local/bin/ots)")
     assert len(calls) == 2
     verify_cmd, verify_env, verify_cwd = calls[0]
     info_cmd, _info_env, info_cwd = calls[1]

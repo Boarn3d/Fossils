@@ -1,0 +1,550 @@
+"""Unit tests for native pure-Python OTS v1 wire codec, Bitcoin verifiers, and NativeOtsBackend."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.server
+import json
+import os
+import socket
+import struct
+import threading
+from pathlib import Path
+
+import pytest
+
+from fossils.config import Config
+from fossils.git import ConfigError, FossilsError, VerificationError
+from fossils.ots import (
+    BitcoinCoreRpcVerifier,
+    BlockHeader,
+    CliOtsBackend,
+    NativeOtsBackend,
+    PendingOtsError,
+    PublicQuorumVerifier,
+    build_ots_backend,
+    parse_ots_proof,
+    parse_raw_block_header,
+    serialize_ots_proof,
+)
+from fossils.ots.wire import (
+    OP_APPEND,
+    OP_HEXLIFY,
+    OP_PREPEND,
+    OP_REVERSE,
+    OP_RIPEMD160,
+    OP_SHA1,
+    OP_SHA256,
+    OTS_V1_SHA256_PREFIX,
+    PENDING_ATTESTATION_TAG,
+    BitcoinAttestation,
+    OtsOp,
+    PendingAttestation,
+    Timestamp,
+    _encode_varbytes,
+    _ripemd160,
+)
+
+# Real Bitcoin mainnet Block #1 (2009-01-09 02:54:25 UTC) — immutable real PoW vector.
+_BLOCK1_HEIGHT = 1
+_BLOCK1_HASH = "00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048"
+_BLOCK1_PREV = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+_BLOCK1_MERKLE_BE = "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098"
+_BLOCK1_MERKLE_LE = bytes.fromhex(_BLOCK1_MERKLE_BE)[::-1]
+_BLOCK1_TIME = 1231469665
+_BLOCK1_BITS = 0x1D00FFFF
+_BLOCK1_NONCE = 2573394689
+_BLOCK1_HEADER_RAW = (
+    struct.pack("<I", 1)
+    + bytes.fromhex(_BLOCK1_PREV)[::-1]
+    + _BLOCK1_MERKLE_LE
+    + struct.pack("<III", _BLOCK1_TIME, _BLOCK1_BITS, _BLOCK1_NONCE)
+)
+
+
+class _StubVerifier:
+    def __init__(self, headers: dict[int, BlockHeader]) -> None:
+        self._headers = headers
+        self.calls: list[int] = []
+
+    def get_block_header(self, height: int) -> BlockHeader:
+        self.calls.append(height)
+        if height not in self._headers:
+            raise FossilsError(f"missing stub header for height {height}")
+        return self._headers[height]
+
+
+def test_ripemd160_official_vectors_and_all_ots_opcodes() -> None:
+    for data, expected in (
+        (b"", "9c1185a5c5e9fc54612808977ee8f548b2258d31"),
+        (b"abc", "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"),
+        (b"message digest", "5d0689ef49d2fae572b881b123a85ffa21595f36"),
+    ):
+        assert _ripemd160(data).hex() == expected
+
+    # Build a multi-op OTS v1 proof exercising every supported opcode and verify round-trip.
+    signed = b"signed-payload-for-wire-test"
+    root_msg = hashlib.sha256(signed).digest()
+    ops = [
+        OtsOp(OP_APPEND, b"\x01\x02"),
+        OtsOp(OP_PREPEND, b"\xaa\xbb"),
+        OtsOp(OP_REVERSE),
+        OtsOp(OP_HEXLIFY),
+        OtsOp(OP_SHA1),
+        OtsOp(OP_RIPEMD160),
+        OtsOp(OP_SHA256),
+    ]
+    cur = root_msg
+    msgs = [cur]
+    for op in ops:
+        cur = op.apply(cur)
+        msgs.append(cur)
+
+    node = Timestamp(msg=msgs[-1], attestations=[BitcoinAttestation(height=800000)])
+    for op, msg in zip(reversed(ops), reversed(msgs[:-1]), strict=True):
+        node = Timestamp(msg=msg, ops={op: node})
+
+    raw = serialize_ots_proof(node)
+    parsed = parse_ots_proof(raw, expected_signed_sha256=root_msg)
+    assert parsed.bitcoin_attestations() == [(800000, msgs[-1])]
+    assert serialize_ots_proof(parsed) == raw
+
+    # Malformed / truncated / unsupported opcode / trailing bytes fail closed.
+    with pytest.raises(VerificationError, match="trailing bytes"):
+        parse_ots_proof(raw + b"\x00")
+    with pytest.raises(VerificationError, match="truncated"):
+        parse_ots_proof(raw[:-2])
+    with pytest.raises(VerificationError, match="unsupported OTS opcode"):
+        parse_ots_proof(raw[:65] + b"\x67" + raw[66:])
+
+    # Duplicate op at the same node and non-standard pending URI characters must fail closed.
+    dup_node_bytes = (
+        OTS_V1_SHA256_PREFIX
+        + root_msg
+        + b"\xff"
+        + bytes([OP_SHA256])
+        + BitcoinAttestation(1).serialize()
+        + bytes([OP_SHA256])
+        + BitcoinAttestation(2).serialize()
+    )
+    with pytest.raises(VerificationError, match="duplicate OTS operation"):
+        parse_ots_proof(dup_node_bytes)
+
+    bad_uri_payload = _encode_varbytes(_encode_varbytes(b"https://example.com/?x=1"))
+    bad_uri_bytes = OTS_V1_SHA256_PREFIX + root_msg + b"\x00" + PENDING_ATTESTATION_TAG + bad_uri_payload
+    with pytest.raises(VerificationError, match="invalid character in OTS calendar URI"):
+        parse_ots_proof(bad_uri_bytes)
+
+
+def test_parse_raw_block_header_real_bitcoin_block1_and_pow_tamper() -> None:
+    header = parse_raw_block_header(
+        _BLOCK1_HEIGHT,
+        _BLOCK1_HEADER_RAW,
+        expected_block_hash=_BLOCK1_HASH,
+        source="unit-test",
+    )
+    assert header.height == 1
+    assert header.block_hash == _BLOCK1_HASH
+    assert header.merkle_root == _BLOCK1_MERKLE_LE
+    assert header.block_time == _BLOCK1_TIME
+
+    # Tampering 1 byte breaks both expected_block_hash and PoW check.
+    bad_nonce = _BLOCK1_HEADER_RAW[:-1] + bytes([_BLOCK1_HEADER_RAW[-1] ^ 0x01])
+    with pytest.raises(VerificationError, match="hash mismatch"):
+        parse_raw_block_header(1, bad_nonce, expected_block_hash=_BLOCK1_HASH, source="unit-test")
+    with pytest.raises(VerificationError, match="proof-of-work"):
+        parse_raw_block_header(1, bad_nonce, source="unit-test")
+
+
+def test_public_quorum_verifier_consensus_degradation_disagreement_and_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    header_hex = _BLOCK1_HEADER_RAW.hex().encode("ascii")
+    blockcypher_json = json.dumps(
+        {
+            "hash": _BLOCK1_HASH,
+            "ver": 1,
+            "prev_block": _BLOCK1_PREV,
+            "mrkl_root": _BLOCK1_MERKLE_BE,
+            "time": "2009-01-09T02:54:25Z",
+            "bits": _BLOCK1_BITS,
+            "nonce": _BLOCK1_NONCE,
+        }
+    ).encode("utf-8")
+
+    call_counts = {"total": 0}
+    mode = {"scenario": "all_ok"}
+
+    def _fake_http_get(url: str, *, timeout: float = 15.0) -> bytes:
+        call_counts["total"] += 1
+        scen = mode["scenario"]
+        if scen == "one_down" and "blockcypher.com" in url:
+            raise FossilsError("simulated timeout")
+        if scen == "two_down" and ("blockcypher.com" in url or "mempool.emzy.de" in url):
+            raise FossilsError("simulated timeout")
+        if scen == "disagree" and "blockstream.info" in url:
+            if url.endswith("/header"):
+                # Return a different valid PoW block (genesis header) to trigger disagreement!
+                genesis_raw = (
+                    struct.pack("<I", 1)
+                    + (b"\x00" * 32)
+                    + bytes.fromhex(
+                        "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
+                    )[::-1]
+                    + struct.pack("<III", 1231006505, 0x1D00FFFF, 2083236893)
+                )
+                return genesis_raw.hex().encode("ascii")
+            return b"000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+
+        if "blockcypher.com" in url:
+            return blockcypher_json
+        if url.endswith("/block-height/1"):
+            return _BLOCK1_HASH.encode("ascii")
+        if url.endswith(f"/block/{_BLOCK1_HASH}/header"):
+            return header_hex
+        raise AssertionError(f"unexpected URL: {url}")
+
+    monkeypatch.setattr("fossils.ots.verifier._http_get_bytes", _fake_http_get)
+
+    # 1. 4/4 healthy + cached on second call.
+    v_all = PublicQuorumVerifier()
+    hdr = v_all.get_block_header(1)
+    assert hdr.merkle_root == _BLOCK1_MERKLE_LE
+    assert hdr.source.startswith("4/4 public APIs")
+    first_calls = call_counts["total"]
+    assert v_all.get_block_header(1) == hdr
+    assert call_counts["total"] == first_calls
+
+    # 2. 1 of 4 down -> still satisfies 3/4 quorum!
+    mode["scenario"] = "one_down"
+    v_one_down = PublicQuorumVerifier()
+    hdr_3 = v_one_down.get_block_header(1)
+    assert hdr_3.source.startswith("3/4 public APIs")
+
+    # 3. 2 of 4 down -> quorum (3) not met -> fails closed!
+    mode["scenario"] = "two_down"
+    with pytest.raises(FossilsError, match="quorum not met"):
+        PublicQuorumVerifier().get_block_header(1)
+
+    # 4. Any disagreement across responding sources -> immediate VerificationError!
+    mode["scenario"] = "disagree"
+    with pytest.raises(VerificationError, match="disagreement"):
+        PublicQuorumVerifier().get_block_header(1)
+
+    # 5. Non-localhost plaintext HTTP or credential-bearing custom sources rejected; HTTPS accepted.
+    with pytest.raises(ConfigError, match="unsupported"):
+        PublicQuorumVerifier(sources=["http://evil.example/api"], quorum=1)
+    with pytest.raises(ConfigError, match="credentials not allowed"):
+        PublicQuorumVerifier(sources=["https://user:pass@custom.esplora.example/api"], quorum=1)
+    custom = PublicQuorumVerifier(sources=["https://custom.esplora.example/api"], quorum=1)
+    mode["scenario"] = "all_ok"
+    assert custom.get_block_header(1).block_hash == _BLOCK1_HASH
+
+
+def test_bitcoin_core_rpc_verifier_cookie_env_and_validation(tmp_path: Path) -> None:
+    cookie_file = tmp_path / ".cookie"
+    cookie_file.write_text("__cookie__:secret123\n", encoding="utf-8")
+    expected_auth = "Basic " + base64.b64encode(b"__cookie__:secret123").decode("ascii")
+    seen_auth: list[str] = []
+
+    class _RpcHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            seen_auth.append(self.headers.get("Authorization", ""))
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            if req["method"] == "getblockhash":
+                resp = {"result": _BLOCK1_HASH, "error": None, "id": "fossils"}
+            elif req["method"] == "getblockheader":
+                resp = {"result": _BLOCK1_HEADER_RAW.hex(), "error": None, "id": "fossils"}
+            else:
+                resp = {"result": None, "error": "unknown method", "id": "fossils"}
+            body = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RpcHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        verifier = BitcoinCoreRpcVerifier(
+            rpc_url=f"http://127.0.0.1:{port}",
+            cookie_path=cookie_file,
+        )
+        hdr = verifier.get_block_header(1)
+        assert hdr.block_hash == _BLOCK1_HASH
+        assert hdr.merkle_root == _BLOCK1_MERKLE_LE
+        assert hdr.source == "local Bitcoin Core RPC"
+        assert seen_auth == [expected_auth, expected_auth]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    with pytest.raises(ConfigError, match="do not embed credentials"):
+        BitcoinCoreRpcVerifier(rpc_url="http://user:pass@127.0.0.1:8332", cookie_path=cookie_file)
+
+
+def test_native_ots_backend_end_to_end_stamp_upgrade_verify_and_security_guards() -> None:
+    """Full stamp -> pending -> upgrade -> strict verify cycle against local HTTP calendars."""
+    state: dict[str, object] = {"confirmed": False, "commits": {}}
+
+    class _CalendarHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            assert self.path == "/digest"
+            length = int(self.headers.get("Content-Length", "0"))
+            commitment = self.rfile.read(length)
+            assert len(commitment) == 32
+            cal_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+            # Calendar appends a tag then returns PendingAttestation(cal_url).
+            op = OtsOp(OP_APPEND, b"cal-salt")
+            leaf_msg = op.apply(commitment)
+            state["commits"][leaf_msg.hex()] = leaf_msg  # type: ignore[index]
+            frag = Timestamp(
+                msg=commitment,
+                ops={op: Timestamp(msg=leaf_msg, attestations=[PendingAttestation(cal_url)])},
+            ).serialize()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(frag)))
+            self.end_headers()
+            self.wfile.write(frag)
+
+        def do_GET(self) -> None:
+            assert self.path.startswith("/timestamp/")
+            commit_hex = self.path.split("/timestamp/", 1)[1]
+            if not state["confirmed"] or commit_hex not in state["commits"]:  # type: ignore[operator]
+                self.send_response(404)
+                self.end_headers()
+                return
+            leaf_msg: bytes = state["commits"][commit_hex]  # type: ignore[index]
+            # Produce an upgrade path whose leaf message equals our stub block's merkle_root.
+            op_final = OtsOp(OP_SHA256)
+            expected_root = op_final.apply(leaf_msg)
+            state["expected_root"] = expected_root
+            frag = Timestamp(
+                msg=leaf_msg,
+                ops={op_final: Timestamp(msg=expected_root, attestations=[BitcoinAttestation(1)])},
+            ).serialize()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(frag)))
+            self.end_headers()
+            self.wfile.write(frag)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    srv1 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CalendarHandler)
+    srv2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CalendarHandler)
+    t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+    t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+    try:
+        cals = [
+            f"http://127.0.0.1:{srv1.server_address[1]}",
+            f"http://127.0.0.1:{srv2.server_address[1]}",
+        ]
+        signed_bytes = b"digest.merkle-v1||work.sig"
+        stub_headers: dict[int, BlockHeader] = {}
+        verifier = _StubVerifier(stub_headers)
+        backend = NativeOtsBackend(
+            verifier=verifier,
+            calendars=cals,
+            allow_localhost_http=True,
+        )
+
+        # 1. Stamp produces valid pending .ots receipt.
+        pending_ots = backend.stamp(signed_bytes)
+        with pytest.raises(PendingOtsError):
+            backend.inspect_structure(pending_ots)
+        assert backend.upgrade(pending_ots) == pending_ots
+
+        # 2. Confirm on calendars -> upgrade attaches BitcoinAttestation(1) -> verify_strict succeeds.
+        state["confirmed"] = True
+        upgraded_ots = backend.upgrade(pending_ots)
+        assert upgraded_ots != pending_ots
+        assert backend.inspect_structure(upgraded_ots).block_height == 1
+
+        stub_headers[1] = BlockHeader(
+            height=1,
+            block_hash=_BLOCK1_HASH,
+            merkle_root=state["expected_root"],  # type: ignore[arg-type]
+            block_time=_BLOCK1_TIME,
+            source="stub verifier",
+        )
+        res = backend.verify_strict(signed_bytes, upgraded_ots)
+        assert res.block_height == 1
+        assert res.block_time == _BLOCK1_TIME
+        assert res.verified_by == "stub verifier"
+
+        # 3. Smuggling a bogus earlier/other Bitcoin attestation fails strict verification!
+        parsed = parse_ots_proof(upgraded_ots)
+        parsed.attestations.append(BitcoinAttestation(height=2))
+        stub_headers[2] = BlockHeader(
+            height=2,
+            block_hash="0" * 64,
+            merkle_root=b"\x99" * 32,
+            block_time=_BLOCK1_TIME + 600,
+            source="stub verifier",
+        )
+        with pytest.raises(VerificationError, match="merkle root mismatch"):
+            backend.verify_strict(signed_bytes, serialize_ots_proof(parsed))
+
+        # 4. SSRF guard: production NativeOtsBackend (allow_localhost_http=False) rejects http:// pending URI.
+        strict_backend = NativeOtsBackend(verifier=verifier)
+        with pytest.raises(VerificationError, match="must use HTTPS"):
+            strict_backend.upgrade(pending_ots)
+    finally:
+        srv1.shutdown()
+        srv2.shutdown()
+        srv1.server_close()
+        srv2.server_close()
+
+
+def test_build_ots_backend_selects_native_cli_and_rpc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert isinstance(build_ots_backend(), NativeOtsBackend)
+    assert isinstance(build_ots_backend(Config(ots_backend="cli")), CliOtsBackend)
+
+    cookie = tmp_path / ".cookie"
+    cookie.write_text("u:p\n", encoding="utf-8")
+    rpc_cfg = Config(
+        ots_backend="native",
+        ots_verify_mode="bitcoin_rpc",
+        bitcoin_rpc_url="http://127.0.0.1:8332",
+        bitcoin_rpc_cookie=str(cookie),
+    )
+    rpc_backend = build_ots_backend(rpc_cfg)
+    assert isinstance(rpc_backend, NativeOtsBackend)
+    assert isinstance(rpc_backend._verifier, BitcoinCoreRpcVerifier)
+
+    monkeypatch.setenv("FOSSILS_BITCOIN_RPC_PASSWORD", "envpass")
+    env_cfg = Config(
+        ots_backend="native",
+        ots_verify_mode="bitcoin_rpc",
+        bitcoin_rpc_user="alice",
+    )
+    env_backend = build_ots_backend(env_cfg)
+    assert isinstance(env_backend, NativeOtsBackend)
+    assert isinstance(env_backend._verifier, BitcoinCoreRpcVerifier)
+
+    # Default bitcoin_rpc mode with neither cookie nor user configured uses ~/.bitcoin/.cookie.
+    default_rpc_backend = build_ots_backend(Config(ots_verify_mode="bitcoin_rpc"))
+    assert isinstance(default_rpc_backend, NativeOtsBackend)
+    assert isinstance(default_rpc_backend._verifier, BitcoinCoreRpcVerifier)
+    assert default_rpc_backend._verifier._cookie_path == Path.home() / ".bitcoin" / ".cookie"
+
+
+def test_truncated_chunked_http_response_becomes_clean_fossils_error() -> None:
+    """A truncated chunked HTTP response (`IncompleteRead`) must raise FossilsError, not crash."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(4)
+    port = sock.getsockname()[1]
+
+    def _serve_once() -> None:
+        conn, _ = sock.accept()
+        with conn:
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\nabc")
+
+    thread = threading.Thread(target=_serve_once, daemon=True)
+    thread.start()
+    try:
+        verifier = PublicQuorumVerifier(sources=[f"http://127.0.0.1:{port}"], quorum=1, timeout=5.0)
+        with pytest.raises(FossilsError, match="quorum not met"):
+            verifier.get_block_header(1)
+    finally:
+        thread.join(timeout=5)
+        sock.close()
+
+
+def test_upgrade_enforces_calendar_whitelist_and_survives_single_corrupt_calendar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`upgrade` blocks non-whitelisted HTTPS URIs without network I/O and tolerates 1 corrupt calendar."""
+    signed = b"whitelist-and-fault-isolation"
+    root_msg = hashlib.sha256(signed).digest()
+
+    # 1. Non-whitelisted HTTPS URI must fail with VerificationError and zero HTTP calls.
+    called: list[str] = []
+    monkeypatch.setattr(
+        "fossils.ots.backend_native._calendar_request",
+        lambda url, *_a, **_k: called.append(url),
+    )
+    evil_ots = serialize_ots_proof(
+        Timestamp(msg=root_msg, attestations=[PendingAttestation("https://attacker.example")])
+    )
+    default_backend = NativeOtsBackend()
+    with pytest.raises(VerificationError, match="not in the configured calendar whitelist"):
+        default_backend.upgrade(evil_ots)
+    assert called == []
+
+    # Official pool config allows upstream *.calendar.opentimestamps.org; private config rejects it.
+    assert (
+        default_backend._validate_whitelisted_pending_uri(
+            "https://alice.btc.calendar.opentimestamps.org"
+        )
+        == "https://alice.btc.calendar.opentimestamps.org"
+    )
+    private_backend = NativeOtsBackend(calendars=["https://cal.internal.example"])
+    with pytest.raises(VerificationError, match="not in the configured calendar whitelist"):
+        private_backend._validate_whitelisted_pending_uri(
+            "https://alice.btc.calendar.opentimestamps.org"
+        )
+
+    # 2. One calendar returning garbage HTTP 200 bytes must not block upgrade from a healthy calendar.
+    op_a = OtsOp(OP_APPEND, b"a")
+    op_b = OtsOp(OP_APPEND, b"b")
+    msg_a = op_a.apply(root_msg)
+    msg_b = op_b.apply(root_msg)
+    multi_pending = serialize_ots_proof(
+        Timestamp(
+            msg=root_msg,
+            ops={
+                op_a: Timestamp(
+                    msg=msg_a,
+                    attestations=[PendingAttestation("https://alice.btc.calendar.opentimestamps.org")],
+                ),
+                op_b: Timestamp(
+                    msg=msg_b,
+                    attestations=[PendingAttestation("https://bob.btc.calendar.opentimestamps.org")],
+                ),
+            },
+        )
+    )
+    op_final = OtsOp(OP_SHA256)
+    good_frag = Timestamp(
+        msg=msg_b,
+        ops={op_final: Timestamp(msg=op_final.apply(msg_b), attestations=[BitcoinAttestation(1)])},
+    ).serialize()
+
+    def _mock_cal_req(cal_url: str, *_a: object, **_k: object) -> bytes | None:
+        if "alice" in cal_url:
+            return b"\x67garbage-invalid-ots-fragment"
+        return good_frag
+
+    monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_cal_req)
+    upgraded = default_backend.upgrade(multi_pending)
+    assert default_backend.inspect_structure(upgraded).block_height == 1
+
+
+@pytest.mark.live_ots
+@pytest.mark.skipif(
+    not os.environ.get("FOSSILS_LIVE_OTS"),
+    reason="set FOSSILS_LIVE_OTS=1 to run live network Bitcoin API tests",
+)
+def test_live_public_quorum_verifier_real_bitcoin_block_800000() -> None:
+    """Live network check: verify real Bitcoin mainnet block 800000 across public APIs."""
+    verifier = PublicQuorumVerifier()
+    hdr = verifier.get_block_header(800000)
+    assert hdr.block_hash == "00000000000000000002a7c4c1e48d76c5a37902165a270156b7a8d72728a054"
+    assert hdr.merkle_root[::-1].hex() == "91f01a00530c8c83617190048ea8b0814d506cf24dfdbcf8893f8f0cab7f0855"
+    assert hdr.block_time == 1690168629

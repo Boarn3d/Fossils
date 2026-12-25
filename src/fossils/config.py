@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fossils.git import ConfigError, Repo, WorkRepo
+from fossils.ots.verifier import DEFAULT_PUBLIC_QUORUM, DEFAULT_PUBLIC_SOURCES
 
 # Single schema mapping: section -> tuple of (Config attr, TOML key, field kind).
 _SCHEMA: dict[str, tuple[tuple[str, str, str], ...]] = {
@@ -27,6 +28,16 @@ _SCHEMA: dict[str, tuple[tuple[str, str, str], ...]] = {
     "publish": (
         ("publish_remote", "remote", "str"),
         ("publish_branch", "branch", "branch"),
+    ),
+    "ots": (
+        ("ots_backend", "backend", "str"),
+        ("ots_verify_mode", "verify_mode", "str"),
+        ("ots_quorum", "quorum", "pos_int"),
+        ("ots_calendars", "calendars", "str_list"),
+        ("ots_public_sources", "public_sources", "str_list"),
+        ("bitcoin_rpc_url", "bitcoin_rpc_url", "str"),
+        ("bitcoin_rpc_cookie", "bitcoin_rpc_cookie", "str"),
+        ("bitcoin_rpc_user", "bitcoin_rpc_user", "str"),
     ),
     "tools": (
         ("ots_bin", "ots_bin", "str"),
@@ -104,6 +115,14 @@ class Config:
     chunk_size_mib: int = 32
     publish_remote: str | None = None
     publish_branch: str | None = None
+    ots_backend: str = "native"
+    ots_verify_mode: str = "public_quorum"
+    ots_quorum: int = DEFAULT_PUBLIC_QUORUM
+    ots_calendars: tuple[str, ...] = ()
+    ots_public_sources: tuple[str, ...] = ()
+    bitcoin_rpc_url: str | None = None
+    bitcoin_rpc_cookie: str | None = None
+    bitcoin_rpc_user: str | None = None
     ots_bin: str = "ots"
     age_bin: str = "age"
 
@@ -157,7 +176,31 @@ class Config:
             for attr, key, kind in fields:
                 if key in raw_sec:
                     parsed[attr] = _validate_field(section, key, kind, raw_sec[key], validate_branch)
-        return cls(**parsed)  # type: ignore[arg-type]
+        cfg = cls(**parsed)  # type: ignore[arg-type]
+        if cfg.ots_backend not in ("native", "cli"):
+            raise ConfigError(
+                f"[ots].backend must be 'native' or 'cli', got {cfg.ots_backend!r}"
+            )
+        if cfg.ots_verify_mode not in ("public_quorum", "bitcoin_rpc"):
+            raise ConfigError(
+                f"[ots].verify_mode must be 'public_quorum' or 'bitcoin_rpc', "
+                f"got {cfg.ots_verify_mode!r}"
+            )
+        if cfg.ots_verify_mode != "bitcoin_rpc" and (
+            cfg.bitcoin_rpc_url is not None
+            or cfg.bitcoin_rpc_cookie is not None
+            or cfg.bitcoin_rpc_user is not None
+        ):
+            raise ConfigError(
+                "[ots].bitcoin_rpc_* settings require [ots].verify_mode = \"bitcoin_rpc\""
+            )
+        if cfg.ots_backend == "native" and cfg.ots_verify_mode == "public_quorum":
+            source_count = len(cfg.ots_public_sources or DEFAULT_PUBLIC_SOURCES)
+            if cfg.ots_quorum > source_count:
+                raise ConfigError(
+                    f"[ots].quorum ({cfg.ots_quorum}) exceeds configured public sources ({source_count})"
+                )
+        return cfg
 
     def to_toml(self) -> str:
         """Serialize this Config directly to standard TOML (pure data, no comments)."""
@@ -198,7 +241,7 @@ _HEADER_COMMENT = """\
 """
 
 _BEFORE_SECTION: dict[str, str] = {
-    "[tools]": (
+    "[ots]": (
         "# [publish]\n"
         "# Optional: default target for `fossils publish` (otherwise pass --remote and --branch).\n"
         '# remote = "<remote-name-or-url>"\n'
@@ -215,6 +258,12 @@ _AFTER_SECTION: dict[str, str] = {
     "[sync]": (
         "# Required for `fossils epush` and `fossils epull`.\n"
         "# Comment out or delete the empty lines below if you do not use encrypted sync."
+    ),
+    "[ots]": (
+        "# Built-in pure-Python OTS v1 backend (default: 3-of-4 independent public Bitcoin APIs).\n"
+        '# Optional: set verify_mode = "bitcoin_rpc" with bitcoin_rpc_url / bitcoin_rpc_cookie\n'
+        "# (or bitcoin_rpc_user + FOSSILS_BITCOIN_RPC_PASSWORD env var) for local Bitcoin Core.\n"
+        '# Optional: public_sources = ["mempool.space", "blockstream.info", "mempool.emzy.de", "blockcypher.com"]'
     ),
     "[tools]": "# Executable names or paths (resolved via PATH by default).",
 }

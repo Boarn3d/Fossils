@@ -191,12 +191,13 @@ def admit_proof_for_test(
     ots_backend: OtsBackend,
 ) -> tuple[str, str, int]:
     """Test helper that verifies and commits a proof directly into `refs/fossils/records`."""
-    m_hex, proof_id, block_height = verify_proof_materials(
+    m_hex, proof_id, ots_res = verify_proof_materials(
         materials,
         trusted_fps=trusted_fps,
         ots_backend=ots_backend,
         strict_ots=True,
     )
+    block_height = ots_res.block_height
     commit_admitted_proof(
         repo,
         commit_oid=commit_oid,
@@ -304,6 +305,7 @@ def write_config(
     chunk_size_mib: int | None = None,
     publish_remote: str | Path | None = None,
     publish_branch: str | None = None,
+    ots_backend: str = "native",
     ots_bin: str = "ots",
     age_bin: str = "age",
 ) -> Path:
@@ -319,6 +321,7 @@ def write_config(
         chunk_size_mib=32 if chunk_size_mib is None else chunk_size_mib,
         publish_remote=str(publish_remote) if publish_remote is not None else None,
         publish_branch=publish_branch,
+        ots_backend=ots_backend,
         ots_bin=ots_bin,
         age_bin=age_bin,
     )

@@ -97,7 +97,7 @@ def test_fsck_full_drill_local_remote_publish_offline_and_strict_ots(
     assert not cache_dir.exists()
 
     rendered = format_fsck(report)
-    assert "strict (Bitcoin node)" in rendered
+    assert "strict (public API quorum (3/4 sources))" in rendered
     assert "zero-leakage layout" in rendered
     assert rendered.count("latest_work=") == 2
 

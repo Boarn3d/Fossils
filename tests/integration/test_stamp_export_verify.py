@@ -268,9 +268,9 @@ def test_cli_stamp_export_verify_and_arg_validation(
     _git(tmp_git_repo, "commit", "-m", "v1")
 
     backend = FakeOtsBackend(block_height=840000, confirmed=False)
-    monkeypatch.setattr("fossils.stamp.CliOtsBackend", lambda *_a, **_k: backend)
-    monkeypatch.setattr("fossils.export.CliOtsBackend", lambda *_a, **_k: backend)
-    monkeypatch.setattr("fossils.cli.CliOtsBackend", lambda *_a, **_k: backend)
+    monkeypatch.setattr("fossils.stamp.build_ots_backend", lambda *_a, **_k: backend)
+    monkeypatch.setattr("fossils.export.build_ots_backend", lambda *_a, **_k: backend)
+    monkeypatch.setattr("fossils.cli.build_ots_backend", lambda *_a, **_k: backend)
 
     monkeypatch.chdir(tmp_git_repo)
 
@@ -359,7 +359,9 @@ def test_cli_stamp_update_rejects_oversized_ots_upgrade_from_shim(
     )
     shim.chmod(0o755)
 
-    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, ots_bin=str(shim))
+    write_config(
+        tmp_git_repo, signing_key=ssh_ed25519_key, ots_backend="cli", ots_bin=str(shim)
+    )
     (tmp_git_repo / "work.txt").write_bytes(b"hello\n")
     _git(tmp_git_repo, "add", "work.txt")
     _git(tmp_git_repo, "commit", "-m", "v1")
@@ -466,7 +468,7 @@ def test_selective_disclosure_repo_and_standalone_dir_and_verify_md(
     outside = tmp_path / "no_git_here"
     outside.mkdir()
     monkeypatch.chdir(outside)
-    monkeypatch.setattr("fossils.cli.CliOtsBackend", lambda *_a, **_k: backend)
+    monkeypatch.setattr("fossils.cli.build_ots_backend", lambda *_a, **_k: backend)
 
     single_dir = tmp_path / "standalone_single"
     rc_exp = main(
@@ -698,7 +700,7 @@ def test_cli_verify_require_signer_enforces_expected_fingerprint(
     export_proof(repo, cfg, version="HEAD", dest=exported, ots_backend=backend)
     author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
 
-    monkeypatch.setattr("fossils.cli.CliOtsBackend", lambda _bin="ots": backend)
+    monkeypatch.setattr("fossils.cli.build_ots_backend", lambda _cfg=None: backend)
     monkeypatch.chdir(tmp_path)
 
     # Matching fingerprint succeeds (exit 0); mismatched fails closed (exit 3); empty fails config (exit 2).

@@ -10,6 +10,7 @@ from pathlib import Path
 from fossils import __version__
 from fossils.config import Config
 from fossils.git import ConfigError, FossilsError, Repo, redact_url
+from fossils.ots import describe_ots_verification
 from fossils.records import RECORDS_REF
 from fossils.signing import derive_public_key, public_key_fingerprint, resolve_signing_key_path
 from fossils.stamp import list_pending_ids
@@ -94,12 +95,22 @@ def _probe_tool(name: str, binary: str, version_args: tuple[str, ...]) -> ToolSt
     return ToolStatus(name=name, available=True, version=line or "ok")
 
 
-def _probe_tools(*, age_bin: str = "age", ots_bin: str = "ots") -> tuple[ToolStatus, ...]:
+def _probe_tools(config: Config | None = None) -> tuple[ToolStatus, ...]:
+    age_bin = config.age_bin if config is not None else "age"
+    ots_status = (
+        _probe_tool("ots", config.ots_bin, ("--version",))
+        if config is not None and config.ots_backend == "cli"
+        else ToolStatus(
+            name="ots",
+            available=True,
+            version=f"built-in native ({describe_ots_verification(config)})",
+        )
+    )
     return (
         _probe_tool("git", "git", ("--version",)),
         _probe_tool("ssh-keygen", "ssh-keygen", ("-V",)),
         _probe_tool("age", age_bin, ("--version",)),
-        _probe_tool("ots", ots_bin, ("--version",)),
+        ots_status,
     )
 
 
@@ -149,7 +160,7 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
 
     cfg_path = Config.path_for(repo)
     config = Config.from_repo(repo)
-    tools = _probe_tools(age_bin=config.age_bin, ots_bin=config.ots_bin)
+    tools = _probe_tools(config)
     ssh_ok = any(t.name == "ssh-keygen" and t.available for t in tools)
 
     signing_key_exists = False
