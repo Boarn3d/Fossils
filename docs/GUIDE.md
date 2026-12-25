@@ -291,6 +291,6 @@ fossils fsck --remote        # disaster-recovery drill: downloads & decrypts rem
 ### Common situations
 
 - **`epush` refuses delta after changing `age` keys**: Run `fossils epush --full` to re-encrypt `base.age` for the updated recipient set.
-- **`epull --strict` fails with exit `4` on a dirty worktree**: Commit or stash local changes first. `--strict` is atomic and leaves your work branch, worktree, and `refs/fossils/records` untouched on any failure.
+- **`epull --strict` fails with exit `4` on a dirty worktree**: Commit or stash local changes first. `--strict` leaves your work branch, worktree, and `refs/fossils/records` untouched on any verification failure or worktree conflict (and if an external Git lock blocks `refs/fossils/records` after verification passes, the error states the exact partial status so re-running `fossils epull --strict` completes safely).
 - **`epull` without `--strict` reports `records: deferred`**: Your work branch is still recovered; inspect why records verification failed (for example, add a missing device fingerprint to `[keys].trusted_fingerprints` or retry when Bitcoin verification is reachable) and re-run `fossils epull --strict`.
 - **`Git LFS pointer detected`**: Fossils intentionally rejects Git LFS pointers so encrypted backups and snapshots stay self-contained. Commit the actual files as regular Git blobs instead.

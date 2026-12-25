@@ -389,6 +389,85 @@ def test_epull_fast_forward_resists_host_git_merge_config_and_verifies_head(
     assert epush(rb, Config.from_repo(rb)).mode == "delta"
 
 
+@pytest.mark.parametrize("initial_state", ["unborn", "behind"])
+def test_epull_strict_e19_records_lock_reports_partial_state_and_recovers_on_retry(
+    initial_state: str,
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    """E19: strict epull hitting a local RECORDS_REF lock reports partial state clearly and retries cleanly."""
+    _, identity = age_keypair
+    backend = FakeOtsBackend()
+    fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+
+    dev_a = init_repo(tmp_path / "a")
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    c1 = commit_file(dev_a, "doc.md", b"v1\n", "v1")
+    admit_commit_for_test(dev_a, c1, ssh_ed25519_key, backend, block_height=886001)
+    ra = Repo.open(dev_a)
+    epush(ra, Config.from_repo(ra))
+
+    dev_b = init_repo(tmp_path / "b")
+    write_config(
+        dev_b,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        trusted_fingerprints=[fp],
+    )
+    rb = Repo.open(dev_b)
+
+    if initial_state == "behind":
+        r_init = epull(rb, Config.from_repo(rb), strict=True, ots_backend=backend)
+        assert r_init.work_status == "checked_out"
+        assert r_init.records_status == "initialized"
+        prev_records = rb.resolve_ref(RECORDS_REF)
+        target_commit = commit_file(dev_a, "doc.md", b"v2\n", "v2")
+        admit_commit_for_test(dev_a, target_commit, ssh_ed25519_key, backend, block_height=886002)
+        epush(ra, Config.from_repo(ra))
+        expected_work_status = "fast_forwarded"
+        expected_records_retry = "fast_forwarded"
+    else:
+        prev_records = None
+        target_commit = c1
+        expected_work_status = "checked_out"
+        expected_records_retry = "initialized"
+
+    # Simulate an external Git writer holding refs/fossils/records.lock
+    lock_file = rb.common_dir / "refs" / "fossils" / "records.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_bytes(b"")
+
+    with pytest.raises(ConflictError) as exc_info:
+        epull(rb, Config.from_repo(rb), strict=True, ots_backend=backend)
+    assert exc_info.value.exit_code == 4
+    msg = str(exc_info.value)
+    assert RECORDS_REF in msg
+    assert f"was updated ({expected_work_status})" in msg
+    assert "re-run `fossils epull --strict`" in msg
+    assert rb.resolve_commit("refs/heads/main") == target_commit
+    assert rb.resolve_ref(RECORDS_REF) == prev_records
+    assert rb.resolve_ref(REMOTE_RECORDS_REF) == ra.resolve_ref(RECORDS_REF)
+
+    # Releasing the lock and retrying completes RECORDS_REF cleanly and idempotently.
+    lock_file.unlink()
+    r_retry = epull(rb, Config.from_repo(rb), strict=True, ots_backend=backend)
+    assert r_retry.work_status == "synced"
+    assert r_retry.records_status == expected_records_retry
+    assert rb.resolve_commit("refs/heads/main") == target_commit
+    assert rb.resolve_ref(RECORDS_REF) == ra.resolve_ref(RECORDS_REF)
+
+
 def test_epull_dirty_check_resists_host_show_untracked_files_no(
     tmp_path: Path,
     bare_git_repo: Path,

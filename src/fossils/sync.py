@@ -970,13 +970,27 @@ def _epull_locked(
                 repo, work_branch, cur_remote_work, strict=True
             )
 
-        records_status, untrusted_fps, deferred_reason = sync_pulled_records(
-            repo,
-            config,
-            cur_remote_records,
-            ots_backend=ots_backend,  # type: ignore[arg-type]
-            before_apply=_strict_apply_work,
-        )
+        try:
+            records_status, untrusted_fps, deferred_reason = sync_pulled_records(
+                repo,
+                config,
+                cur_remote_records,
+                ots_backend=ots_backend,  # type: ignore[arg-type]
+                before_apply=_strict_apply_work,
+            )
+        except ConflictError as exc:
+            if strict_work_status is not None:
+                work_desc = (
+                    f"was updated ({strict_work_status})"
+                    if strict_work_status in ("checked_out", "fast_forwarded")
+                    else f"remained {strict_work_status}"
+                )
+                raise ConflictError(
+                    f"strict epull did not finish updating {RECORDS_REF} due to a concurrent "
+                    f"ref conflict/lock ({exc}); work branch {work_branch!r} {work_desc} — "
+                    "re-run `fossils epull --strict` to safely complete"
+                ) from exc
+            raise
         if records_status == "untrusted_pending":
             fps = ", ".join(untrusted_fps)
             raise VerificationError(
