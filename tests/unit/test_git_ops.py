@@ -484,3 +484,29 @@ def test_list_small_blobs_handles_carriage_return_utf8_filename(tmp_git_repo: Pa
     with pytest.raises(VerificationError) as exc_info:
         reject_git_lfs_pointers(repo, ["HEAD"])
     assert exc_info.value.exit_code == 3
+
+
+def test_ls_remote_head_ignores_unrelated_non_utf8_refs(
+    tmp_git_repo: Path,
+    bare_git_repo: Path,
+) -> None:
+    """`ls_remote_head` must ignore non-UTF-8 suffix-matching refs and resolve exact UTF-8 heads."""
+    c_main = commit_file(tmp_git_repo, "a.txt", b"main", "main commit")
+    c_other = commit_file(tmp_git_repo, "b.txt", b"other", "other commit")
+    git(tmp_git_repo, "push", str(bare_git_repo), f"{c_main}:refs/heads/main")
+    git(tmp_git_repo, "push", str(bare_git_repo), f"{c_other}:refs/heads/café")
+
+    # Add a non-UTF-8 ref that matches the `refs/heads/main` suffix and sorts before it.
+    subprocess.run(
+        [b"git", b"update-ref", b"refs/heads/a\xff/refs/heads/main", c_other.encode("ascii")],
+        cwd=bare_git_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    assert ls_remote_head(str(bare_git_repo), "main") == c_main
+    assert ls_remote_head(str(bare_git_repo), "café") == c_other
+
+    # When `refs/heads/main` is absent, the non-UTF-8 suffix-matching ref must still yield None.
+    git(bare_git_repo, "update-ref", "-d", "refs/heads/main")
+    assert ls_remote_head(str(bare_git_repo), "main") is None
