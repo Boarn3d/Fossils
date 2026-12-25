@@ -290,6 +290,59 @@ def decode_hex64(raw_name: bytes, context: str) -> str:
     return name
 
 
+def _collect_proof_dir_entry(
+    entry: TreeEntry,
+    rel_parts: list[bytes],
+    m_hex: str,
+    pid_trees: dict[str, str],
+    blob_oids: dict[str, dict[bytes, str]],
+) -> None:
+    """Validate and record one `<proof-id>` or `<proof-id>/<file>` entry under `proofs/<scheme>/<M>/`."""
+    depth = len(rel_parts)
+    if depth == 1:
+        if entry.mode != "040000" or entry.obj_type != "tree":
+            raise VerificationError(
+                f"expected proof directory under proofs/{DIGEST_SCHEME}/{m_hex}/: {entry.path!r}"
+            )
+        pid = decode_hex64(rel_parts[0], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
+        pid_trees[pid] = entry.oid
+        blob_oids[pid] = {}
+    elif depth == 2:
+        if (
+            entry.mode != "100644"
+            or entry.obj_type != "blob"
+            or rel_parts[1] not in _PROOF_FILENAMES_BYTES
+        ):
+            raise VerificationError(
+                f"invalid entry in proof directory ({entry.mode} {entry.obj_type}): "
+                f"{entry.path!r}"
+            )
+        pid = decode_hex64(rel_parts[0], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
+        blob_oids.setdefault(pid, {})[rel_parts[1]] = entry.oid
+    else:
+        raise VerificationError(
+            f"unexpected nested entry under proofs/{DIGEST_SCHEME}/{m_hex}/: {entry.path!r}"
+        )
+
+
+def _require_complete_m_proofs(
+    m_hex: str,
+    pid_trees: dict[str, str],
+    blob_oids: dict[str, dict[bytes, str]],
+) -> None:
+    """Enforce that `proofs/<scheme>/<M>/` has >= 1 proof and every proof has exact 4 files."""
+    if not pid_trees:
+        raise VerificationError(
+            f"proofs/{DIGEST_SCHEME}/{m_hex}/ must contain at least one proof"
+        )
+    for pid in pid_trees:
+        if set(blob_oids.get(pid, {})) != _PROOF_FILENAMES_BYTES:
+            raise VerificationError(
+                f"proof directory proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/ "
+                "must contain exact 4 proof files"
+            )
+
+
 def _scan_proofs_subtree(
     repo: Repo,
     proofs_tree_oid: str,
@@ -298,7 +351,7 @@ def _scan_proofs_subtree(
     entries = repo.ls_tree_recursive_with_trees(proofs_tree_oid)
     seen_scheme = False
     proofs: dict[str, dict[str, str]] = {}
-    blob_oids: dict[tuple[str, str], dict[bytes, str]] = {}
+    blobs_by_m: dict[str, dict[str, dict[bytes, str]]] = {}
 
     for entry in entries:
         parts = entry.path.split(b"/")
@@ -316,45 +369,26 @@ def _scan_proofs_subtree(
                 )
             m_hex = decode_hex64(parts[1], f"proofs/{DIGEST_SCHEME}/")
             proofs.setdefault(m_hex, {})
-        elif depth == 3:
-            if parts[0] != _SCHEME_BYTES or entry.mode != "040000" or entry.obj_type != "tree":
-                raise VerificationError(
-                    f"expected proof directory under proofs/{DIGEST_SCHEME}/: {entry.path!r}"
-                )
-            m_hex = decode_hex64(parts[1], f"proofs/{DIGEST_SCHEME}/")
-            pid = decode_hex64(parts[2], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
-            proofs.setdefault(m_hex, {})[pid] = entry.oid
-            blob_oids[(m_hex, pid)] = {}
-        elif depth == 4:
-            if (
-                parts[0] != _SCHEME_BYTES
-                or entry.mode != "100644"
-                or entry.obj_type != "blob"
-                or parts[3] not in _PROOF_FILENAMES_BYTES
-            ):
-                raise VerificationError(
-                    f"invalid entry in proof directory ({entry.mode} {entry.obj_type}): "
-                    f"{entry.path!r}"
-                )
-            m_hex = decode_hex64(parts[1], f"proofs/{DIGEST_SCHEME}/")
-            pid = decode_hex64(parts[2], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
-            blob_oids.setdefault((m_hex, pid), {})[parts[3]] = entry.oid
         else:
-            raise VerificationError(f"unexpected nested entry under proofs/: {entry.path!r}")
+            if parts[0] != _SCHEME_BYTES:
+                raise VerificationError(f"unexpected nested entry under proofs/: {entry.path!r}")
+            m_hex = decode_hex64(parts[1], f"proofs/{DIGEST_SCHEME}/")
+            _collect_proof_dir_entry(
+                entry,
+                parts[2:],
+                m_hex,
+                proofs.setdefault(m_hex, {}),
+                blobs_by_m.setdefault(m_hex, {}),
+            )
 
     if not seen_scheme:
         raise VerificationError(f"expected single directory {_SCHEME_BYTES!r} under proofs/")
+    blob_oids: dict[tuple[str, str], dict[bytes, str]] = {}
     for m_hex, pid_map in proofs.items():
-        if not pid_map:
-            raise VerificationError(
-                f"proofs/{DIGEST_SCHEME}/{m_hex}/ must contain at least one proof"
-            )
+        m_blobs = blobs_by_m.get(m_hex, {})
+        _require_complete_m_proofs(m_hex, pid_map, m_blobs)
         for pid in pid_map:
-            if set(blob_oids.get((m_hex, pid), {})) != _PROOF_FILENAMES_BYTES:
-                raise VerificationError(
-                    f"proof directory proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/ "
-                    "must contain exact 4 proof files"
-                )
+            blob_oids[(m_hex, pid)] = m_blobs[pid]
     return proofs, blob_oids
 
 
@@ -534,46 +568,13 @@ def select_earliest_proof(
     signer_fp: str | None = None,
 ) -> tuple[str, ProofMaterials, int]:
     """Scan and verify all proofs under `proofs/merkle-v1/<M>/` in 2 Git calls and return the earliest."""
+    pid_trees: dict[str, str] = {}
     blob_oids: dict[str, dict[bytes, str]] = {}
     for entry in repo.ls_tree_recursive_with_trees(m_tree_oid):
-        parts = entry.path.split(b"/")
-        depth = len(parts)
-        if depth == 1:
-            if entry.mode != "040000" or entry.obj_type != "tree":
-                raise VerificationError(
-                    f"expected proof directory under proofs/{DIGEST_SCHEME}/{m_hex}/: {entry.path!r}"
-                )
-            pid = decode_hex64(parts[0], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
-            blob_oids[pid] = {}
-        elif depth == 2:
-            if (
-                entry.mode != "100644"
-                or entry.obj_type != "blob"
-                or parts[1] not in _PROOF_FILENAMES_BYTES
-            ):
-                raise VerificationError(
-                    f"invalid entry in proof directory ({entry.mode} {entry.obj_type}): "
-                    f"{entry.path!r}"
-                )
-            pid = decode_hex64(parts[0], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
-            blob_oids.setdefault(pid, {})[parts[1]] = entry.oid
-        else:
-            raise VerificationError(
-                f"unexpected nested entry under proofs/{DIGEST_SCHEME}/{m_hex}/: {entry.path!r}"
-            )
+        _collect_proof_dir_entry(entry, entry.path.split(b"/"), m_hex, pid_trees, blob_oids)
+    _require_complete_m_proofs(m_hex, pid_trees, blob_oids)
 
-    if not blob_oids:
-        raise VerificationError(
-            f"proofs/{DIGEST_SCHEME}/{m_hex}/ must contain at least one proof"
-        )
-    for pid, fmap in blob_oids.items():
-        if set(fmap) != _PROOF_FILENAMES_BYTES:
-            raise VerificationError(
-                f"proof directory proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/ "
-                "must contain exact 4 proof files"
-            )
-
-    sorted_pids = sorted(blob_oids)
+    sorted_pids = sorted(pid_trees)
     materials_by_pid = _read_proof_materials_batch(repo, blob_oids, sorted_pids)
     candidates: list[tuple[int, str, ProofMaterials, str]] = []
     for pid in sorted_pids:
@@ -729,6 +730,45 @@ def validate_records_history(
         )
 
 
+def _verify_records_subset(
+    repo: Repo,
+    records_oid: str,
+    *,
+    snapshots: Sequence[tuple[str, str]],
+    proof_keys: Sequence[tuple[str, str]],
+    trusted_fps: frozenset[str],
+    ots_backend: OtsBackend | None,
+    config: Config | None,
+    strict_ots: bool,
+) -> None:
+    """Verify the given `(snapshots, proof_keys)` inside immutable `records_oid`."""
+    if not snapshots and not proof_keys:
+        return
+    backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
+    for h_hex, snap_oid in snapshots:
+        validate_normalized_snapshot(repo, snap_oid, h_hex)
+    if not proof_keys:
+        return
+
+    proofs_tree = repo.resolve_ref(f"{records_oid}:proofs")
+    if proofs_tree is None:
+        raise VerificationError("missing proofs/ subtree in records commit")
+    _, materials_by_key = read_proofs_subtree_batch(
+        repo,
+        proofs_tree,
+        only_keys=frozenset(proof_keys),
+    )
+    for m_hex, pid in proof_keys:
+        verify_proof_materials(
+            materials_by_key[(m_hex, pid)],
+            trusted_fps=trusted_fps,
+            ots_backend=backend,
+            strict_ots=strict_ots,
+            expected_m=m_hex,
+            expected_pid=pid,
+        )
+
+
 def validate_records_tree(
     repo: Repo,
     tree_oid: str,
@@ -739,33 +779,22 @@ def validate_records_tree(
     strict_ots: bool = True,
 ) -> RecordsMap:
     """Enforce all Fossils admission rules on a records tree and return its `RecordsMap`."""
-    backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
-    rmap = load_records_map(repo, tree_oid)
-
-    for h_hex, snap_oid in sorted(rmap.snapshots.items()):
-        validate_normalized_snapshot(repo, snap_oid, h_hex)
-
-    if rmap.proofs:
-        proofs_tree = repo.resolve_ref(f"{tree_oid}:proofs")
-        if proofs_tree is None:
-            raise VerificationError("missing proofs/ subtree in records tree")
-        _, materials_by_key = read_proofs_subtree_batch(repo, proofs_tree)
-        expected_keys = {
-            (h_hex, pid)
-            for h_hex, pid_map in rmap.proofs.items()
-            for pid in pid_map
-        }
-        if set(materials_by_key) != expected_keys:
-            raise VerificationError("proofs/ subtree key set mismatch during records validation")
-        for m_hex, pid in sorted(expected_keys):
-            verify_proof_materials(
-                materials_by_key[(m_hex, pid)],
-                trusted_fps=trusted_fps,
-                ots_backend=backend,
-                strict_ots=strict_ots,
-                expected_m=m_hex,
-                expected_pid=pid,
-            )
+    resolved_oid = repo.resolve_ref(tree_oid)
+    if resolved_oid is None:
+        raise VerificationError(f"cannot resolve records tree: {tree_oid}")
+    rmap = load_records_map(repo, resolved_oid)
+    _verify_records_subset(
+        repo,
+        resolved_oid,
+        snapshots=sorted(rmap.snapshots.items()),
+        proof_keys=sorted(
+            (h_hex, pid) for h_hex, pid_map in rmap.proofs.items() for pid in pid_map
+        ),
+        trusted_fps=trusted_fps,
+        ots_backend=ots_backend,
+        config=config,
+        strict_ots=strict_ots,
+    )
     return rmap
 
 
@@ -866,28 +895,16 @@ def merge_records_commits(
         if pid not in l_map.proofs.get(h_hex, {})
     ]
 
-    if new_snapshots or new_proofs:
-        backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
-        for h_hex, snap_oid in new_snapshots:
-            validate_normalized_snapshot(repo, snap_oid, h_hex)
-        if new_proofs:
-            proofs_tree = repo.resolve_ref(f"{remote_commit}:proofs")
-            if proofs_tree is None:
-                raise VerificationError("missing proofs/ subtree in remote records commit")
-            _, materials_by_key = read_proofs_subtree_batch(
-                repo,
-                proofs_tree,
-                only_keys=frozenset(new_proofs),
-            )
-            for m_hex, pid in new_proofs:
-                verify_proof_materials(
-                    materials_by_key[(m_hex, pid)],
-                    trusted_fps=trusted_fps,
-                    ots_backend=backend,
-                    strict_ots=True,
-                    expected_m=m_hex,
-                    expected_pid=pid,
-                )
+    _verify_records_subset(
+        repo,
+        remote_commit,
+        snapshots=new_snapshots,
+        proof_keys=new_proofs,
+        trusted_fps=trusted_fps,
+        ots_backend=ots_backend,
+        config=config,
+        strict_ots=True,
+    )
 
     if remote_is_ff:
         return remote_commit
