@@ -348,6 +348,13 @@ class Timestamp:
                 result.append((att.height, msg))
         return result
 
+    def clone(self) -> Timestamp:
+        """Return a deep copy of this timestamp subtree."""
+        cloned_ops: dict[OtsOp, Timestamp] = {}
+        for op, child in self.ops.items():
+            cloned_ops[op] = child.clone()
+        return Timestamp(msg=self.msg, attestations=list(self.attestations), ops=cloned_ops)
+
     def serialize(self) -> bytes:
         entries: list[bytes] = [att.serialize() for att in self.attestations]
         for op, child in self.ops.items():
@@ -478,10 +485,22 @@ def parse_ots_fragment(fragment_bytes: bytes, initial_msg: bytes) -> Timestamp:
     return ts
 
 
+def _validate_timestamp_bounds(ts: Timestamp, *, depth: int = 0, nodes: int = 0) -> int:
+    if depth > _MAX_OTS_DEPTH:
+        raise VerificationError(f"OTS timestamp tree exceeds maximum depth {_MAX_OTS_DEPTH}")
+    nodes += 1 + len(ts.attestations)
+    if nodes > _MAX_OTS_NODES:
+        raise VerificationError(f"OTS timestamp tree exceeds maximum node count {_MAX_OTS_NODES}")
+    for child in ts.ops.values():
+        nodes = _validate_timestamp_bounds(child, depth=depth + 1, nodes=nodes)
+    return nodes
+
+
 def serialize_ots_proof(root: Timestamp) -> bytes:
     """Serialize a SHA-256-rooted `Timestamp` tree into a complete OTS v1 `.ots` file."""
     if len(root.msg) != 32:
         raise VerificationError(f"OTS SHA-256 root message must be 32 bytes, got {len(root.msg)}")
+    _validate_timestamp_bounds(root)
     raw = OTS_V1_SHA256_PREFIX + root.msg + root.serialize()
     if len(raw) > MAX_OTS_BYTES:
         raise VerificationError(

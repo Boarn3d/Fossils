@@ -22,6 +22,7 @@ from fossils.ots.wire import (
     OP_SHA256,
     OtsOp,
     OtsResult,
+    PendingAttestation,
     PendingOtsError,
     Timestamp,
     parse_ots_fragment,
@@ -236,7 +237,14 @@ class NativeOtsBackend:
                         )
                     for _, pending in pending_nodes:
                         self._validate_whitelisted_pending_uri(pending.uri)
-                    commit_ts.merge(fragment_ts)
+                    candidate_commit = commit_ts.clone()
+                    candidate_commit.merge(fragment_ts)
+                    candidate_root = Timestamp(
+                        msg=file_digest,
+                        ops={op_append: Timestamp(msg=salted, ops={op_sha256: candidate_commit})},
+                    )
+                    serialize_ots_proof(candidate_root)
+                    commit_ts = candidate_commit
                     total_pending += len(pending_nodes)
                     succeeded += 1
                 except FossilsError as exc:
@@ -258,24 +266,35 @@ class NativeOtsBackend:
 
     def upgrade(self, ots_bytes: bytes) -> bytes:
         root = parse_ots_proof(ots_bytes)
-        pending_nodes = root.iter_pending_nodes()
-        if not pending_nodes:
+        pending_entries: list[tuple[tuple[OtsOp, ...], bytes, PendingAttestation]] = []
+        stack: list[tuple[tuple[OtsOp, ...], Timestamp]] = [((), root)]
+        while stack:
+            path, node = stack.pop()
+            for att in node.attestations:
+                if isinstance(att, PendingAttestation):
+                    pending_entries.append((path, node.msg, att))
+            for op, child in reversed(node.ops.items()):
+                stack.append(((*path, op), child))
+
+        if not pending_entries:
             return ots_bytes
-        if len(pending_nodes) > _MAX_PENDING_ATTESTATIONS:
+        if len(pending_entries) > _MAX_PENDING_ATTESTATIONS:
             raise VerificationError(
                 f"OTS proof has too many pending attestations "
-                f"({len(pending_nodes)} > {_MAX_PENDING_ATTESTATIONS})"
+                f"({len(pending_entries)} > {_MAX_PENDING_ATTESTATIONS})"
             )
 
-        grouped_tasks: dict[tuple[str, str], list[Timestamp]] = {}
+        grouped_tasks: dict[tuple[str, str], tuple[list[tuple[OtsOp, ...]], bytes]] = {}
         whitelist_errors: list[str] = []
-        for node, pending in pending_nodes:
+        for path, commit_msg, pending in pending_entries:
             try:
                 cal_url = self._validate_whitelisted_pending_uri(pending.uri)
             except VerificationError as exc:
                 whitelist_errors.append(str(exc))
                 continue
-            grouped_tasks.setdefault((cal_url, node.msg.hex()), []).append(node)
+            paths, _ = grouped_tasks.setdefault((cal_url, commit_msg.hex()), ([], commit_msg))
+            if path not in paths:
+                paths.append(path)
 
         if not grouped_tasks:
             raise VerificationError("; ".join(whitelist_errors))
@@ -296,20 +315,36 @@ class NativeOtsBackend:
                     timeout=self._timeout,
                     allow_404=True,
                     allow_http=self._allow_localhost_http,
-                ): (nodes, cal_url)
-                for (cal_url, commit_hex), nodes in grouped_tasks.items()
+                ): (paths, commit_msg, cal_url)
+                for (cal_url, commit_hex), (paths, commit_msg) in grouped_tasks.items()
             }
             for future in concurrent.futures.as_completed(futures):
-                nodes, cal_url = futures[future]
+                paths, commit_msg, cal_url = futures[future]
                 try:
                     fragment_bytes = future.result()
                     if fragment_bytes is None:
                         reachable += 1
                         continue
-                    fragment_ts = parse_ots_fragment(fragment_bytes, nodes[0].msg)
+                    fragment_ts = parse_ots_fragment(fragment_bytes, commit_msg)
                     for _, pending in fragment_ts.iter_pending_nodes():
                         self._validate_whitelisted_pending_uri(pending.uri)
                     btc_atts = fragment_ts.bitcoin_attestations()
+                    candidate_root = root.clone()
+                    candidate_changed = False
+                    for idx, path in enumerate(paths):
+                        target = candidate_root
+                        for op in path:
+                            target = target.ops[op]
+                        frag = fragment_ts if idx == 0 else fragment_ts.clone()
+                        if target.merge(frag):
+                            candidate_changed = True
+                    if candidate_changed:
+                        serialize_ots_proof(candidate_root)
+                        if len(candidate_root.iter_pending_nodes()) > _MAX_PENDING_ATTESTATIONS:
+                            raise VerificationError(
+                                f"OTS upgrade exceeds maximum pending attestations "
+                                f"({_MAX_PENDING_ATTESTATIONS})"
+                            )
                 except FossilsError as exc:
                     errors.append(f"{redact_url(cal_url)}: {exc}")
                     continue
@@ -324,11 +359,9 @@ class NativeOtsBackend:
                         verifier_errors.append(f"{redact_url(cal_url)}: {exc}")
                         continue
 
-                if nodes[0].merge(fragment_ts):
+                if candidate_changed:
+                    root = candidate_root
                     changed = True
-                for node in nodes[1:]:
-                    if node.merge(parse_ots_fragment(fragment_bytes, node.msg)):
-                        changed = True
                 reachable += 1
 
         if reachable == 0 and (errors or verifier_errors):

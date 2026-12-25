@@ -861,6 +861,182 @@ def test_upgrade_deduplicates_pending_requests_and_bounds_concurrency(
     assert backend.verify_strict(b"dedup-and-concurrency", upgraded).block_height == 1
 
 
+def _build_sha256_chain(
+    msg: bytes,
+    hops: int,
+    leaf_att: BitcoinAttestation | PendingAttestation,
+) -> tuple[Timestamp, bytes]:
+    cur = msg
+    msgs = [cur]
+    op = OtsOp(OP_SHA256)
+    for _ in range(hops):
+        cur = op.apply(cur)
+        msgs.append(cur)
+    node = Timestamp(msg=msgs[-1], attestations=[leaf_att])
+    for step_msg in reversed(msgs[:-1]):
+        node = Timestamp(msg=step_msg, ops={op: node})
+    return node, msgs[-1]
+
+
+def _make_chain_calendar_handler(
+    *,
+    stamp_hops: int,
+    upgrade_hops: int | None = None,
+    block_height: int = 850000,
+    commits: dict[int, dict[str, bytes]] | None = None,
+    lock: threading.Lock | None = None,
+) -> type[http.server.BaseHTTPRequestHandler]:
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            assert self.path == "/digest"
+            commitment = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            port = self.server.server_address[1]
+            cal_url = f"http://127.0.0.1:{port}"
+            if stamp_hops > 0:
+                frag_ts, leaf = _build_sha256_chain(commitment, stamp_hops, PendingAttestation(cal_url))
+            else:
+                op = OtsOp(OP_APPEND, b"honest-shared")
+                leaf = op.apply(commitment)
+                frag_ts = Timestamp(
+                    msg=commitment,
+                    ops={op: Timestamp(msg=leaf, attestations=[PendingAttestation(cal_url)])},
+                )
+            if commits is not None and lock is not None:
+                with lock:
+                    commits.setdefault(port, {})[leaf.hex()] = leaf
+            body = frag_ts.serialize()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            assert self.path.startswith("/timestamp/")
+            commit_hex = self.path.split("/timestamp/", 1)[1]
+            port = self.server.server_address[1]
+            leaf = None
+            if commits is not None and lock is not None:
+                with lock:
+                    leaf = commits.get(port, {}).get(commit_hex)
+            if leaf is None or upgrade_hops is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            frag_ts, _ = _build_sha256_chain(leaf, upgrade_hops, BitcoinAttestation(block_height))
+            body = frag_ts.serialize()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    return _Handler
+
+
+def test_stamp_isolates_over_depth_calendar_fragment_and_serialize_enforces_bounds() -> None:
+    """One calendar returning a depth-255 /digest chain is isolated; serialize_ots_proof fails closed."""
+    payload = b"stamp-depth-isolation-payload"
+    payload_sha = hashlib.sha256(payload).digest()
+
+    over_depth_root, _ = _build_sha256_chain(payload_sha, 257, BitcoinAttestation(850000))
+    with pytest.raises(VerificationError, match="exceeds maximum depth"):
+        serialize_ots_proof(over_depth_root)
+
+    servers = [
+        http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_chain_calendar_handler(stamp_hops=255)),
+        http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_chain_calendar_handler(stamp_hops=0)),
+        http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_chain_calendar_handler(stamp_hops=0)),
+    ]
+    for srv in servers:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cals = [f"http://127.0.0.1:{srv.server_address[1]}" for srv in servers]
+        backend = NativeOtsBackend(calendars=cals, min_calendars=2, allow_localhost_http=True)
+        ots_bytes = backend.stamp(payload)
+        parsed = parse_ots_proof(ots_bytes, expected_signed_sha256=payload_sha)
+        assert {att.uri for _, att in parsed.iter_pending_nodes()} == {cals[1], cals[2]}
+
+        evil_only = NativeOtsBackend(calendars=[cals[0]], min_calendars=1, allow_localhost_http=True)
+        with pytest.raises(FossilsError, match="exceeds maximum depth"):
+            evil_only.stamp(payload)
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_upgrade_isolates_cumulative_over_depth_calendar_fragment() -> None:
+    """A calendar returning 250 hops at /digest and 10 hops at /timestamp is isolated on upgrade."""
+    payload = b"upgrade-depth-isolation-payload"
+    payload_sha = hashlib.sha256(payload).digest()
+    block_height = 850000
+    commits: dict[int, dict[str, bytes]] = {}
+    lock = threading.Lock()
+
+    servers = [
+        http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            _make_chain_calendar_handler(
+                stamp_hops=250, upgrade_hops=10, block_height=block_height, commits=commits, lock=lock
+            ),
+        ),
+        http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            _make_chain_calendar_handler(
+                stamp_hops=0, upgrade_hops=1, block_height=block_height, commits=commits, lock=lock
+            ),
+        ),
+        http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            _make_chain_calendar_handler(
+                stamp_hops=0, upgrade_hops=1, block_height=block_height, commits=commits, lock=lock
+            ),
+        ),
+    ]
+    for srv in servers:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cals = [f"http://127.0.0.1:{srv.server_address[1]}" for srv in servers]
+        stub_headers: dict[int, BlockHeader] = {}
+        backend = NativeOtsBackend(
+            verifier=_StubVerifier(stub_headers),
+            calendars=cals,
+            min_calendars=2,
+            allow_localhost_http=True,
+        )
+        ots_bytes = backend.stamp(payload)
+        honest_leaf = next(iter(commits[servers[1].server_address[1]].values()))
+        stub_headers[block_height] = BlockHeader(
+            height=block_height,
+            block_hash="0" * 64,
+            merkle_root=OtsOp(OP_SHA256).apply(honest_leaf),
+            block_time=_BLOCK1_TIME,
+            source="stub verifier",
+        )
+
+        upgraded = backend.upgrade(ots_bytes)
+        res = backend.inspect_structure(upgraded, expected_signed_sha256=payload_sha)
+        assert res.block_height == block_height
+        assert backend.verify_strict(payload, upgraded).block_height == block_height
+
+        # When only the over-depth calendar is present, upgrade fails closed.
+        evil_only = NativeOtsBackend(
+            verifier=_StubVerifier(stub_headers),
+            calendars=[cals[0]],
+            min_calendars=1,
+            allow_localhost_http=True,
+        )
+        evil_ots = evil_only.stamp(payload)
+        with pytest.raises(FossilsError, match="OTS upgrade failed across all calendars"):
+            evil_only.upgrade(evil_ots)
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+
+
 def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc_proxy_leak(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
