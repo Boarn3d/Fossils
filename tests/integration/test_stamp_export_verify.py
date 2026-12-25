@@ -825,6 +825,7 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
     ssh_ed25519_key: Path,
 ) -> None:
     """Main `verify_proof_dir` and standalone `VERIFY.md` script must agree on all positive & adversarial cases."""
+    import base64
     import json
     import shutil
     import sys
@@ -833,12 +834,13 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
 
     sh_blocks = re.findall(r"```sh\n(.*?)```", VERIFY_MD, flags=re.DOTALL)
     assert len(sh_blocks) == 2
+    proof_fmt_py = sh_blocks[0].split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
     verify_py = sh_blocks[1].split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
 
-    def _run_standalone(bundle_dir: Path) -> subprocess.CompletedProcess[bytes]:
+    def _run_standalone(bundle_dir: Path, script: str = verify_py) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(
-            [sys.executable, "-c", verify_py],
+            [sys.executable, "-c", script],
             cwd=bundle_dir,
             env=clean_env,
             capture_output=True,
@@ -886,6 +888,8 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
         assert vr.work_verified is True, label
         proc = _run_standalone(dest)
         assert proc.returncode == 0, (label, proc.stdout, proc.stderr)
+        fmt_proc = _run_standalone(dest, proof_fmt_py)
+        assert fmt_proc.returncode == 0, (label, fmt_proc.stdout, fmt_proc.stderr)
 
     # 2. Adversarial conformance matrix: both verifiers must reject every single case.
     base_full = tmp_path / "pos_five_full"
@@ -901,6 +905,19 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
         obj = json.loads(inc_p.read_text(encoding="utf-8"))
         fn(obj)
         inc_p.write_text(json.dumps(obj), encoding="utf-8")
+
+    def _mutate_noncanonical_b64(bundle: Path) -> None:
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        digest_p = bundle / "proof" / "digest.merkle-v1"
+        raw = digest_p.read_bytes()
+        b64 = raw[len(b"merkle-v1:") : -1].decode("ascii")
+        # Flip one unused padding bit in the 43rd base64 char: decodes identically, yet non-canonical.
+        mutated_char = alphabet[alphabet.index(b64[42]) + 1]
+        mutated = b"merkle-v1:" + (b64[:42] + mutated_char + "=").encode("ascii") + b"\n"
+        assert base64.b64decode(mutated[10:-1], validate=True) == base64.b64decode(
+            raw[10:-1], validate=True
+        )
+        digest_p.write_bytes(mutated)
 
     adversarial_cases: list[tuple[str, Path, object]] = [
         (
@@ -942,6 +959,11 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
             "full_malformed_digest",
             base_full,
             lambda d: (d / "proof" / "digest.merkle-v1").write_bytes(b"merkle-v1:bad\n"),
+        ),
+        (
+            "full_noncanonical_base64_digest",
+            base_full,
+            _mutate_noncanonical_b64,
         ),
         (
             "sel_empty_files_list_and_empty_work",
@@ -1041,3 +1063,9 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
             f"standalone VERIFY.md unexpectedly ACCEPTED adversarial case {label!r}: "
             f"{proc.stdout!r} {proc.stderr!r}"
         )
+        if label in ("full_malformed_digest", "full_noncanonical_base64_digest"):
+            fmt_proc = _run_standalone(case_dir, proof_fmt_py)
+            assert fmt_proc.returncode != 0, (
+                f"standalone VERIFY.md Section 2 unexpectedly ACCEPTED {label!r}: "
+                f"{fmt_proc.stdout!r} {fmt_proc.stderr!r}"
+            )
