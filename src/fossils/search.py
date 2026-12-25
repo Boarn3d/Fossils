@@ -181,7 +181,13 @@ def _discover_external_proofs(path: Path) -> tuple[bool, dict[str, list[ProofInf
 
     # Public proofs branch checkout or `proofs/` subtree: `<root>[/proofs]/merkle-v1/<M>/<pid>/`.
     scheme_dir: Path | None = None
-    for candidate in (path / "proofs" / DIGEST_SCHEME, path / DIGEST_SCHEME):
+    proofs_dir = path / "proofs"
+    candidates = (
+        (proofs_dir / DIGEST_SCHEME, path / DIGEST_SCHEME)
+        if not proofs_dir.is_symlink()
+        else (path / DIGEST_SCHEME,)
+    )
+    for candidate in candidates:
         if not candidate.is_symlink() and candidate.is_dir():
             scheme_dir = candidate
             break

@@ -13,7 +13,7 @@ from fossils.cli import main
 from fossils.config import Config
 from fossils.export import export_proof
 from fossils.git import ConfigError, Repo
-from fossils.merkle import digest_hex, merkle_from_tree
+from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.publish import publish_proofs
 from fossils.search import format_search_csv, format_search_report, search_repo
 from fossils.stamp import stamp
@@ -199,3 +199,40 @@ def test_search_external_proofs_batch_plain_repo_and_csv(
     # 4. Combining a path target with `--proofs` is rejected cleanly (exit 2).
     assert main(["search", str(pub_checkout), "--proofs", str(pub_checkout)]) == 2
     assert "--proofs" in capsys.readouterr().err
+
+
+def test_search_rejects_symlinked_intermediate_proofs_dir(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """`fossils search` refuses to traverse a symlinked intermediate `proofs/` directory."""
+    c1 = commit_file(tmp_git_repo, "doc.md", b"hello\n", "initial")
+    repo = Repo.open(tmp_git_repo)
+
+    digest_bytes = b"\xab" * 32
+    digest_hex_str = digest_hex(digest_bytes)
+    pid_hex = "cd" * 32
+
+    external_store = tmp_path / "external_store"
+    ext_pid_dir = external_store / DIGEST_SCHEME / digest_hex_str / pid_hex
+    ext_pid_dir.mkdir(parents=True)
+    (ext_pid_dir / DIGEST_FILENAME).write_bytes(format_merkle_v1(digest_bytes))
+
+    untrusted_bundle = tmp_path / "untrusted_bundle"
+    untrusted_bundle.mkdir()
+    (untrusted_bundle / "proofs").symlink_to(external_store)
+
+    with pytest.raises(ConfigError):
+        search_repo(repo, str(untrusted_bundle))
+    with pytest.raises(ConfigError):
+        search_repo(repo, c1[:8], proofs_dir=untrusted_bundle)
+
+    # A valid non-symlink `proofs/merkle-v1/` layout still succeeds.
+    valid_bundle = tmp_path / "valid_bundle"
+    valid_pid_dir = valid_bundle / "proofs" / DIGEST_SCHEME / digest_hex_str / pid_hex
+    valid_pid_dir.mkdir(parents=True)
+    (valid_pid_dir / DIGEST_FILENAME).write_bytes(format_merkle_v1(digest_bytes))
+
+    report = search_repo(repo, str(valid_bundle))
+    assert report.batch is True
+    assert [e.digest_hex for e in report.entries] == [digest_hex_str]
