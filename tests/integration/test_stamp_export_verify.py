@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from conftest import (
     admit_proof_for_test,
     git as _git,
     make_fake_ots_proof,
+    run_verify_md_merkle_script,
     write_config,
 )
 
@@ -266,38 +268,32 @@ def test_independent_verification_from_exported_verify_md(
     sh_blocks = re.findall(r"```sh\n(.*?)```", verify_md, flags=re.DOTALL)
     assert len(sh_blocks) == 2
 
-    # Run block 1 (format check + ssh-keygen -lf + ssh-keygen -Y verify + build `signed`),
+    # Run block 1 (format check + ssh-keygen -lf + ssh-keygen -Y verify + build `signed`) on POSIX,
     # stripping the final `ots verify signed.ots` line since `ots` binary is optional in sandbox.
-    block1_lines = [
-        line for line in sh_blocks[0].splitlines() if not line.strip().startswith("ots verify")
-    ]
-    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    if sys.platform != "win32":
+        block1_lines = [
+            line for line in sh_blocks[0].splitlines() if not line.strip().startswith("ots verify")
+        ]
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
 
-    proc1 = subprocess.run(
-        ["sh", "-eu"],
-        cwd=export_dir,
-        input=("\n".join(block1_lines) + "\n").encode("utf-8"),
-        env=clean_env,
-        capture_output=True,
-        check=False,
-    )
-    assert proc1.returncode == 0, (proc1.stdout, proc1.stderr)
-    assert b'Good "fossils-v2" signature' in proc1.stdout + proc1.stderr
+        proc1 = subprocess.run(
+            ["sh", "-eu"],
+            cwd=export_dir,
+            input=("\n".join(block1_lines) + "\n").encode("utf-8"),
+            env=clean_env,
+            capture_output=True,
+            check=False,
+        )
+        assert proc1.returncode == 0, (proc1.stdout, proc1.stderr)
+        assert b'Good "fossils-v2" signature' in proc1.stdout + proc1.stderr
 
-    # Verify the assembled `signed` file matches the OTS proof root SHA-256.
-    signed_bytes = (export_dir / "signed").read_bytes()
-    ots_bytes = (export_dir / "signed.ots").read_bytes()
-    assert hashlib.sha256(signed_bytes).digest() in ots_bytes
+        # Verify the assembled `signed` file matches the OTS proof root SHA-256.
+        signed_bytes = (export_dir / "signed").read_bytes()
+        ots_bytes = (export_dir / "signed.ots").read_bytes()
+        assert hashlib.sha256(signed_bytes).digest() in ots_bytes
 
     # Run block 2 (standalone Python Merkle script checking work/ vs proof/digest.merkle-v1).
-    proc2 = subprocess.run(
-        ["sh", "-eu"],
-        cwd=export_dir,
-        input=sh_blocks[1].encode("utf-8"),
-        env=clean_env,
-        capture_output=True,
-        check=False,
-    )
+    proc2 = run_verify_md_merkle_script(export_dir)
     assert proc2.returncode == 0, (proc2.stdout, proc2.stderr)
     assert b"Full snapshot (2 files) matches signed Merkle root (merkle-v1)." in proc2.stdout
 
@@ -504,17 +500,7 @@ def test_selective_disclosure_repo_and_standalone_dir_and_verify_md(
     assert vr_sel.total_files == 6
 
     # Standalone VERIFY.md script verifies the selective disclosure package without fossils!
-    verify_md = (sel_dir / "VERIFY.md").read_text(encoding="utf-8")
-    sh_blocks = re.findall(r"```sh\n(.*?)```", verify_md, flags=re.DOTALL)
-    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    proc = subprocess.run(
-        ["sh", "-eu"],
-        cwd=sel_dir,
-        input=sh_blocks[1].encode("utf-8"),
-        env=clean_env,
-        capture_output=True,
-        check=False,
-    )
+    proc = run_verify_md_merkle_script(sel_dir)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     assert b"Verified 2 of 6 files against Merkle root (merkle-v1)." in proc.stdout
 

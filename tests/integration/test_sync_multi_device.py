@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -908,6 +909,10 @@ def test_shallow_repo_rejected_by_epush_and_full_bundle_standalone_verified(
     empty_repo.fsck_full()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="docs/PROTOCOL.md §4.1 manual recovery snippet is a POSIX bash script",
+)
 def test_protocol_manual_recovery_script_end_to_end(
     tmp_path: Path,
     bare_git_repo: Path,
@@ -928,7 +933,7 @@ def test_protocol_manual_recovery_script_end_to_end(
     )
     assert sec_match is not None, "could not locate §4.1 bash recovery block in docs/PROTOCOL.md"
     script_path = tmp_path / "recover.sh"
-    script_path.write_text(sec_match.group(1) + "\n", encoding="utf-8")
+    script_path.write_text(sec_match.group(1) + "\n", encoding="utf-8", newline="\n")
 
     _recipient, identity = age_keypair
     author_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))

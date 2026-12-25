@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -168,6 +170,31 @@ def make_python_shim(directory: Path, name: str, script_body: str) -> Path:
     shim_path.write_text(f"#!{sys.executable}\n{script_body}", encoding="utf-8")
     shim_path.chmod(0o755)
     return shim_path
+
+
+def run_verify_md_merkle_script(bundle_dir: Path) -> subprocess.CompletedProcess[bytes]:
+    """Run the standalone Merkle verifier from `bundle_dir/VERIFY.md` without Fossils on PYTHONPATH."""
+    verify_md = (bundle_dir / "VERIFY.md").read_text(encoding="utf-8")
+    sh_blocks = re.findall(r"```sh\n(.*?)```", verify_md, flags=re.DOTALL)
+    assert len(sh_blocks) == 2
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    if sys.platform == "win32":
+        verify_py = sh_blocks[1].split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
+        return subprocess.run(
+            [sys.executable, "-c", verify_py],
+            cwd=bundle_dir,
+            env=clean_env,
+            capture_output=True,
+            check=False,
+        )
+    return subprocess.run(
+        ["sh", "-eu"],
+        cwd=bundle_dir,
+        input=sh_blocks[1].encode("utf-8"),
+        env=clean_env,
+        capture_output=True,
+        check=False,
+    )
 
 
 def git(repo_dir: Path, *args: str, input_bytes: bytes | None = None) -> str:

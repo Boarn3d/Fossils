@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 from pathlib import Path
 
@@ -16,6 +15,7 @@ from conftest import (
     init_repo as _init_repo,
     make_age_keypair,
     make_fake_ots_proof,
+    run_verify_md_merkle_script,
     write_config,
 )
 
@@ -67,17 +67,7 @@ def test_timestamp_and_standalone_export_without_age_or_remote(
     )
 
     # Verify standalone VERIFY.md Merkle script works with no fossils on PYTHONPATH.
-    verify_md = (out_dir / "VERIFY.md").read_text(encoding="utf-8")
-    sh_blocks = re.findall(r"```sh\n(.*?)```", verify_md, flags=re.DOTALL)
-    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    proc = subprocess.run(
-        ["sh", "-eu"],
-        cwd=out_dir,
-        input=sh_blocks[1].encode("utf-8"),
-        env=clean_env,
-        capture_output=True,
-        check=False,
-    )
+    proc = run_verify_md_merkle_script(out_dir)
     assert proc.returncode == 0, proc.stderr
     assert b"Full snapshot (2 files) matches signed Merkle root (merkle-v1)." in proc.stdout
 
