@@ -69,8 +69,9 @@ d = Path("proof/digest.merkle-v1").read_bytes()
 k = Path("proof/author.pub").read_bytes()
 if not re.fullmatch(rb"merkle-v1:[A-Za-z0-9+/]{43}=\n", d):
     raise ValueError("invalid digest format")
-if len(base64.b64decode(d[10:-1], validate=True)) != 32:
-    raise ValueError("invalid digest length")
+raw = base64.b64decode(d[10:-1], validate=True)
+if len(raw) != 32 or base64.b64encode(raw) != d[10:-1]:
+    raise ValueError("invalid digest length or non-canonical base64")
 if not re.fullmatch(rb"ssh-ed25519 [A-Za-z0-9+/]+=*\n", k):
     raise ValueError("invalid public key format")
 PYTHON
@@ -241,8 +242,8 @@ expected_digest = read_regular_bounded(Path("proof/digest.merkle-v1"), 128)
 if not DIGEST_RE.fullmatch(expected_digest):
     raise ValueError("invalid digest.merkle-v1 format")
 expected_root = base64.b64decode(expected_digest[10:-1], validate=True)
-if len(expected_root) != 32:
-    raise ValueError("invalid digest length")
+if len(expected_root) != 32 or base64.b64encode(expected_root) != expected_digest[10:-1]:
+    raise ValueError("invalid digest length or non-canonical base64")
 
 inc_path = Path("proof/inclusion.json")
 if inc_path.exists() or inc_path.is_symlink():
