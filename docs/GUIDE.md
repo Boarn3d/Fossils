@@ -270,6 +270,24 @@ Exit code `3` (`VerificationError`) is returned if the proof's signer is not in 
 
 ## 6. Routine Checks, Exit Codes & Troubleshooting
 
+### Offline lookup (`fossils search`)
+
+`fossils search` is a strictly **offline, read-only lookup tool** for aligning commits and proofs in either direction (it never accesses the network and does **not** verify signatures or Bitcoin proofs—use `fossils verify` or `fossils fsck` for verification):
+
+```sh
+# Commit or tag -> find matching local proofs (or pass --proofs for an external proofs/ folder)
+fossils search v0.1.0
+fossils search 728ecd78 --proofs ../my-public-proofs
+
+# Single proof or entire public proofs/ branch checkout -> reverse-match against repo commits
+fossils search ./evidence/proof
+fossils search ../my-public-proofs
+
+# Export any single or batch lookup result to UTF-8 CSV (use `-` for stdout)
+fossils search ../my-public-proofs --csv alignment.csv
+fossils search 728ecd78 --csv -
+```
+
 ### Health checks
 
 ```sh

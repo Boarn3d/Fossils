@@ -19,6 +19,7 @@ from fossils.fsck import format_fsck, run_fsck
 from fossils.git import ConfigError, FossilsError, Repo, redact_url
 from fossils.ots import build_ots_backend
 from fossils.publish import publish_proofs
+from fossils.search import format_search_csv, format_search_report, search_repo
 from fossils.signing import (
     derive_public_key,
     public_key_fingerprint,
@@ -193,6 +194,27 @@ def _build_parser() -> argparse.ArgumentParser:
         "--offline",
         action="store_true",
         help="Skip Bitcoin node OTS verification (run offline OTS structure check instead).",
+    )
+
+    search_p = subparsers.add_parser(
+        "search",
+        help="Offline read-only bidirectional lookup between commits and proofs (does not verify).",
+    )
+    search_p.add_argument(
+        "target",
+        help="Proof file/directory, public proofs root, Git tag, or 8+ char commit/digest hex prefix.",
+    )
+    search_p.add_argument(
+        "--proofs",
+        default=None,
+        metavar="DIR",
+        help="Optional external proof(s) directory to inspect instead of local records/pending.",
+    )
+    search_p.add_argument(
+        "--csv",
+        default=None,
+        metavar="PATH",
+        help="Export results as UTF-8 CSV to PATH (or '-' for stdout).",
     )
 
     return parser
@@ -607,6 +629,28 @@ def _cmd_fsck(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_search(args: argparse.Namespace) -> int:
+    repo = Repo.open()
+    proofs_dir = Path(args.proofs) if args.proofs is not None else None
+    report = search_repo(repo, args.target, proofs_dir=proofs_dir)
+    if args.csv is not None:
+        csv_text = format_search_csv(report)
+        if args.csv == "-":
+            sys.stdout.write(csv_text)
+        else:
+            out_path = Path(args.csv)
+            if out_path.is_symlink():
+                raise ConfigError(f"refusing to overwrite symlink CSV path: {out_path}")
+            if out_path.is_dir():
+                raise ConfigError(f"CSV output path is a directory: {out_path}")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(csv_text, encoding="utf-8")
+            print(f"wrote CSV ({len(report.entries)} digest(s)) -> {out_path}")
+        return 0
+    print(format_search_report(report))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the Fossils CLI and return the process exit code."""
     parser = _build_parser()
@@ -640,6 +684,8 @@ def main(argv: list[str] | None = None) -> int:
                 return _cmd_verify(args)
             case "fsck":
                 return _cmd_fsck(args)
+            case "search":
+                return _cmd_search(args)
     except FossilsError as err:
         print(f"error: {err}", file=sys.stderr)
         return err.exit_code

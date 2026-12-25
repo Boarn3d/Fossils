@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
-from fossils.git import ConfigError, Repo, VerificationError, iter_blob_chunks
+from fossils.git import ConfigError, Repo, TreeEntry, VerificationError, iter_blob_chunks
 
 _CHUNK_SIZE = 65536
 _ALLOWED_BLOB_MODES = frozenset({"100644", "100755"})
@@ -344,11 +344,9 @@ def merkle_from_directory(root: Path) -> MerkleTree:
 
 
 def _validate_tree_entries(
-    repo: Repo,
-    treeish: str,
+    entries: Sequence[TreeEntry],
     allowed_modes: frozenset[str],
 ) -> list[tuple[bytes, str]]:
-    entries = repo.ls_tree_recursive(treeish)
     seen_casefold: set[str] = set()
     validated: list[tuple[bytes, str]] = []
 
@@ -406,7 +404,7 @@ def merkle_from_tree(
     allowed_modes: frozenset[str] = _ALLOWED_BLOB_MODES,
 ) -> MerkleTree:
     """Compute the RFC 6962 Merkle Tree directly from a Git tree."""
-    validated = _validate_tree_entries(repo, treeish, allowed_modes)
+    validated = _validate_tree_entries(repo.ls_tree_recursive(treeish), allowed_modes)
     unique_oids = list(dict.fromkeys(oid for _, oid in validated))
     oid_to_path: dict[str, bytes] = {}
     for rel_bytes, oid in validated:
@@ -418,18 +416,19 @@ def merkle_from_tree(
 
 
 def merkle_roots_for_trees(repo: Repo, tree_oids: Sequence[str]) -> dict[str, str]:
-    """Compute `merkle-v1` hex roots for many trees, hashing each unique blob once.
+    """Compute `merkle-v1` hex roots for many trees in 2 batched Git calls (trees + blobs).
 
     Trees containing unsupported entries (symlinks, submodules, invalid paths, or LFS pointers)
     are skipped cleanly rather than aborting reverse lookup.
     """
+    all_entries = repo.ls_trees_recursive_batch(tree_oids)
     valid_trees: dict[str, list[tuple[bytes, str]]] = {}
     all_blob_oids: list[str] = []
     seen_blobs: set[str] = set()
 
-    for tree_oid in dict.fromkeys(tree_oids):
+    for tree_oid, entries in all_entries.items():
         try:
-            validated = _validate_tree_entries(repo, tree_oid, _ALLOWED_BLOB_MODES)
+            validated = _validate_tree_entries(entries, _ALLOWED_BLOB_MODES)
         except VerificationError:
             continue
         valid_trees[tree_oid] = validated

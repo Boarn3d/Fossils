@@ -170,9 +170,10 @@ Out of the box, `[ots]` needs no configuration—Fossils defaults to its built-i
 | `fossils publish <version> [--remote <r>] [--branch <b>]`<br>`fossils publish --all [--remote <r>] [--branch <b>]` | Strictly verify and publish formal proofs to an independent public Git branch |
 | `fossils export <version> <dir> [--only <path>...] [--signer <fp>]`<br>`fossils export --work <dir> --proof <dir> <dest> [--only <path>...]` | Offline-verify and export full or selectively disclosed `work/`, `proof/`, and standalone `VERIFY.md` (from a Git repo or any plain folder + proof directory; `--signer` selects a specific trusted `SHA256:...` signer when a snapshot has multiple proofs) |
 | `fossils verify <proof_dir> [<work_path> \| --work <work_path>] [--require-signer <fp>...]` | Independently verify a proof directory and optionally verify a full `work/` snapshot, selectively disclosed `work/` subset, or single file (`--require-signer` fails with exit `3` unless the proof was signed by a listed `SHA256:...` fingerprint) |
+| `fossils search <target> [--proofs <dir>] [--csv <path\|->] ` | Offline read-only bidirectional lookup between commits and proofs (accepts a proof file/directory, public `proofs/` tree, Git tag, or 8+ char commit/digest hex; does not cryptographically verify) |
 | `fossils fsck [--local] [--remote] [--publish] [--offline]` | Read-only consistency check and disaster-recovery drill (checks all configured scopes by default; strict Bitcoin OTS verification unless `--offline` is passed; `--remote` covers only the locally configured `age_identities`, not other devices' keys) |
 
-`<version>` accepts a Git commit revision or `merkle-v1:<base64>`.
+`<version>` in `publish` and `export` requires a pinned selector: an exact Git tag, an 8+ character Git commit hex prefix, or an 8+ character `merkle-v1` digest hex prefix (moving refs like `HEAD`/`main` and `merkle-v1:<base64>` are rejected).
 
 ## Scope, Privacy & Trust Boundaries
 

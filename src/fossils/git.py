@@ -187,6 +187,25 @@ def _parse_ls_tree_output(data: bytes) -> list[TreeEntry]:
     return entries
 
 
+def _parse_raw_tree_object(data: bytes, oid_len: int) -> list[tuple[str, str, str, bytes]]:
+    entries: list[tuple[str, str, str, bytes]] = []
+    pos = 0
+    end = len(data)
+    while pos < end:
+        sp = data.index(b" ", pos)
+        nul = data.index(b"\x00", sp + 1)
+        mode = data[pos:sp].decode("ascii").zfill(6)
+        name = data[sp + 1 : nul]
+        oid_end = nul + 1 + oid_len
+        if oid_end > end:
+            raise FossilsError("truncated Git tree object")
+        oid_hex = data[nul + 1 : oid_end].hex()
+        obj_type = "tree" if mode == "040000" else ("commit" if mode == "160000" else "blob")
+        entries.append((mode, obj_type, oid_hex, name))
+        pos = oid_end
+    return entries
+
+
 def _parse_raw_log_output(data: bytes) -> list[tuple[str, str, str, bytes]]:
     if not data:
         return []
@@ -571,6 +590,88 @@ class Repo:
         """List all tree and leaf entries in a Git tree in one subprocess (`ls-tree -r -t -z`)."""
         proc = self._git(["ls-tree", "-r", "-t", "-z", "--", treeish])
         return _parse_ls_tree_output(proc.stdout)
+
+    def ls_trees_recursive_batch(self, tree_oids: Sequence[str]) -> dict[str, list[TreeEntry]]:
+        """Recursively list leaf entries for many tree OIDs in one `cat-file --batch` process."""
+        unique = list(dict.fromkeys(tree_oids))
+        if not unique:
+            return {}
+        for oid in unique:
+            _validate_oid(oid, "tree")
+        oid_len = len(unique[0]) // 2
+
+        direct: dict[str, list[tuple[str, str, str, bytes]]] = {}
+        try:
+            proc = subprocess.Popen(
+                ["git", "cat-file", "--batch"],
+                cwd=self.toplevel,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=_git_env(None),
+            )
+        except FileNotFoundError as exc:
+            raise FossilsError("git executable not found in PATH") from exc
+
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        try:
+            pending = list(unique)
+            while pending:
+                tid = pending.pop()
+                if tid in direct:
+                    continue
+                proc.stdin.write(tid.encode("ascii") + b"\n")
+                proc.stdin.flush()
+                header = proc.stdout.readline()
+                if not header:
+                    raise FossilsError(f"unexpected EOF from git cat-file --batch for {tid}")
+                parts = header.rstrip(b"\r\n").split(b" ")
+                if len(parts) != 3 or parts[1] != b"tree":
+                    raise FossilsError(f"expected tree object for {tid}, got header: {header!r}")
+                size = int(parts[2])
+                raw = proc.stdout.read(size)
+                if len(raw) != size or proc.stdout.read(1) != b"\n":
+                    raise FossilsError(f"truncated tree object stream for {tid}")
+                children = _parse_raw_tree_object(raw, oid_len)
+                direct[tid] = children
+                for _, obj_type, child_oid, _ in children:
+                    if obj_type == "tree" and child_oid not in direct:
+                        pending.append(child_oid)
+
+            proc.stdin.close()
+            stderr_bytes = proc.stderr.read()
+            rc = proc.wait()
+            if rc != 0:
+                stderr = redact_url(stderr_bytes.decode("utf-8", errors="replace").strip())
+                raise FossilsError(f"git cat-file --batch failed (exit {rc}): {stderr}")
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            raise
+        finally:
+            if not proc.stdin.closed:
+                proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+
+        flat_cache: dict[str, list[TreeEntry]] = {}
+
+        def _flatten(tid: str) -> list[TreeEntry]:
+            if tid in flat_cache:
+                return flat_cache[tid]
+            out: list[TreeEntry] = []
+            for mode, obj_type, child_oid, name in direct[tid]:
+                if obj_type == "tree":
+                    prefix = name + b"/"
+                    for sub in _flatten(child_oid):
+                        out.append(TreeEntry(sub.mode, sub.obj_type, sub.oid, prefix + sub.path))
+                else:
+                    out.append(TreeEntry(mode, obj_type, child_oid, name))
+            flat_cache[tid] = out
+            return out
+
+        return {tid: _flatten(tid) for tid in unique}
 
     def mktree(self, entries: Sequence[TreeEntry]) -> str:
         """Create a Git tree object from direct entries via `git mktree -z`."""
