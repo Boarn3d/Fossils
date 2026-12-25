@@ -244,6 +244,52 @@ def test_status_aligns_pending_and_confirmed_commits_with_tag_and_truncation(
     assert "    ... and 1 more (use `fossils search` to inspect)" in rendered
 
 
+def test_status_and_search_align_identically_across_100644_and_100755_commits(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """`status` and `search` must both pick the newest matching commit across 100644/100755 mode changes."""
+    from conftest import FakeOtsBackend, admit_commit_for_test
+
+    from fossils.search import search_repo
+
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    script = tmp_git_repo / "bin" / "run.sh"
+    script.parent.mkdir()
+    script.write_bytes(b"#!/bin/sh\necho ok\n")
+    script.chmod(0o644)
+    git(tmp_git_repo, "add", "-A")
+    git(tmp_git_repo, "commit", "-m", "earlier 100644")
+    commit_a = git(tmp_git_repo, "rev-parse", "HEAD")
+
+    script.chmod(0o755)
+    git(tmp_git_repo, "add", "-A")
+    git(tmp_git_repo, "commit", "-m", "later 100755")
+    commit_b = git(tmp_git_repo, "rev-parse", "HEAD")
+
+    assert git(tmp_git_repo, "rev-parse", f"{commit_a}^{{tree}}") != git(
+        tmp_git_repo, "rev-parse", f"{commit_b}^{{tree}}"
+    )
+
+    repo = Repo.open(tmp_git_repo)
+    m_hex, _ = admit_commit_for_test(
+        tmp_git_repo,
+        commit_a,
+        ssh_ed25519_key,
+        FakeOtsBackend(block_height=912000),
+        block_height=912000,
+    )
+
+    status_report = collect_status(tmp_git_repo)
+    assert len(status_report.confirmed_items) == 1
+    assert status_report.confirmed_items[0].commit is not None
+    assert status_report.confirmed_items[0].commit.oid == commit_b
+
+    search_report = search_repo(repo, m_hex[:8])
+    assert len(search_report.entries) == 1
+    assert [c.oid for c in search_report.entries[0].commits] == [commit_b, commit_a]
+
+
 def test_status_missing_signing_key_file(tmp_git_repo: Path) -> None:
     write_config(tmp_git_repo, signing_key="/no/such/key")
     report = collect_status(tmp_git_repo)

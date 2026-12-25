@@ -19,6 +19,8 @@ from fossils.records import (
     ProofMaterials,
     align_digests_to_commits,
     compute_proof_id,
+    list_record_digests,
+    load_snapshot_tree_oids,
     parse_version_selector,
     read_bounded_regular_file,
     read_proofs_subtree_batch,
@@ -180,7 +182,13 @@ def _discover_external_proofs(path: Path) -> tuple[bool, dict[str, list[ProofInf
 
     # Public proofs branch checkout or `proofs/` subtree: `<root>[/proofs]/merkle-v1/<M>/<pid>/`.
     scheme_dir: Path | None = None
-    for candidate in (path / "proofs" / DIGEST_SCHEME, path / DIGEST_SCHEME):
+    proofs_dir = path / "proofs"
+    candidates = (
+        (proofs_dir / DIGEST_SCHEME, path / DIGEST_SCHEME)
+        if not proofs_dir.is_symlink()
+        else (path / DIGEST_SCHEME,)
+    )
+    for candidate in candidates:
         if not candidate.is_symlink() and candidate.is_dir():
             scheme_dir = candidate
             break
@@ -281,7 +289,12 @@ def _build_entries(
 ) -> tuple[SearchEntry, ...]:
     work_commits = repo.list_work_commits()
     commit_rank = {commit.oid: idx for idx, commit in enumerate(work_commits)}
-    aligned = align_digests_to_commits(repo, set(target_digests), commits=work_commits)
+    aligned = align_digests_to_commits(
+        repo,
+        set(target_digests),
+        snapshot_tree_oids=load_snapshot_tree_oids(repo),
+        commits=work_commits,
+    )
 
     unmatched_rank = len(work_commits)
     ranked: list[tuple[int, str, SearchEntry]] = []
@@ -327,23 +340,13 @@ def search_repo(
     if proofs_dir is not None:
         _, ext_pool = _discover_external_proofs(proofs_dir)
 
-    if ext_pool is not None:
-        m_hex = parse_version_selector(
-            repo,
-            target,
-            extra_digests=ext_pool,
-            include_records=False,
-        )
-    else:
-        pending_digests = (
-            entry.digest_hex for entry in list_pending_entries(repo) if entry.digest_hex
-        )
-        m_hex = parse_version_selector(
-            repo,
-            target,
-            extra_digests=pending_digests,
-            include_records=True,
-        )
+    digest_candidates = (
+        ext_pool
+        if ext_pool is not None
+        else list_record_digests(repo)
+        | {entry.digest_hex for entry in list_pending_entries(repo) if entry.digest_hex}
+    )
+    m_hex = parse_version_selector(repo, target, digest_candidates=digest_candidates)
 
     proofs_by_digest = (
         {m_hex: ext_pool.get(m_hex, [])}

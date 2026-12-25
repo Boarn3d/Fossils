@@ -14,7 +14,7 @@ from fossils.cli import main
 from fossils.config import Config
 from fossils.export import export_proof
 from fossils.git import ConfigError, Repo, TreeEntry
-from fossils.merkle import DIGEST_FILENAME, digest_hex, format_merkle_v1, merkle_from_tree
+from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF
 from fossils.search import format_search_csv, format_search_report, search_repo
@@ -203,13 +203,14 @@ def test_search_external_proofs_batch_plain_repo_and_csv(
     assert "--proofs" in capsys.readouterr().err
 
 
-def test_search_rejects_malformed_digests_and_isolates_external_pool(
+def test_search_rejects_symlinked_intermediate_proofs_dir_and_malformed_digests(
     tmp_git_repo: Path,
     tmp_path: Path,
     ssh_ed25519_key: Path,
 ) -> None:
+    """`fossils search` refuses symlinked intermediate `proofs/` and malformed hex candidates."""
     write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
-    c1 = commit_file(tmp_git_repo, "doc.md", b"v1\n", "init")
+    c1 = commit_file(tmp_git_repo, "doc.md", b"hello\n", "initial")
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
     m1 = digest_hex(merkle_from_tree(repo, c1).root)
@@ -218,7 +219,35 @@ def test_search_rejects_malformed_digests_and_isolates_external_pool(
     stamp(repo, cfg, target=c1, ots_backend=backend)
     stamp(repo, cfg, update_only=True, ots_backend=backend)
 
-    # 1. Malformed 8-char pending digest_hex fails closed with ConfigError (not VerificationError).
+    # 1. Symlinked intermediate `proofs/` directory is rejected; real `proofs/merkle-v1/` works.
+    ext_bytes = b"\xab" * 32
+    ext_hex = digest_hex(ext_bytes)
+    pid_hex = "cd" * 32
+
+    external_store = tmp_path / "external_store"
+    ext_pid_dir = external_store / DIGEST_SCHEME / ext_hex / pid_hex
+    ext_pid_dir.mkdir(parents=True)
+    (ext_pid_dir / DIGEST_FILENAME).write_bytes(format_merkle_v1(ext_bytes))
+
+    untrusted = tmp_path / "untrusted_bundle"
+    untrusted.mkdir()
+    (untrusted / "proofs").symlink_to(external_store)
+    with pytest.raises(ConfigError):
+        search_repo(repo, str(untrusted))
+    with pytest.raises(ConfigError):
+        search_repo(repo, c1[:8], proofs_dir=untrusted)
+
+    valid_bundle = tmp_path / "valid_bundle"
+    valid_pid_dir = valid_bundle / "proofs" / DIGEST_SCHEME / ext_hex / pid_hex
+    valid_pid_dir.mkdir(parents=True)
+    (valid_pid_dir / DIGEST_FILENAME).write_bytes(format_merkle_v1(ext_bytes))
+    assert [e.digest_hex for e in search_repo(repo, str(valid_bundle)).entries] == [ext_hex]
+    # External `--proofs` lookup stays isolated from local `refs/fossils/records`.
+    assert search_repo(repo, ext_hex[:8], proofs_dir=valid_bundle).entries[0].digest_hex == ext_hex
+    with pytest.raises(ConfigError):
+        search_repo(repo, m1[:8], proofs_dir=valid_bundle)
+
+    # 2. Malformed pending digest_hex and non-hex records tree entries fail closed with ConfigError.
     pending_root = repo.common_dir / "fossils" / "pending"
     bad_pending = pending_root / "bad-pending"
     bad_pending.mkdir(parents=True)
@@ -229,7 +258,7 @@ def test_search_rejects_malformed_digests_and_isolates_external_pool(
     with pytest.raises(ConfigError):
         search_repo(repo, "deadbeef")
 
-    # 2. Duplicate digest across refs/fossils/records and local pending resolves without ambiguity.
+    # Duplicate digest across records and local pending resolves without ambiguity.
     dup_pending = pending_root / "dup-pending"
     dup_pending.mkdir(parents=True)
     (dup_pending / "meta.json").write_text(
@@ -240,19 +269,7 @@ def test_search_rejects_malformed_digests_and_isolates_external_pool(
     assert dup_report.entries[0].digest_hex == m1
     assert {p.status for p in dup_report.entries[0].proofs} == {"confirmed", "pending"}
 
-    # 3. External --proofs lookup isolates from local refs/fossils/records (include_records=False).
-    ext_m = "b" * 64
-    ext_dir = tmp_path / "ext_proof"
-    ext_dir.mkdir()
-    (ext_dir / DIGEST_FILENAME).write_bytes(format_merkle_v1(bytes.fromhex(ext_m)))
-
-    ext_report = search_repo(repo, ext_m[:8], proofs_dir=ext_dir)
-    assert ext_report.entries[0].digest_hex == ext_m
-    with pytest.raises(ConfigError):
-        search_repo(repo, m1[:8], proofs_dir=ext_dir)
-
-    # 4. Non-hex refs/fossils/records:proofs/merkle-v1 tree name fails closed with ConfigError
-    # (never unhandled ValueError in _digest_wire_str).
+    # Non-hex `refs/fossils/records:proofs/merkle-v1` tree name never crashes with ValueError.
     (bad_pending / "meta.json").unlink()
     blob_oid = repo.hash_object_write(b"stub")
     leaf = repo.mktree([TreeEntry("100644", "blob", blob_oid, b"digest.merkle-v1")])

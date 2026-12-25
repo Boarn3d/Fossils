@@ -12,7 +12,7 @@ from fossils.config import Config
 from fossils.git import CommitSummary, ConfigError, FossilsError, Repo, redact_url
 from fossils.merkle import DIGEST_SCHEME
 from fossils.ots import describe_ots_verification
-from fossils.records import RECORDS_REF, align_digests_to_commits
+from fossils.records import RECORDS_REF, align_digests_to_commits, load_snapshot_tree_oids
 from fossils.signing import derive_public_key, public_key_fingerprint, resolve_signing_key_path
 from fossils.stamp import list_pending_entries
 from fossils.sync import REMOTE_RECORDS_REF, REMOTE_WORK_REF
@@ -170,12 +170,7 @@ def _collect_confirmed_items(repo: Repo) -> tuple[int, tuple[AlignedProofItem, .
         return 0, ()
 
     total_proofs = sum(len(pids) for pids in pids_by_m.values())
-    snapshot_tree_oids: dict[str, str] = {}
-    snaps_oid = repo.resolve_ref(f"{records_oid}:snapshots/{DIGEST_SCHEME}")
-    if snaps_oid is not None:
-        for entry in repo.ls_tree(snaps_oid):
-            if entry.obj_type == "tree":
-                snapshot_tree_oids[entry.path.decode("ascii", errors="replace")] = entry.oid
+    snapshot_tree_oids = load_snapshot_tree_oids(repo, records_oid)
 
     work_commits = repo.list_work_commits()
     commit_rank = {commit.oid: idx for idx, commit in enumerate(work_commits)}
