@@ -11,6 +11,8 @@ import socket
 import struct
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -29,7 +31,7 @@ from fossils.ots import (
     parse_raw_block_header,
     serialize_ots_proof,
 )
-from fossils.ots.verifier import _http_request
+from fossils.ots.verifier import _build_hardened_opener, _http_request, _sanitize_remote_text
 from fossils.ots.wire import (
     OP_APPEND,
     OP_HEXLIFY,
@@ -178,7 +180,7 @@ def test_public_quorum_verifier_consensus_degradation_disagreement_and_cache(
     call_counts = {"total": 0}
     mode = {"scenario": "all_ok"}
 
-    def _fake_http_get(url: str, *, timeout: float = 15.0) -> bytes:
+    def _fake_http_get(url: str, *, timeout: float = 15.0, allow_http: bool = False) -> bytes:
         call_counts["total"] += 1
         scen = mode["scenario"]
         if scen == "one_down" and "blockcypher.com" in url:
@@ -553,13 +555,70 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
         "https://example.com/api\r\nX-Injected: 1",
         "https://example.com/api bad",
         "http://127.0.0.1:8332\n",
+        "https://example.com\\evil",
+        "https://ex\u00e1mple.com/api",
     ):
-        with pytest.raises(ConfigError, match="whitespace or control character"):
+        with pytest.raises(ConfigError, match="invalid character in URL"):
             BitcoinCoreRpcVerifier(rpc_url=bad_url)
-    with pytest.raises(ConfigError, match="whitespace or control character"):
+    with pytest.raises(ConfigError, match="invalid character in URL"):
         PublicQuorumVerifier(sources=["https://example.com/api\r\n"], quorum=1)
-    with pytest.raises(ConfigError, match="whitespace or control character"):
+    with pytest.raises(ConfigError, match="invalid character in URL"):
         NativeOtsBackend(calendars=["https://cal.example/foo bar"])
+
+    # Empty host / invalid port fail cleanly as FossilsError/ConfigError/VerificationError (never raw ValueError).
+    with pytest.raises(ConfigError, match="unsupported URL scheme or host"):
+        BitcoinCoreRpcVerifier(rpc_url="https://:443")
+    with pytest.raises(ConfigError, match="invalid port"):
+        BitcoinCoreRpcVerifier(rpc_url="http://127.0.0.1:99999")
+    with pytest.raises(ConfigError, match="invalid port"):
+        PublicQuorumVerifier(sources=["https://example.com:abc"], quorum=1)
+    bad_port_ots = serialize_ots_proof(
+        Timestamp(
+            msg=hashlib.sha256(b"bad-port").digest(),
+            attestations=[PendingAttestation("https://alice.btc.calendar.opentimestamps.org:99999")],
+        )
+    )
+    with pytest.raises(VerificationError, match="invalid port"):
+        NativeOtsBackend().upgrade(bad_port_ots)
+
+    # HTTPS-only default rejects plaintext HTTP and omits HTTPHandler entirely.
+    with pytest.raises(FossilsError, match="plaintext HTTP not allowed"):
+        _http_request("http://127.0.0.1:80/block-height/1")
+    https_only_opener = _build_hardened_opener(allow_http=False, bypass_proxy=False)
+    assert not any(isinstance(h, urllib.request.HTTPHandler) for h in https_only_opener.handlers)
+    with pytest.raises(urllib.error.URLError, match="unknown url type"):
+        https_only_opener.open("http://127.0.0.1:80/block-height/1")
+
+    # Error sanitizer redacts proxy credentials, escapes ANSI/OSC control codes, and caps length.
+    sanitized = _sanitize_remote_text("proxy http://alice:s3cr3t@10.0.0.1:8080 failed \x1b]52;c;pwnd\x07")
+    assert "s3cr3t" not in sanitized
+    assert "http://***@10.0.0.1:8080" in sanitized
+    assert "\x1b" not in sanitized
+    assert "\\x1b]52" in sanitized
+    assert len(_sanitize_remote_text("a" * 500, max_len=64)) == 67
+
+    # BitcoinCoreRpcVerifier plaintext HTTP guard: allow loopback/LAN/Tailscale, block public/link-local.
+    for allowed_rpc in (
+        "http://127.0.0.1:8332",
+        "http://[::1]:8332",
+        "http://192.168.1.50:8332",
+        "http://10.0.0.5:8332",
+        "http://100.64.12.34:8332",
+        "http://[fd7a:115c:a1e0::1]:8332",
+        "http://raspi:8332",
+        "http://raspi.ts.net:8332",
+        "http://node.local:8332",
+        "https://btc.example.com:8332",
+    ):
+        BitcoinCoreRpcVerifier(rpc_url=allowed_rpc)
+    for blocked_rpc in (
+        "http://btc.example.com:8332",
+        "http://8.8.8.8:8332",
+        "http://169.254.169.254:8332",
+        "http://0.0.0.0:8332",
+    ):
+        with pytest.raises(ConfigError, match="plaintext HTTP"):
+            BitcoinCoreRpcVerifier(rpc_url=blocked_rpc)
 
     # 2. HTTP 302 redirect is rejected outright (never followed to redirected target!).
     redirect_target_hit = {"hit": False}
@@ -585,7 +644,7 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
     try:
         rport = redir_srv.server_address[1]
         with pytest.raises(FossilsError, match="unexpected HTTP 302 redirect"):
-            _http_request(f"http://127.0.0.1:{rport}/block-height/1", timeout=5.0)
+            _http_request(f"http://127.0.0.1:{rport}/block-height/1", timeout=5.0, allow_http=True)
         assert redirect_target_hit["hit"] is False
     finally:
         redir_srv.shutdown()
@@ -616,7 +675,7 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
     slow_thread.start()
     try:
         with pytest.raises(FossilsError, match="timed out"):
-            _http_request(f"http://127.0.0.1:{sport}/slow", timeout=0.25)
+            _http_request(f"http://127.0.0.1:{sport}/slow", timeout=0.25, allow_http=True)
     finally:
         stop_slow.set()
         slow_thread.join(timeout=5)

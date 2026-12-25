@@ -12,7 +12,7 @@ from fossils.git import ConfigError, FossilsError, VerificationError, redact_url
 from fossils.ots.verifier import (
     _LOCAL_HTTP_HOSTS,
     _http_request,
-    _reject_unsafe_url_chars,
+    _parse_and_validate_url,
     BitcoinVerifier,
     PublicQuorumVerifier,
 )
@@ -51,14 +51,13 @@ def _validate_calendar_url(
     allow_localhost_http: bool,
     error_cls: type[FossilsError],
 ) -> str:
-    _reject_unsafe_url_chars(url, error_cls)
+    parsed = _parse_and_validate_url(url, error_cls=error_cls)
     cleaned = url.rstrip("/")
-    parsed = urllib.parse.urlsplit(cleaned)
     if parsed.username is not None or parsed.password is not None:
         raise error_cls(f"credentials not allowed in OTS calendar URL: {redact_url(cleaned)!r}")
     if parsed.query or parsed.fragment:
         raise error_cls(f"query/fragment not allowed in OTS calendar URL: {redact_url(cleaned)!r}")
-    if parsed.scheme == "https" and parsed.netloc:
+    if parsed.scheme == "https":
         return cleaned
     if allow_localhost_http and parsed.scheme == "http" and parsed.hostname in _LOCAL_HTTP_HOSTS:
         return cleaned
@@ -73,6 +72,7 @@ def _calendar_request(
     timeout: float,
     body: bytes | None = None,
     allow_404: bool = False,
+    allow_http: bool = False,
 ) -> bytes | None:
     """Perform a hardened, bounded HTTP request against an OTS calendar server."""
     headers = {"Accept": _OTS_ACCEPT}
@@ -86,6 +86,7 @@ def _calendar_request(
         timeout=timeout,
         max_bytes=MAX_OTS_BYTES,
         allow_404=allow_404,
+        allow_http=allow_http,
         bypass_proxy=False,
         error_context=f"calendar {redact_url(calendar_url)}",
     )
@@ -187,6 +188,7 @@ class NativeOtsBackend:
                     method="POST",
                     timeout=self._timeout,
                     body=commitment,
+                    allow_http=self._allow_localhost_http,
                 ): cal
                 for cal in self._calendars
             }
@@ -248,6 +250,7 @@ class NativeOtsBackend:
                     method="GET",
                     timeout=self._timeout,
                     allow_404=True,
+                    allow_http=self._allow_localhost_http,
                 ): (node, cal_url)
                 for node, cal_url, commit_hex in tasks
             }

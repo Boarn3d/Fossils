@@ -186,13 +186,14 @@ For multi-device signing keys, append extra fingerprints to `[keys].trusted_fing
 | **Encrypted remote host** | Ciphertext sizes, `.part` chunk counts, push timestamps/frequency, outer commit history, and account/network metadata (no traffic obfuscation or anonymity) | Plaintext work contents, original filenames, private commit messages, and inner Git history (protected by `age` AEAD) |
 | **Public proofs branch (`publish`)** | `digest.merkle-v1`, `author.pub`, `work.sig`, `signed.ots`, `README.md`, and `VERIFY.md` (allows third parties to match candidate work or link records sharing a public key) | Work contents, `snapshots/`, `inclusion.json`, original filenames, and private Git history |
 
-### Guarantees & Assumptions
+### Key Boundaries
 
-- **Existence & signature, not legal authorship**: Proofs establish that a specific work snapshot (or selectively disclosed files within it) and an Ed25519 signature over its Merkle root existed no later than a Bitcoin block time. Real-world identity, independent creation, originality, and legal ownership require separate evidence.
-- **Verification layers & OTS privacy**: Checking `digest.merkle-v1` against `work/` (full snapshot or `proof/inclusion.json` selective disclosure) and verifying `work.sig` against `author.pub` work completely offline. Full timestamp verification checks Bitcoin block headers via either the default 3-of-4 independent public API quorum (`mempool.space`, `blockstream.info`, `mempool.emzy.de`, `blockcypher.com`, verifying 80-byte PoW headers and rejecting any disagreement) or a configured local Bitcoin Core RPC node (highest trust; zero third-party queries). Public API queries never send your work, digest, or signature—only the public Bitcoin block height—though queried API operators can observe your IP address requesting that block height.
-- **Inclusion vs. completeness in selective disclosure**: Selective disclosure (`--only`) proves *inclusion*—that each disclosed file existed with those exact bytes and path in the timestamped snapshot—while hiding undisclosed filenames and contents (exposing `tree_size`, sorted leaf indices, and audit-path sibling hashes). It does **not** prove *completeness* (e.g., that all files in a directory were disclosed or that no other context was omitted); proving full context requires verifying the complete snapshot.
-- **Tamper-evidence ≠ availability or rollback freshness**: Content digests, signatures, timestamps, and G-Set merge rules detect tampering and prevent silent proof stripping during normal sync, but a single untrusted remote cannot cryptographically prove it was not rolled back as a whole to an earlier valid state if your local devices are lost. Managing backup redundancy (e.g. multiple remotes or a second device), comparing `fsck --remote` latest commit dates / public proofs, key custody, and remote uptime remains your responsibility.
-- **Trust assumptions**: Security relies on a trusted local OS environment, proper custody of your SSH signing key and `age` identity, correct implementations of `git`/`openssh`/`age`/`ots`, and Bitcoin consensus / verification node assumptions. See [docs/PROTOCOL.md](./docs/PROTOCOL.md) for the full technical specification.
+- **Existence & signature ≠ legal authorship**: A verified proof shows that exact work bytes (and an Ed25519 signature over their Merkle root) existed no later than a Bitcoin block time; real-world identity, originality, and legal ownership require separate evidence.
+- **Inclusion ≠ completeness (`--only`)**: Selective disclosure proves each disclosed file existed with those exact bytes and path in the timestamped snapshot (while exposing `tree_size`, sorted leaf indices, and sibling hashes), but does not prove that no other files or context were omitted.
+- **Tamper-evidence ≠ rollback freshness or key revocation**: Digests and G-Set rules detect tampering and proof stripping during sync, but a single untrusted remote can still be rolled back as a whole if local devices are lost (keep redundant remotes/devices or cross-check against `publish`), and removing an `age` key with `epush --full` does not revoke access to previously copied ciphertext history.
+- **Public OTS & Bitcoin API metadata**: Default timestamping and 3-of-4 public API verification never send work contents, raw digests, or signatures, but queried calendars/APIs can observe your outbound IP and the queried block height. Configure `[ots].verify_mode = "bitcoin_rpc"` against your own Bitcoin Core node (local, SSH tunnel, or Tailscale/LAN) for zero third-party queries.
+
+For the full threat model, network/HTTP client hardening, and cryptographic boundaries, see [docs/SECURITY.md](./docs/SECURITY.md).
 
 ## Development Setup & Tests
 
@@ -205,6 +206,7 @@ pytest
 ## Specification & Contributing
 
 - [docs/PROTOCOL.md](./docs/PROTOCOL.md) — Exact cryptographic formats, encrypted sync bundle layout, and manual recovery without Fossils.
+- [docs/SECURITY.md](./docs/SECURITY.md) — Threat model, non-obvious cryptographic boundaries, network/HTTP client hardening, and privacy trade-offs.
 - [docs/SYNC_MATRIX.md](./docs/SYNC_MATRIX.md) — Formal state-transition specification and decision matrices for `epush` / `epull` mapped 1-to-1 to integration test suites.
 - [docs/ROADMAP.md](./docs/ROADMAP.md) — Upcoming engineering priorities and architectural boundaries.
 - [AGENTS.md](./AGENTS.md) — Engineering guidelines and minimalist code style rules.

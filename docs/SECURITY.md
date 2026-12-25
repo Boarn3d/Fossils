@@ -1,0 +1,73 @@
+# Fossils Security Model & Boundaries
+
+This document describes what Fossils enforces cryptographically and at the network/process boundary, alongside the non-obvious limits where users must make deliberate architectural trade-offs.
+
+For wire/storage formats and manual disaster recovery, see [docs/PROTOCOL.md](./PROTOCOL.md). For sync state transitions, see [docs/SYNC_MATRIX.md](./SYNC_MATRIX.md).
+
+---
+
+## 1. Threat Model at a Glance
+
+| Threat | How Fossils Defends Against It |
+| --- | --- |
+| **Proof forgery or backdating** | RFC 6962 `merkle-v1` root + OpenSSH Ed25519 signature (`fossils-v2`) + Bitcoin OpenTimestamps (`signed.ots`). Every Bitcoin attestation branch in `.ots` is verified; a proof cannot smuggle a fake earlier height. |
+| **Silent proof stripping across devices** | `refs/fossils/records` is a grow-only G-Set verified across full history (`validate_records_history`); pulling or pushing a history that drops admitted proofs fails closed. |
+| **Ciphertext eavesdropping / tampering on sync remote** | `age` AEAD encryption over Git bundles (`base.age`, `delta/*.age`). The inner `base.age` also seals `refs/fossils/recipients` so recipient-set drift is detected without leaking outer metadata. |
+| **Work leakage on public proof branch** | `publish` builds an isolated tree via Git plumbing (`hash-object` / `mktree` / `commit-tree`) containing only `README.md`, `VERIFY.md`, and `proofs/`—never work files, snapshots, `inclusion.json`, or private Git history. |
+| **Host Git config / hook / ignore interference** | Isolated Git env (`GIT_TERMINAL_PROMPT=0`, `GIT_NO_REPLACE_OBJECTS=1`, stripped `GIT_*` overrides), `--no-overwrite-ignore`, `--no-squash`, post-condition checks, and explicit refusal of Git LFS pointer stubs and shallow clones. |
+| **Malicious HTTP/OTS server or network MITM** | Zero-`shell=True` subprocesses, minimal HTTPS-only `urllib` opener (TLS ≥ 1.2, zero 3xx redirects, no `file://`/`ftp://`), strict OTS calendar whitelist, bounded wire parser, response byte/time caps, 3-of-4 independent public API quorum, and terminal control-character sanitization. |
+
+---
+
+## 2. Non-Obvious Cryptographic & Operational Boundaries
+
+These are properties users often assume a timestamping or encrypted-backup tool provides, which cannot be guaranteed by cryptography alone:
+
+1. **Existence and signature ≠ legal authorship**
+   A verified proof proves that exact bytes (at exact paths) and a signature from a specific Ed25519 key existed no later than the Bitcoin block time. Proving real-world identity, independent creation, originality, or legal copyright ownership requires external evidence linking you to the public key.
+
+2. **Selective disclosure proves *inclusion*, not *completeness***
+   `fossils export --only` proves that each disclosed file existed with those exact bytes and path inside the timestamped snapshot, while hiding undisclosed filenames and contents. It still reveals `tree_size`, sorted leaf indices, and Merkle audit-path sibling hashes, and it **cannot** prove that you disclosed every file in a directory or omitted no context. Proving complete context requires verifying the full snapshot.
+
+3. **Multi-calendar OTS anchoring & earliest-block verification**
+   `fossils stamp` submits a locally salted commitment (`SHA256(SHA256(signed_bytes) || 16B_nonce)`) concurrently to multiple OpenTimestamps calendar pools and merges all pending branches into one `.ots` tree. Different calendars often anchor into different Bitcoin blocks (e.g. blocks `N`, `N+1`, `N+2`). During `verify_strict`, Fossils verifies **every** Bitcoin attestation branch in the tree (rejecting the entire proof if any branch fails) and reports `min(height)`—mathematically valid because an existence proof establishes *"no later than the earliest verified block"*, while later branches remain preserved as redundant witnesses.
+
+4. **Public API quorum vs. local Bitcoin Core RPC**
+   - **Default (`public_quorum`, 3-of-4)**: Queries 4 independent public Bitcoin APIs (`mempool.space`, `blockstream.info`, `mempool.emzy.de`, `blockcypher.com`), verifies each returned 80-byte raw block header's double-SHA-256 hash and `nBits` PoW target locally, and fails closed immediately on **any** disagreement between responding sources.
+   - **Important nuance**: Validating a single 80-byte header locally proves structural integrity and PoW against its own `nBits`, not the cumulative work of the entire chain. Protection against a difficulty-downgrade fake header rests on TLS + 3-of-4 independent operators not colluding or being simultaneously MITMed.
+   - **Highest trust (`bitcoin_rpc`)**: Point `[ots].verify_mode = "bitcoin_rpc"` at your own Bitcoin Core full node (localhost, SSH port-forward, LAN, or Tailscale/WireGuard) to eliminate third-party trust and block-height query leakage completely.
+
+5. **Tamper-evidence ≠ rollback freshness or availability**
+   Digests, signatures, and G-Set merge rules detect tampering and silent proof deletion during normal sync, but a single untrusted remote can still roll back the entire repository to an older valid snapshot without cryptographic contradiction if all local devices are lost. Defend against remote rollback by keeping multiple independent remotes or devices, or comparing `fossils fsck --remote` (`latest_work` commit dates and proof counts) against a separate `publish` branch.
+
+6. **Removing an `age` key does not revoke past ciphertext**
+   Running `fossils epush --full` after removing a compromised or retired `age` recipient re-encrypts the new `base.age` so future backups exclude that key, but anyone who already copied earlier ciphertext from the remote or host backups can still decrypt those historical snapshots.
+
+7. **Crash atomicity vs. hardware power-loss durability**
+   Fossils uses staged directory renames (`pending/`, `export`), atomic Git ref updates, and non-destructive cache swaps so crashes, network drops, or aborted runs leave previously committed state intact. Fossils does not issue explicit `fsync` barriers or override Git's `core.fsync`; sudden hardware power-loss durability depends on the host OS, filesystem, and Git settings.
+
+---
+
+## 3. Network & Client Hardening
+
+Fossils' built-in pure-Python HTTP client ([src/fossils/ots/verifier.py](../src/fossils/ots/verifier.py), [src/fossils/ots/backend_native.py](../src/fossils/ots/backend_native.py)) is intentionally minimal and fail-closed:
+
+- **Zero shell invocation**: Every external command (`git`, `age`, `ssh-keygen`, optional `ots` CLI) uses argv lists with `shell=False`. Network responses are never passed to subprocesses or filesystem paths.
+- **Minimal `urllib` opener**: Constructed from a strict handler allowlist—no `FileHandler`, `FTPHandler`, `DataHandler`, `HTTPCookieProcessor`, or automatic `~/.netrc` credential loading. `HTTPHandler` is omitted entirely for HTTPS-only callers (public Bitcoin APIs and production OTS calendars).
+- **TLS & redirects**: Enforces `TLSv1.2+` with system CA and hostname verification. Every HTTP 3xx redirect is rejected outright (`_NoRedirectHandler`), preventing calendar-whitelist bypass and SSRF pivots.
+- **Strict URL parsing**: Rejects non-ASCII characters, whitespace, control characters, backslashes (`\`), missing hostnames, invalid/out-of-range ports, embedded credentials, and unexpected query/fragment strings before opening any socket.
+- **Calendar whitelist**: `stamp` and `upgrade` refuse to contact any `PendingAttestation` URI outside configured `[ots].calendars` (plus official upstream `*.calendar.{opentimestamps.org,eternitywall.com,catallaxy.com}` only when default official pools are configured).
+- **Resource bounds**: Enforces strict response byte caps (`64 KiB` for Bitcoin APIs/RPC; `1 MiB` for `.ots` payloads), OTS tree depth/node caps, and a wall-clock read deadline to defeat Slowloris drip-feeds. `urllib` does not auto-decompress `gzip`/`deflate`, avoiding decompression bombs.
+- **Private RPC protection**: `BitcoinCoreRpcVerifier` always bypasses system `HTTP_PROXY` (`ProxyHandler({})`) so RPC Basic Auth credentials never leak to external proxies and local/SSH-tunnel/LAN/Tailscale links route directly. Plaintext `http://` RPC URLs are restricted in code to loopback, RFC 1918 private LANs, Tailscale/CGNAT (`100.64.0.0/10`), IPv6 ULA (`fc00::/7`), and internal/Tailscale hostnames (single-label names, `.local`, `.lan`, `.home.arpa`, `.ts.net`); public hosts require `https://`.
+- **Error hygiene**: Remote error text and caught network exceptions pass through credential redaction (`redact_url`), terminal control-character escaping (blocking ANSI/OSC escape injection), and length truncation before reaching `stderr`.
+
+---
+
+## 4. Network & Metadata Privacy
+
+| Channel | What External Parties Can See | What Remains Hidden | How to Tighten |
+| --- | --- | --- | --- |
+| **Encrypted sync remote** | Ciphertext sizes, `.part` counts, push timestamps/frequency, outer commit history, account/IP metadata | Work contents, filenames, private commit messages, inner Git history, recipient list | Use a self-hosted remote or VPN/SSH proxy; Fossils does not pad traffic |
+| **Public proofs branch** | `digest.merkle-v1`, `author.pub`, `work.sig`, `signed.ots` (enables candidate verification and cross-record key linkage) | Work contents, `snapshots/`, `inclusion.json`, filenames, private Git history | Publish only selected versions or use separate signing keys per project |
+| **OTS public calendars** | Outbound IP, request timestamp, `User-Agent: fossils`, and correlation between `stamp` and `upgrade` for the same salted commitment | Work contents, raw Merkle root, and cross-stamp document linkage (protected by 16-byte local random nonce) | Route via `HTTPS_PROXY` (e.g. trusted VPN or local Tor HTTP tunnel) |
+| **Public Bitcoin APIs (default)** | Outbound IP querying a specific Bitcoin block height across the configured API providers (plus system DNS & TLS SNI) | Work contents, digests, signatures, and proof IDs | Switch to `[ots].verify_mode = "bitcoin_rpc"` with your own Bitcoin Core node |

@@ -7,6 +7,7 @@ import concurrent.futures
 import datetime
 import hashlib
 import http.client
+import ipaddress
 import json
 import re
 import ssl
@@ -30,6 +31,8 @@ _HEX160_RE = re.compile(r"\A[0-9a-fA-F]{160}\Z")
 # Bitcoin mainnet maximum PoW target (compact bits 0x1d00ffff).
 _BITCOIN_MAX_TARGET = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
 _LOCAL_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")  # Tailscale / RFC 6598
+_PRIVATE_RPC_HOST_SUFFIXES = (".local", ".lan", ".home.arpa", ".ts.net")
 
 DEFAULT_BITCOIN_RPC_URL = "http://127.0.0.1:8332"
 DEFAULT_PUBLIC_SOURCES: tuple[str, ...] = (
@@ -50,6 +53,58 @@ _USER_AGENT = "fossils"
 _READ_CHUNK_BYTES = 8192
 
 
+def _sanitize_remote_text(text: str, *, max_len: int = 256) -> str:
+    """Redact URL credentials, escape terminal control characters, and bound error length."""
+    cleaned = redact_url(text)
+    sanitized = "".join(
+        f"\\x{ord(ch):02x}" if (ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F) else ch
+        for ch in cleaned
+    )
+    if len(sanitized) > max_len:
+        return sanitized[:max_len] + "..."
+    return sanitized
+
+
+def _is_private_rpc_host(hostname: str) -> bool:
+    """Allow plaintext HTTP RPC only on loopback, private/Tailscale IPs, or local/VPN names."""
+    host = hostname.lower().rstrip(".")
+    if host in _LOCAL_HTTP_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host or any(
+            host.endswith(suffix) and len(host) > len(suffix)
+            for suffix in _PRIVATE_RPC_HOST_SUFFIXES
+        )
+    if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+        return False
+    if ip.is_loopback or ip.is_private:
+        return True
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET
+
+
+def _parse_and_validate_url(
+    url: str,
+    *,
+    error_cls: type[FossilsError],
+) -> urllib.parse.SplitResult:
+    """Strictly parse an ASCII HTTP(S) URL with valid hostname and port (no whitespace/backslash)."""
+    if not url or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch == "\\" for ch in url):
+        raise error_cls(
+            f"invalid character in URL (printable ASCII without whitespace/backslash required): "
+            f"{_sanitize_remote_text(url)!r}"
+        )
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise error_cls(f"unsupported URL scheme or host: {_sanitize_remote_text(url)!r}")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise error_cls(f"invalid port in URL {_sanitize_remote_text(url)!r}: {exc}") from exc
+    return parsed
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Fail closed on any HTTP 3xx redirect to prevent whitelist bypass and SSRF."""
 
@@ -65,24 +120,27 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise FossilsError(f"unexpected HTTP {code} redirect from {redact_url(req.full_url)}")
 
 
-def _build_hardened_opener(*, bypass_proxy: bool) -> urllib.request.OpenerDirector:
-    """Build an HTTP/HTTPS-only opener (TLS >= 1.2, zero redirects, no file/ftp handlers)."""
+def _build_hardened_opener(*, allow_http: bool, bypass_proxy: bool) -> urllib.request.OpenerDirector:
+    """Build a minimal opener (TLS >= 1.2, zero redirects, no file/ftp, optional HTTPHandler)."""
     tls_ctx = ssl.create_default_context()
     tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 
+    if bypass_proxy:
+        proxies: dict[str, str] = {}
+    else:
+        allowed_proxy_keys = ("http", "https", "no") if allow_http else ("https", "no")
+        proxies = {k: v for k, v in urllib.request.getproxies().items() if k in allowed_proxy_keys}
+
     opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.ProxyHandler({}) if bypass_proxy else urllib.request.ProxyHandler())
-    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(urllib.request.ProxyHandler(proxies))
+    opener.add_handler(urllib.request.UnknownHandler())
+    if allow_http:
+        opener.add_handler(urllib.request.HTTPHandler())
     opener.add_handler(urllib.request.HTTPSHandler(context=tls_ctx))
     opener.add_handler(urllib.request.HTTPErrorProcessor())
     opener.add_handler(_NoRedirectHandler())
     opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
     return opener
-
-
-def _reject_unsafe_url_chars(url: str, error_cls: type[FossilsError]) -> None:
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
-        raise error_cls(f"whitespace or control character not allowed in URL: {redact_url(url)!r}")
 
 
 def _http_request(
@@ -94,20 +152,20 @@ def _http_request(
     timeout: float = _HTTP_TIMEOUT_SECONDS,
     max_bytes: int = _MAX_HTTP_BYTES,
     allow_404: bool = False,
+    allow_http: bool = False,
     bypass_proxy: bool = False,
     error_context: str | None = None,
 ) -> bytes | None:
     """Execute a hardened, redirect-free, size- and total-time-bounded HTTP(S) request."""
-    _reject_unsafe_url_chars(url, FossilsError)
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise FossilsError(f"unsupported URL scheme or host: {redact_url(url)!r}")
+    parsed = _parse_and_validate_url(url, error_cls=FossilsError)
+    if parsed.scheme == "http" and not allow_http:
+        raise FossilsError(f"plaintext HTTP not allowed for {_sanitize_remote_text(url)!r}")
 
     req_headers = {"User-Agent": _USER_AGENT}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
-    opener = _build_hardened_opener(bypass_proxy=bypass_proxy)
+    opener = _build_hardened_opener(allow_http=allow_http, bypass_proxy=bypass_proxy)
     label = error_context or redact_url(url)
     deadline = time.monotonic() + timeout
 
@@ -138,7 +196,7 @@ def _http_request(
             return None
         raise FossilsError(f"HTTP {exc.code} from {label}") from exc
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-        raise FossilsError(f"request failed for {label}: {exc}") from exc
+        raise FossilsError(f"request failed for {label}: {_sanitize_remote_text(str(exc))}") from exc
     return bytes(buf)
 
 
@@ -209,23 +267,39 @@ def parse_raw_block_header(
     )
 
 
-def _http_get_bytes(url: str, *, timeout: float = _HTTP_TIMEOUT_SECONDS) -> bytes:
-    data = _http_request(url, method="GET", timeout=timeout, max_bytes=_MAX_HTTP_BYTES)
+def _http_get_bytes(
+    url: str,
+    *,
+    timeout: float = _HTTP_TIMEOUT_SECONDS,
+    allow_http: bool = False,
+) -> bytes:
+    data = _http_request(
+        url, method="GET", timeout=timeout, max_bytes=_MAX_HTTP_BYTES, allow_http=allow_http
+    )
     assert data is not None
     return data
 
 
-def _fetch_esplora_header(label: str, base_url: str, height: int, timeout: float) -> BlockHeader:
+def _fetch_esplora_header(
+    label: str,
+    base_url: str,
+    height: int,
+    timeout: float,
+    *,
+    allow_http: bool = False,
+) -> BlockHeader:
     base = base_url.rstrip("/")
-    hash_text = _http_get_bytes(f"{base}/block-height/{height}", timeout=timeout).decode(
-        "ascii", errors="strict"
-    ).strip()
+    hash_text = _http_get_bytes(
+        f"{base}/block-height/{height}", timeout=timeout, allow_http=allow_http
+    ).decode("ascii", errors="strict").strip()
     if _HEX64_RE.fullmatch(hash_text) is None:
-        raise VerificationError(f"invalid block hash returned by {label}: {hash_text!r}")
+        raise VerificationError(
+            f"invalid block hash returned by {label}: {_sanitize_remote_text(hash_text)!r}"
+        )
 
-    header_hex = _http_get_bytes(f"{base}/block/{hash_text}/header", timeout=timeout).decode(
-        "ascii", errors="strict"
-    ).strip()
+    header_hex = _http_get_bytes(
+        f"{base}/block/{hash_text}/header", timeout=timeout, allow_http=allow_http
+    ).decode("ascii", errors="strict").strip()
     if _HEX160_RE.fullmatch(header_hex) is None:
         raise VerificationError(f"invalid 80-byte block header hex returned by {label}")
     return parse_raw_block_header(
@@ -292,33 +366,35 @@ def _fetch_blockcypher_header(height: int, timeout: float) -> BlockHeader:
 
 
 def _validate_public_source_entry(entry: str) -> tuple[str, Callable[[int, float], BlockHeader]]:
-    _reject_unsafe_url_chars(entry, ConfigError)
     if entry in _BUILTIN_ESPLORA_BASES:
         base_url = _BUILTIN_ESPLORA_BASES[entry]
         return entry, lambda h, t, lbl=entry, url=base_url: _fetch_esplora_header(lbl, url, h, t)
     if entry == "blockcypher.com":
         return entry, _fetch_blockcypher_header
 
-    cleaned = entry
-    parsed = urllib.parse.urlsplit(cleaned)
+    parsed = _parse_and_validate_url(entry, error_cls=ConfigError)
     if parsed.username is not None or parsed.password is not None:
         raise ConfigError(
-            f"credentials not allowed in [ots].public_sources URL: {redact_url(cleaned)!r}"
+            f"credentials not allowed in [ots].public_sources URL: {redact_url(entry)!r}"
         )
     if parsed.query or parsed.fragment:
         raise ConfigError(
-            f"query/fragment not allowed in [ots].public_sources URL: {redact_url(cleaned)!r}"
+            f"query/fragment not allowed in [ots].public_sources URL: {redact_url(entry)!r}"
         )
-    if parsed.scheme == "https" and parsed.netloc:
-        label = redact_url(cleaned).rstrip("/")
-        return label, lambda h, t, lbl=label, url=cleaned: _fetch_esplora_header(lbl, url, h, t)
+    if parsed.scheme == "https":
+        label = redact_url(entry).rstrip("/")
+        return label, lambda h, t, lbl=label, url=entry: _fetch_esplora_header(
+            lbl, url, h, t, allow_http=False
+        )
     if parsed.scheme == "http" and parsed.hostname in _LOCAL_HTTP_HOSTS:
-        label = redact_url(cleaned).rstrip("/")
-        return label, lambda h, t, lbl=label, url=cleaned: _fetch_esplora_header(lbl, url, h, t)
+        label = redact_url(entry).rstrip("/")
+        return label, lambda h, t, lbl=label, url=entry: _fetch_esplora_header(
+            lbl, url, h, t, allow_http=True
+        )
 
     raise ConfigError(
-        f"unsupported [ots].public_sources entry {entry!r}; use a built-in source "
-        f"({', '.join(DEFAULT_PUBLIC_SOURCES)}) or an HTTPS Esplora API base URL"
+        f"unsupported [ots].public_sources entry {_sanitize_remote_text(entry)!r}; use a built-in "
+        f"source ({', '.join(DEFAULT_PUBLIC_SOURCES)}) or an HTTPS Esplora API base URL"
     )
 
 
@@ -419,16 +495,24 @@ class BitcoinCoreRpcVerifier:
         rpc_password: str | None = None,
         timeout: float = _HTTP_TIMEOUT_SECONDS,
     ) -> None:
-        _reject_unsafe_url_chars(rpc_url, ConfigError)
-        parsed = urllib.parse.urlsplit(rpc_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ConfigError(f"invalid [ots].bitcoin_rpc_url: {redact_url(rpc_url)!r}")
+        parsed = _parse_and_validate_url(rpc_url, error_cls=ConfigError)
         if parsed.username is not None or parsed.password is not None:
             raise ConfigError(
                 "do not embed credentials in [ots].bitcoin_rpc_url; "
                 "use [ots].bitcoin_rpc_cookie or FOSSILS_BITCOIN_RPC_PASSWORD"
             )
+        if parsed.query or parsed.fragment:
+            raise ConfigError(
+                f"query/fragment not allowed in [ots].bitcoin_rpc_url: {redact_url(rpc_url)!r}"
+            )
+        if parsed.scheme == "http" and not _is_private_rpc_host(parsed.hostname or ""):
+            raise ConfigError(
+                f"plaintext HTTP [ots].bitcoin_rpc_url is only allowed for loopback, private/LAN, "
+                f"or Tailscale/VPN hosts (got {redact_url(rpc_url)!r}); use HTTPS, an SSH tunnel, "
+                f"or a private WireGuard/Tailscale address"
+            )
         self._url = rpc_url
+        self._allow_http = parsed.scheme == "http"
         self._cookie_path = cookie_path
         self._rpc_user = rpc_user
         self._rpc_password = rpc_password
@@ -476,6 +560,7 @@ class BitcoinCoreRpcVerifier:
             body=body,
             timeout=self._timeout,
             max_bytes=_MAX_HTTP_BYTES,
+            allow_http=self._allow_http,
             bypass_proxy=True,
             error_context=f"Bitcoin Core RPC {method} at {redact_url(self._url)}",
         )
@@ -487,7 +572,9 @@ class BitcoinCoreRpcVerifier:
         if not isinstance(payload, dict):
             raise VerificationError(f"unexpected JSON response from Bitcoin Core RPC {method}")
         if payload.get("error") is not None:
-            raise FossilsError(f"Bitcoin Core RPC {method} error: {payload['error']}")
+            raise FossilsError(
+                f"Bitcoin Core RPC {method} error: {_sanitize_remote_text(str(payload['error']))}"
+            )
         return payload.get("result")
 
     def get_block_header(self, height: int) -> BlockHeader:
