@@ -10,7 +10,7 @@ import pytest
 from conftest import write_config
 
 from fossils.config import Config
-from fossils.git import ConfigError, Repo, VerificationError
+from fossils.git import ConfigError, FossilsError, Repo, VerificationError
 from fossils.signing import (
     derive_public_key,
     normalize_public_key,
@@ -183,3 +183,72 @@ def test_trusted_fingerprint_set_require_non_empty(tmp_git_repo: Path) -> None:
         match=r"no trusted fingerprints configured",
     ):
         trusted_fingerprint_set(repo, cfg, require_non_empty=True)
+
+
+def test_sign_digest_passphrase_key_fails_non_interactively_and_prompts_on_tty(
+    tmp_path: Path,
+) -> None:
+    import fcntl
+    import os
+    import pty
+    import select
+    import sys
+    import termios
+
+    key_path = tmp_path / "pass_ed25519"
+    passphrase = "test-passphrase-123"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", passphrase, "-f", str(key_path), "-q"],
+        check=True,
+        capture_output=True,
+    )
+    digest = b"merkle-v1:vUmipNhRdKHF9gLh9fGUYjyugK3rN/m52ELluN2Pdu0=\n"
+    author_pub = derive_public_key(key_path)
+
+    # Non-interactive invocation fails fast with FossilsError instead of hanging.
+    with pytest.raises(FossilsError, match="passphrase"):
+        sign_digest(digest, key_path)
+
+    # Interactive PTY invocation prompts for passphrase and produces a valid signature.
+    sig_out = tmp_path / "out.sig"
+    master, slave = pty.openpty()
+
+    def _set_ctty() -> None:
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import pathlib, sys; "
+                "from fossils.signing import sign_digest; "
+                "sig = sign_digest(sys.argv[1].encode(), pathlib.Path(sys.argv[2])); "
+                "pathlib.Path(sys.argv[3]).write_bytes(sig)"
+            ),
+            digest.decode("ascii"),
+            str(key_path),
+            str(sig_out),
+        ],
+        stdin=slave,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        preexec_fn=_set_ctty,
+    )
+    os.close(slave)
+    try:
+        ready, _, _ = select.select([master], [], [], 5.0)
+        assert ready, "expected ssh-keygen passphrase prompt on PTY"
+        prompt = os.read(master, 4096)
+        assert b"passphrase" in prompt.lower()
+        os.write(master, f"{passphrase}\n".encode("ascii"))
+        _, err = proc.communicate(timeout=10)
+    finally:
+        os.close(master)
+
+    assert proc.returncode == 0, err.decode("utf-8", errors="replace")
+    verify_signature(digest, author_pub, sig_out.read_bytes())

@@ -278,9 +278,12 @@ def test_cli_stamp_export_verify_and_arg_validation(
     assert main(["stamp", "HEAD", "--update"]) == 2
     capsys.readouterr()
 
-    # stamp -> creates pending.
+    # stamp -> creates pending and prints signer fingerprint.
+    expected_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
     assert main(["stamp"]) == 0
-    assert "pending created:" in capsys.readouterr().out
+    stamp_out = capsys.readouterr().out
+    assert "pending created:" in stamp_out
+    assert f"signer: {expected_fp}" in stamp_out
 
     # confirm + stamp --update -> admits.
     backend.confirmed = True

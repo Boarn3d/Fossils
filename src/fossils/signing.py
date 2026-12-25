@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -170,12 +171,18 @@ def sign_digest(digest_bytes: bytes, signing_key: Path) -> bytes:
     with tempfile.TemporaryDirectory(prefix="fossils-sign-") as tmpdir:
         msg_path = Path(tmpdir) / "digest.merkle-v1"
         msg_path.write_bytes(digest_bytes)
-        proc = _run_ssh_keygen(
-            ["-Y", "sign", "-f", str(signing_key), "-n", SIGNATURE_NAMESPACE, str(msg_path)]
-        )
+        args = ["-Y", "sign", "-f", str(signing_key), "-n", SIGNATURE_NAMESPACE, str(msg_path)]
+        proc = _run_ssh_keygen(args)
         if proc.returncode != 0:
             stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise FossilsError(f"ssh-keygen -Y sign failed: {stderr}")
+            if sys.stdin.isatty() and "passphrase" in stderr.lower():
+                try:
+                    proc = subprocess.run(["ssh-keygen", *args], capture_output=True, check=False)
+                except FileNotFoundError as exc:
+                    raise FossilsError("ssh-keygen executable not found in PATH") from exc
+                stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            if proc.returncode != 0:
+                raise FossilsError(f"ssh-keygen -Y sign failed: {stderr}")
         sig_path = Path(f"{msg_path}.sig")
         if not sig_path.is_file():
             raise FossilsError("ssh-keygen -Y sign did not produce signature file")

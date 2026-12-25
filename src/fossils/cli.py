@@ -19,7 +19,12 @@ from fossils.fsck import format_fsck, run_fsck
 from fossils.git import ConfigError, FossilsError, Repo, redact_url
 from fossils.ots import build_ots_backend
 from fossils.publish import publish_proofs
-from fossils.signing import trusted_fingerprint_set
+from fossils.signing import (
+    derive_public_key,
+    public_key_fingerprint,
+    resolve_signing_key_path,
+    trusted_fingerprint_set,
+)
 from fossils.stamp import StampReport, list_pending_ids, stamp
 from fossils.status import collect_status, format_status
 from fossils.sync import epull, epush
@@ -193,7 +198,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _format_stamp_report(report: StampReport) -> str:
+def _format_stamp_report(report: StampReport, *, signer_fp: str | None = None) -> str:
     lines: list[str] = []
     for m_hex, proof_id, height in report.admitted:
         lines.append(f"admitted: merkle-v1/{m_hex} proof={proof_id} (Bitcoin block {height})")
@@ -207,6 +212,8 @@ def _format_stamp_report(report: StampReport) -> str:
         lines.append(
             f"already pending: {report.reused_pending_id} (merkle-v1/{report.target_digest_hex})"
         )
+    if signer_fp is not None:
+        lines.append(f"signer: {signer_fp}")
     for req_id, err in report.upgrade_errors:
         lines.append(f"warning: pending {req_id} upgrade deferred ({err})")
     if report.pending_remaining:
@@ -339,8 +346,22 @@ def _cmd_stamp(args: argparse.Namespace) -> int:
     if args.update and args.commit is not None:
         raise ConfigError("--update cannot be combined with a target commit")
     repo = Repo.open()
-    report = stamp(repo, Config.from_repo(repo), target=args.commit, update_only=args.update)
-    print(_format_stamp_report(report))
+    cfg = Config.from_repo(repo)
+    report = stamp(repo, cfg, target=args.commit, update_only=args.update)
+    signer_fp: str | None = None
+    if (
+        not args.update
+        and cfg.signing_key is not None
+        and (
+            report.created_request_id is not None
+            or report.reused_proof_hash is not None
+            or report.reused_pending_id is not None
+        )
+    ):
+        signer_fp = public_key_fingerprint(
+            derive_public_key(resolve_signing_key_path(repo, cfg.signing_key))
+        )
+    print(_format_stamp_report(report, signer_fp=signer_fp))
     return 0
 
 
