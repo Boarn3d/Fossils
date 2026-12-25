@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from fossils.config import Config
 from fossils.merkle import reject_git_lfs_pointers
 from fossils.git import Repo, VerificationError, WorkRepo
-from fossils.ots import OtsBackend, describe_ots_verification
+from fossils.ots import OtsBackend, build_ots_backend, describe_ots_verification
 from fossils.publish import PublicAuditResult, audit_public_branch
 from fossils.records import (
     RECORDS_REF,
@@ -205,13 +205,14 @@ def run_fsck(
             skipped.append("publish (not configured)")
 
     strict_ots = not offline
+    backend = ots_backend if ots_backend is not None else build_ots_backend(config)
     local_res = (
-        _check_local(repo, config, strict_ots=strict_ots, ots_backend=ots_backend)
+        _check_local(repo, config, strict_ots=strict_ots, ots_backend=backend)
         if do_local
         else None
     )
     remote_res = (
-        _check_remote(repo, config, strict_ots=strict_ots, ots_backend=ots_backend)
+        _check_remote(repo, config, strict_ots=strict_ots, ots_backend=backend)
         if do_remote
         else None
     )
@@ -220,7 +221,7 @@ def run_fsck(
             repo,
             config,
             strict_ots=strict_ots,
-            ots_backend=ots_backend,
+            ots_backend=backend,
         )
         if do_publish
         else None
