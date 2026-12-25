@@ -9,7 +9,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
@@ -344,7 +344,7 @@ def merkle_from_directory(root: Path) -> MerkleTree:
 
 
 def _validate_tree_entries(
-    entries: Sequence[TreeEntry],
+    entries: Iterable[TreeEntry],
     allowed_modes: frozenset[str],
 ) -> list[tuple[bytes, str]]:
     seen_casefold: set[str] = set()
@@ -412,38 +412,75 @@ def merkle_from_tree(
     return build_merkle_tree([(rel_bytes, blob_hashes[oid]) for rel_bytes, oid in validated])
 
 
-def merkle_roots_for_trees(repo: Repo, tree_oids: Sequence[str]) -> dict[str, str]:
-    """Compute `merkle-v1` hex roots for many trees in 2 batched Git calls (trees + blobs).
+def _iter_dag_entries(
+    dag: Mapping[str, Sequence[tuple[str, str, str, bytes]]],
+    root_oid: str,
+) -> Iterator[TreeEntry]:
+    """Stream leaf `TreeEntry` items for one tree in `dag` without caching flattened lists."""
+    stack: list[tuple[bytes, str]] = [(b"", root_oid)]
+    while stack:
+        prefix, tid = stack.pop()
+        for mode, obj_type, child_oid, name in reversed(dag[tid]):
+            rel = name if not prefix else prefix + b"/" + name
+            if obj_type == "tree":
+                stack.append((rel, child_oid))
+            else:
+                yield TreeEntry(mode=mode, obj_type=obj_type, oid=child_oid, path=rel)
+
+
+def merkle_roots_for_trees(
+    repo: Repo,
+    tree_oids: Sequence[str],
+    *,
+    tree_dag: Mapping[str, Sequence[tuple[str, str, str, bytes]]] | None = None,
+) -> dict[str, str]:
+    """Compute `merkle-v1` hex roots for many trees with O(unique tree nodes + F) peak memory.
 
     Trees containing unsupported entries (symlinks, submodules, invalid paths, or LFS pointers)
     are skipped cleanly rather than aborting reverse lookup.
     """
-    all_entries = repo.ls_trees_recursive_batch(tree_oids)
-    valid_trees: dict[str, list[tuple[bytes, str]]] = {}
+    unique = list(dict.fromkeys(tree_oids))
+    if not unique:
+        return {}
+    dag = tree_dag if tree_dag is not None else repo.read_tree_dag(unique)
+
+    # Pass 1: validate one tree at a time and collect unique blob OIDs without retaining O(C*F) lists.
+    valid_tree_oids: list[str] = []
     all_blob_oids: list[str] = []
     seen_blobs: set[str] = set()
-
-    for tree_oid, entries in all_entries.items():
+    for tree_oid in unique:
         try:
-            validated = _validate_tree_entries(entries, _ALLOWED_BLOB_MODES)
+            validated = _validate_tree_entries(
+                _iter_dag_entries(dag, tree_oid), _ALLOWED_BLOB_MODES
+            )
         except VerificationError:
             continue
-        valid_trees[tree_oid] = validated
+        valid_tree_oids.append(tree_oid)
         for _, oid in validated:
             if oid not in seen_blobs:
                 seen_blobs.add(oid)
                 all_blob_oids.append(oid)
 
-    if not valid_trees:
+    if not valid_tree_oids:
         return {}
 
     blob_hashes = _hash_blobs_checked(repo, all_blob_oids)
+
+    # Pass 2: build each tree's Merkle root one at a time and discard its temporary leaf list immediately.
     roots: dict[str, str] = {}
-    for tree_oid, validated in valid_trees.items():
-        if any(oid not in blob_hashes for _, oid in validated):
+    for tree_oid in valid_tree_oids:
+        leaves: list[tuple[bytes, bytes]] = []
+        has_lfs = False
+        for entry in _iter_dag_entries(dag, tree_oid):
+            file_hash = blob_hashes.get(entry.oid)
+            if file_hash is None:
+                has_lfs = True
+                break
+            leaves.append((entry.path, file_hash))
+        if has_lfs:
             continue
-        tree = build_merkle_tree([(rel_bytes, blob_hashes[oid]) for rel_bytes, oid in validated])
-        roots[tree_oid] = digest_hex(tree.root)
+        leaves.sort(key=lambda item: item[0])
+        roots[tree_oid] = digest_hex(build_merkle_tree(leaves).root)
     return roots
 
 
