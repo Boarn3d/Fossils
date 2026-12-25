@@ -192,12 +192,13 @@ def ls_remote_head(remote_url: str, branch: str) -> str | None:
     if not branch or branch.startswith("-") or any(ch in branch for ch in ("\x00", "\n", "\r")):
         raise FossilsError(f"invalid remote branch name: {branch!r}")
     ref = f"refs/heads/{branch}"
+    ref_bytes = ref.encode("utf-8")
     proc = _run_git(["ls-remote", "--heads", "--", remote_url, ref])
     for line in proc.stdout.splitlines():
         if not line:
             continue
         oid_b, ref_b = line.split(b"\t", 1)
-        if ref_b.decode("utf-8") == ref:
+        if ref_b == ref_bytes:
             return oid_b.decode("ascii")
     return None
 
