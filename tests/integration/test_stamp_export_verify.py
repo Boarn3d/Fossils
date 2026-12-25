@@ -719,3 +719,90 @@ def test_cli_verify_require_signer_enforces_expected_fingerprint(
 
     assert main(["verify", str(exported / "proof"), "--require-signer", "  "]) == 2
     capsys.readouterr()
+
+
+def test_export_signer_selects_requested_proof_for_multi_signer_snapshot(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When a snapshot has proofs from multiple signers, default export picks earliest and --signer picks a specific signer."""
+    key_b = tmp_path / "id_ed25519_b"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_b), "-C", "b@host", "-q"],
+        check=True,
+        capture_output=True,
+    )
+    fp_a = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    fp_b = public_key_fingerprint(derive_public_key(key_b))
+
+    (tmp_git_repo / "paper.md").write_bytes(b"Shared paper\n")
+    (tmp_git_repo / "notes.md").write_bytes(b"Private notes\n")
+    _git(tmp_git_repo, "add", "paper.md", "notes.md")
+    _git(tmp_git_repo, "commit", "-m", "v1")
+
+    repo = Repo.open(tmp_git_repo)
+    backend = FakeOtsBackend(block_height=897000, confirmed=True)
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    stamp(repo, Config.from_repo(repo), ots_backend=backend)
+    r_a = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
+    pid_a = r_a.admitted[0][1]
+
+    backend.block_height = 897010
+    write_config(tmp_git_repo, signing_key=key_b, trusted_fingerprints=[fp_a])
+    stamp(repo, Config.from_repo(repo), ots_backend=backend)
+    r_b = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
+    pid_b = r_b.admitted[0][1]
+    assert pid_a != pid_b
+
+    cfg = Config.from_repo(repo)
+    # Default export selects earliest proof (key A, height 897000).
+    out_default = tmp_path / "out_default"
+    res_default = export_proof(repo, cfg, version="HEAD", dest=out_default, ots_backend=backend)
+    assert res_default.proof_id == pid_a
+    vr_default = verify_proof_dir(
+        out_default / "proof",
+        work_dir=out_default / "work",
+        trusted_fps=frozenset({fp_a}),
+        ots_backend=backend,
+    )
+    assert vr_default.author_fingerprint == fp_a
+
+    # CLI --signer selects key B's proof for both full and selective (--only) exports.
+    monkeypatch.setattr("fossils.cli.build_ots_backend", lambda _cfg=None: backend)
+    monkeypatch.setattr("fossils.export.build_ots_backend", lambda _cfg=None: backend)
+    monkeypatch.chdir(tmp_git_repo)
+
+    out_b = tmp_path / "out_b"
+    assert main(["export", "HEAD", str(out_b), "--signer", fp_b, "--only", "paper.md"]) == 0
+    assert pid_b in capsys.readouterr().out
+    assert main(["verify", str(out_b / "proof"), str(out_b / "work"), "--require-signer", fp_b]) == 0
+    assert f"author key:  {fp_b}" in capsys.readouterr().out
+
+    # Unknown signer fails closed (exit 3) and lists available signers.
+    unknown_fp = "SHA256:0000000000000000000000000000000000000000000"
+    assert main(["export", "HEAD", str(tmp_path / "out_missing"), "--signer", unknown_fp]) == 3
+    err = capsys.readouterr().err
+    assert fp_a in err and fp_b in err
+
+    # Blank --signer or --signer combined with --work/--proof fails config validation (exit 2).
+    assert main(["export", "HEAD", str(tmp_path / "out_blank"), "--signer", "  "]) == 2
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "export",
+                "--work",
+                str(out_default / "work"),
+                "--proof",
+                str(out_default / "proof"),
+                str(tmp_path / "out_bad_combo"),
+                "--signer",
+                fp_b,
+            ]
+        )
+        == 2
+    )
+    assert "cannot be combined" in capsys.readouterr().err

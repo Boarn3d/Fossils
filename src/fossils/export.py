@@ -132,9 +132,15 @@ def export_proof(
     version: str,
     dest: Path,
     only: Sequence[str] = (),
+    signer: str | None = None,
     ots_backend: OtsBackend | None = None,
 ) -> ExportResult:
     """Offline-verify a formal record and atomically export `work/`, `proof/`, and `VERIFY.md`."""
+    signer_fp: str | None = None
+    if signer is not None:
+        signer_fp = signer.strip()
+        if not signer_fp:
+            raise ConfigError("--signer must be a non-empty fingerprint (e.g. SHA256:...)")
     backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
     trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
 
@@ -157,6 +163,7 @@ def export_proof(
         trusted_fps=trusted_fps,
         ots_backend=backend,
         strict_ots=False,
+        signer_fp=signer_fp,
     )
 
     inclusion_bytes: bytes | None = None

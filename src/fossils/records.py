@@ -531,6 +531,7 @@ def select_earliest_proof(
     trusted_fps: frozenset[str],
     ots_backend: OtsBackend,
     strict_ots: bool,
+    signer_fp: str | None = None,
 ) -> tuple[str, ProofMaterials, int]:
     """Scan and verify all proofs under `proofs/merkle-v1/<M>/` in 2 Git calls and return the earliest."""
     blob_oids: dict[str, dict[bytes, str]] = {}
@@ -574,7 +575,7 @@ def select_earliest_proof(
 
     sorted_pids = sorted(blob_oids)
     materials_by_pid = _read_proof_materials_batch(repo, blob_oids, sorted_pids)
-    candidates: list[tuple[int, str, ProofMaterials]] = []
+    candidates: list[tuple[int, str, ProofMaterials, str]] = []
     for pid in sorted_pids:
         materials = materials_by_pid[pid]
         _, _, ots_res = verify_proof_materials(
@@ -585,10 +586,21 @@ def select_earliest_proof(
             expected_m=m_hex,
             expected_pid=pid,
         )
-        candidates.append((ots_res.block_height, pid, materials))
+        fp = public_key_fingerprint(materials.author_pub)
+        candidates.append((ots_res.block_height, pid, materials, fp))
+
+    if signer_fp is not None:
+        matched = [item for item in candidates if item[3] == signer_fp]
+        if not matched:
+            available = ", ".join(sorted({item[3] for item in candidates}))
+            raise VerificationError(
+                f"no formal proof for {DIGEST_SCHEME}/{m_hex} signed by {signer_fp} "
+                f"(available signers: {available})"
+            )
+        candidates = matched
 
     candidates.sort(key=lambda item: (item[0], item[1]))
-    height, chosen_pid, chosen_materials = candidates[0]
+    height, chosen_pid, chosen_materials, _ = candidates[0]
     return chosen_pid, chosen_materials, height
 
 

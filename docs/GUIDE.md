@@ -218,7 +218,7 @@ Fossils seals a digest of the intended recipient set inside `base.age` and recor
 
 1. Keep the old key's `SHA256:...` fingerprint in `[keys].trusted_fingerprints` so historical proofs remain trusted during `epull --strict`, `publish`, `export`, and `fsck`.
 2. Point `[keys].signing_key` to your new Ed25519 private key.
-3. Future `fossils stamp` runs sign with the new key. Because `stamp` deduplicates per `(merkle_root, signer_fingerprint)`, you can also re-stamp an existing commit with the new key to add a second signature without altering the old proof.
+3. Future `fossils stamp` runs sign with the new key. Because `stamp` deduplicates per `(merkle_root, signer_fingerprint)`, you can also re-stamp an existing commit with the new key to add a second signature without altering the old proof, and choose which signature to package via `fossils export <version> <dir> --signer SHA256:...`.
 
 ---
 

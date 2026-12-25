@@ -133,6 +133,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PROOF_DIR",
         help="Standalone proof directory containing the 4 core proof files (requires --work).",
     )
+    export_p.add_argument(
+        "--signer",
+        default=None,
+        metavar="FINGERPRINT",
+        help="Select proof signed by this Ed25519 fingerprint (SHA256:...; repo export only).",
+    )
 
     verify_p = subparsers.add_parser(
         "verify",
@@ -441,6 +447,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
     if args.work is not None or args.proof is not None:
         if args.work is None or args.proof is None:
             raise ConfigError("--work and --proof must be specified together")
+        if args.signer is not None:
+            raise ConfigError("--signer cannot be combined with --work/--proof")
         if len(args.args) != 1:
             raise ConfigError(
                 "standalone export expects exactly one destination argument: "
@@ -471,6 +479,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             version=version,
             dest=Path(dest_str),
             only=args.only,
+            signer=args.signer,
         )
 
     scope = (
