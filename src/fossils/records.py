@@ -31,6 +31,7 @@ from fossils.git import (
     Repo,
     TreeEntry,
     VerificationError,
+    normalize_tree_dag_oids,
 )
 from fossils.ots import MAX_OTS_BYTES, OtsBackend, OtsResult, build_ots_backend
 from fossils.signing import (
@@ -212,6 +213,21 @@ def parse_version_selector(repo: Repo, selector: str) -> str:
     )
 
 
+def load_snapshot_tree_oids(repo: Repo, records_oid: str | None = None) -> dict[str, str]:
+    """Return `{m_hex: snap_tree_oid}` from `refs/fossils/records` snapshots, if present."""
+    rec = records_oid if records_oid is not None else repo.resolve_ref(RECORDS_REF)
+    if rec is None:
+        return {}
+    snaps_oid = repo.resolve_ref(f"{rec}:snapshots/{DIGEST_SCHEME}")
+    if snaps_oid is None:
+        return {}
+    return {
+        entry.path.decode("ascii", errors="replace"): entry.oid
+        for entry in repo.ls_tree(snaps_oid)
+        if entry.obj_type == "tree"
+    }
+
+
 def align_digests_to_commits(
     repo: Repo,
     target_digests: AbstractSet[str],
@@ -230,18 +246,32 @@ def align_digests_to_commits(
     for commit in work_commits:
         by_tree.setdefault(commit.tree_oid, []).append(commit)
 
+    order = {commit.oid: idx for idx, commit in enumerate(work_commits)}
     matched: dict[str, list[CommitSummary]] = {}
-    if snapshot_tree_oids:
-        for m_hex in target_digests:
-            snap_oid = snapshot_tree_oids.get(m_hex)
-            if snap_oid is not None and snap_oid in by_tree:
-                matched[m_hex] = list(by_tree[snap_oid])
+    dag: dict[str, list[tuple[str, str, str, bytes]]] | None = None
 
-    remaining = set(target_digests) - set(matched)
+    # Normalize work trees in memory (100755 -> 100644, drop empty subtrees) so snapshot_tree_oids
+    # matches every commit with identical work identity (including mode-only changes) without reading blobs.
+    snap_resolved: set[str] = set()
+    if snapshot_tree_oids:
+        known_snaps = {m: snapshot_tree_oids[m] for m in target_digests if m in snapshot_tree_oids}
+        if known_snaps:
+            dag = repo.read_tree_dag(list(by_tree))
+            norm_by_tree = normalize_tree_dag_oids(list(by_tree), dag)
+            commits_by_norm: dict[str, list[CommitSummary]] = {}
+            for tree_oid, norm_oid in norm_by_tree.items():
+                if norm_oid is not None:
+                    commits_by_norm.setdefault(norm_oid, []).extend(by_tree[tree_oid])
+            for m_hex, snap_oid in known_snaps.items():
+                snap_resolved.add(m_hex)
+                if snap_oid in commits_by_norm:
+                    hits = list(commits_by_norm[snap_oid])
+                    hits.sort(key=lambda c: order[c.oid])
+                    matched[m_hex] = hits
+
+    remaining = set(target_digests) - snap_resolved
     if remaining:
-        tree_to_m = merkle_roots_for_trees(repo, list(by_tree))
-        # Preserve work_commits ordering across multiple tree OIDs with identical Merkle root.
-        order = {commit.oid: idx for idx, commit in enumerate(work_commits)}
+        tree_to_m = merkle_roots_for_trees(repo, list(by_tree), tree_dag=dag)
         for tree_oid, m_hex in tree_to_m.items():
             if m_hex in remaining:
                 matched.setdefault(m_hex, []).extend(by_tree[tree_oid])

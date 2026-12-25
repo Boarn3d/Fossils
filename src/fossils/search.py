@@ -20,6 +20,7 @@ from fossils.records import (
     ProofMaterials,
     align_digests_to_commits,
     compute_proof_id,
+    load_snapshot_tree_oids,
     read_bounded_regular_file,
     read_proofs_subtree_batch,
     validate_digest_merkle_v1,
@@ -305,7 +306,12 @@ def _build_entries(
 ) -> tuple[SearchEntry, ...]:
     work_commits = repo.list_work_commits()
     commit_rank = {commit.oid: idx for idx, commit in enumerate(work_commits)}
-    aligned = align_digests_to_commits(repo, set(target_digests), commits=work_commits)
+    aligned = align_digests_to_commits(
+        repo,
+        set(target_digests),
+        snapshot_tree_oids=load_snapshot_tree_oids(repo),
+        commits=work_commits,
+    )
 
     unmatched_rank = len(work_commits)
     ranked: list[tuple[int, str, SearchEntry]] = []
