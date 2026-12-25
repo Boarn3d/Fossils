@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import http.server
 import json
@@ -538,6 +539,146 @@ def test_upgrade_enforces_calendar_whitelist_and_survives_single_corrupt_calenda
     monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_cal_req)
     upgraded = default_backend.upgrade(multi_pending)
     assert default_backend.inspect_structure(upgraded).block_height == 1
+
+
+def test_upgrade_deduplicates_trailing_slash_pending_uris(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trailing-slash variants of the same (cal_url, commit_hex) issue a single calendar request."""
+    root_msg = hashlib.sha256(b"trailing-slash-dedup").digest()
+    cal_base = "https://alice.btc.calendar.opentimestamps.org"
+    ots_bytes = serialize_ots_proof(
+        Timestamp(
+            msg=root_msg,
+            attestations=[
+                PendingAttestation(cal_base),
+                PendingAttestation(f"{cal_base}/"),
+                PendingAttestation(f"{cal_base}//"),
+                PendingAttestation(f"{cal_base}///"),
+            ],
+        )
+    )
+    op_final = OtsOp(OP_SHA256)
+    frag = Timestamp(
+        msg=root_msg,
+        ops={op_final: Timestamp(msg=op_final.apply(root_msg), attestations=[BitcoinAttestation(1)])},
+    ).serialize()
+
+    calls: list[tuple[str, str]] = []
+
+    def _mock_cal_req(cal_url: str, path: str, *_a: object, **_k: object) -> bytes | None:
+        calls.append((cal_url, path))
+        return frag
+
+    monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_cal_req)
+    backend = NativeOtsBackend()
+    upgraded = backend.upgrade(ots_bytes)
+    assert calls == [(cal_base, f"/timestamp/{root_msg.hex()}")]
+    assert backend.inspect_structure(upgraded).block_height == 1
+
+
+def test_upgrade_merges_deduplicated_fragment_across_distinct_nodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Distinct branches sharing a (cal_url, commit_hex) query once and keep independent subtrees."""
+    root_msg = hashlib.sha256(b"multi-node-merge").digest()
+    op_a = OtsOp(OP_APPEND, b"a")
+    op_b = OtsOp(OP_APPEND, b"b")
+    op_ab = OtsOp(OP_APPEND, b"ab")
+    msg_a = op_a.apply(root_msg)
+    msg_ab = op_b.apply(msg_a)
+    assert msg_ab == op_ab.apply(root_msg)
+
+    alice = "https://alice.btc.calendar.opentimestamps.org"
+    bob = "https://bob.btc.calendar.opentimestamps.org"
+    ots_bytes = serialize_ots_proof(
+        Timestamp(
+            msg=root_msg,
+            ops={
+                op_a: Timestamp(
+                    msg=msg_a,
+                    ops={
+                        op_b: Timestamp(
+                            msg=msg_ab,
+                            attestations=[PendingAttestation(alice), PendingAttestation(bob)],
+                        )
+                    },
+                ),
+                op_ab: Timestamp(
+                    msg=msg_ab,
+                    attestations=[PendingAttestation(f"{alice}/")],
+                ),
+            },
+        )
+    )
+
+    op_final = OtsOp(OP_SHA256)
+    leaf_msg = op_final.apply(msg_ab)
+    frag_alice = Timestamp(
+        msg=msg_ab,
+        ops={op_final: Timestamp(msg=leaf_msg, attestations=[BitcoinAttestation(1)])},
+    ).serialize()
+    frag_bob = Timestamp(
+        msg=msg_ab,
+        ops={op_final: Timestamp(msg=leaf_msg, attestations=[BitcoinAttestation(2)])},
+    ).serialize()
+
+    calls: list[tuple[str, str]] = []
+
+    def _mock_cal_req(cal_url: str, path: str, *_a: object, **_k: object) -> bytes | None:
+        calls.append((cal_url, path))
+        return frag_alice if "alice" in cal_url else frag_bob
+
+    monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_cal_req)
+    upgraded = NativeOtsBackend().upgrade(ots_bytes)
+    assert sorted(calls) == [
+        (alice, f"/timestamp/{msg_ab.hex()}"),
+        (bob, f"/timestamp/{msg_ab.hex()}"),
+    ]
+
+    parsed = parse_ots_proof(upgraded)
+    branch1_heights = {h for h, _ in parsed.ops[op_a].bitcoin_attestations()}
+    branch2_heights = {h for h, _ in parsed.ops[op_ab].bitcoin_attestations()}
+    assert branch1_heights == {1, 2}
+    assert branch2_heights == {1}
+
+
+def test_upgrade_caps_worker_pool_at_eight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`upgrade` caps ThreadPoolExecutor max_workers at 8 when >8 unique lookups are pending."""
+    root_msg = hashlib.sha256(b"worker-cap").digest()
+    cal_url = "https://alice.btc.calendar.opentimestamps.org"
+    op_final = OtsOp(OP_SHA256)
+
+    ops: dict[OtsOp, Timestamp] = {}
+    frags_by_hex: dict[str, bytes] = {}
+    for i in range(12):
+        op = OtsOp(OP_APPEND, bytes([i]))
+        msg = op.apply(root_msg)
+        ops[op] = Timestamp(msg=msg, attestations=[PendingAttestation(cal_url)])
+        frags_by_hex[msg.hex()] = Timestamp(
+            msg=msg,
+            ops={op_final: Timestamp(msg=op_final.apply(msg), attestations=[BitcoinAttestation(i + 1)])},
+        ).serialize()
+
+    ots_bytes = serialize_ots_proof(Timestamp(msg=root_msg, ops=ops))
+    observed_max_workers: list[int | None] = []
+    real_executor = concurrent.futures.ThreadPoolExecutor
+
+    def _recording_executor(max_workers: int | None = None) -> concurrent.futures.ThreadPoolExecutor:
+        observed_max_workers.append(max_workers)
+        return real_executor(max_workers=max_workers)
+
+    monkeypatch.setattr("fossils.ots.backend_native.concurrent.futures.ThreadPoolExecutor", _recording_executor)
+    monkeypatch.setattr(
+        "fossils.ots.backend_native._calendar_request",
+        lambda _url, path, *_a, **_k: frags_by_hex[path.rsplit("/", 1)[-1]],
+    )
+
+    upgraded = NativeOtsBackend().upgrade(ots_bytes)
+    assert observed_max_workers == [8]
+    assert len(parse_ots_proof(upgraded).bitcoin_attestations()) == 12
 
 
 def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc_proxy_leak(

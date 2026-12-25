@@ -42,6 +42,7 @@ _DEFAULT_CALENDAR_SUFFIXES: tuple[str, ...] = (
     ".calendar.catallaxy.com",
 )
 _CALENDAR_TIMEOUT_SECONDS = 20.0
+_MAX_UPGRADE_WORKERS = 8
 _OTS_ACCEPT = "application/vnd.opentimestamps.v1"
 
 
@@ -225,7 +226,7 @@ class NativeOtsBackend:
         if not pending_nodes:
             return ots_bytes
 
-        tasks: list[tuple[Timestamp, str, str]] = []
+        grouped: dict[tuple[str, str], list[Timestamp]] = {}
         whitelist_errors: list[str] = []
         for node, pending in pending_nodes:
             try:
@@ -233,15 +234,17 @@ class NativeOtsBackend:
             except VerificationError as exc:
                 whitelist_errors.append(str(exc))
                 continue
-            tasks.append((node, cal_url, node.msg.hex()))
+            grouped.setdefault((cal_url, node.msg.hex()), []).append(node)
 
-        if not tasks:
+        if not grouped:
             raise VerificationError("; ".join(whitelist_errors))
 
         changed = False
         reachable = 0
         errors: list[str] = list(whitelist_errors)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(grouped), _MAX_UPGRADE_WORKERS)
+        ) as pool:
             futures = {
                 pool.submit(
                     _calendar_request,
@@ -251,19 +254,20 @@ class NativeOtsBackend:
                     timeout=self._timeout,
                     allow_404=True,
                     allow_http=self._allow_localhost_http,
-                ): (node, cal_url)
-                for node, cal_url, commit_hex in tasks
+                ): (cal_url, nodes)
+                for (cal_url, commit_hex), nodes in grouped.items()
             }
             for future in concurrent.futures.as_completed(futures):
-                node, cal_url = futures[future]
+                cal_url, nodes = futures[future]
                 try:
                     fragment_bytes = future.result()
                     if fragment_bytes is None:
                         reachable += 1
                         continue
-                    fragment_ts = parse_ots_fragment(fragment_bytes, node.msg)
-                    if node.merge(fragment_ts):
-                        changed = True
+                    for node in nodes:
+                        fragment_ts = parse_ots_fragment(fragment_bytes, node.msg)
+                        if node.merge(fragment_ts):
+                            changed = True
                     reachable += 1
                 except FossilsError as exc:
                     errors.append(f"{redact_url(cal_url)}: {exc}")
