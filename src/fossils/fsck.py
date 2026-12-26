@@ -72,7 +72,7 @@ def _audit_records(
     records_oid: str,
     *,
     strict_ots: bool,
-    ots_backend: OtsBackend | None,
+    ots_backend: OtsBackend,
 ) -> tuple[int, int]:
     records = RecordsCommit.load(records_repo, records_oid)
     records.validate_history()
@@ -82,7 +82,6 @@ def _audit_records(
     records.validate_proofs(
         trusted_fps=trusted_fps,
         ots_backend=ots_backend,
-        config=config,
         strict_ots=strict_ots,
     )
     return len(records.snapshots), sum(len(pm) for pm in records.proofs.values())
@@ -93,7 +92,7 @@ def _check_local(
     config: Config,
     *,
     strict_ots: bool,
-    ots_backend: OtsBackend | None,
+    ots_backend: OtsBackend,
 ) -> LocalFsckResult:
     if repo.is_shallow():
         raise VerificationError(
@@ -146,7 +145,7 @@ def _check_remote(
     config: Config,
     *,
     strict_ots: bool,
-    ots_backend: OtsBackend | None,
+    ots_backend: OtsBackend,
 ) -> RemoteFsckResult:
     with open_replayed_remote(repo, config) as (restored_repo, replay):
         snapshot_count, proof_count = _audit_records(

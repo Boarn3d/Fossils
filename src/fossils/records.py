@@ -996,13 +996,11 @@ class RecordsCommit:
         snapshots: Sequence[tuple[str, str]],
         proof_keys: Sequence[tuple[str, str]],
         trusted_fps: frozenset[str],
-        ots_backend: OtsBackend | None,
-        config: Config | None,
+        ots_backend: OtsBackend,
         strict_ots: bool,
     ) -> None:
         if not snapshots and not proof_keys:
             return
-        backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
         for h_hex, snap_oid in snapshots:
             validate_normalized_snapshot(self.repo, snap_oid, h_hex)
         if not proof_keys:
@@ -1020,7 +1018,7 @@ class RecordsCommit:
             verify_proof_materials(
                 materials_by_key[(m_hex, pid)],
                 trusted_fps=trusted_fps,
-                ots_backend=backend,
+                ots_backend=ots_backend,
                 strict_ots=strict_ots,
                 expected_m=m_hex,
                 expected_pid=pid,
@@ -1030,8 +1028,7 @@ class RecordsCommit:
         self,
         *,
         trusted_fps: frozenset[str],
-        ots_backend: OtsBackend | None = None,
-        config: Config | None = None,
+        ots_backend: OtsBackend,
         strict_ots: bool = True,
     ) -> None:
         """Enforce all Fossils snapshot, signature, trust, and OTS rules on every record in this commit."""
@@ -1042,7 +1039,6 @@ class RecordsCommit:
             ),
             trusted_fps=trusted_fps,
             ots_backend=ots_backend,
-            config=config,
             strict_ots=strict_ots,
         )
 
@@ -1057,8 +1053,7 @@ class RecordsCommit:
         remote: RecordsCommit,
         *,
         trusted_fps: frozenset[str],
-        ots_backend: OtsBackend | None = None,
-        config: Config | None = None,
+        ots_backend: OtsBackend,
     ) -> str:
         """G-Set merge `remote` into `self`, enforcing monotonicity and 2-parent merge commits."""
         if self.oid == remote.oid:
@@ -1098,7 +1093,6 @@ class RecordsCommit:
             proof_keys=new_proofs,
             trusted_fps=trusted_fps,
             ots_backend=ots_backend,
-            config=config,
             strict_ots=True,
         )
 
@@ -1206,11 +1200,12 @@ def prepare_pulled_records(
                 untrusted_fingerprints=remote.fingerprints(),
             )
 
+    backend = ots_backend if ots_backend is not None else build_ots_backend(config)
+
     if local is None:
         remote.validate_proofs(
             trusted_fps=trusted_fps,
-            ots_backend=ots_backend,
-            config=config,
+            ots_backend=backend,
         )
         return PulledRecordsPlan(
             status="initialized",
@@ -1221,8 +1216,7 @@ def prepare_pulled_records(
     target_oid = local.merge_from(
         remote,
         trusted_fps=trusted_fps,
-        ots_backend=ots_backend,
-        config=config,
+        ots_backend=backend,
     )
     if target_oid == local.oid:
         return PulledRecordsPlan(status="ahead", expected_local_oid=local.oid)

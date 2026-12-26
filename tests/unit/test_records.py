@@ -1186,6 +1186,63 @@ def test_prepare_pulled_records_initial_pull_loads_remote_once_and_propagates_er
         prepare_pulled_records(repo, Config.from_repo(repo), remote_oid, ots_backend=backend)
 
 
+def test_prepare_pulled_records_resolves_ots_backend_from_config(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"chapter 1\n"})
+    repo = Repo.open(tmp_git_repo)
+    backend = FakeOtsBackend(block_height=800012)
+    fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    trusted = frozenset({fp})
+
+    empty_oid = ensure_records_root(repo)
+    admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=800012),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    remote_oid = repo.resolve_ref(RECORDS_REF)
+    assert remote_oid is not None
+
+    seen_configs: list[Config | None] = []
+
+    def _fake_build(cfg: Config | None = None) -> FakeOtsBackend:
+        seen_configs.append(cfg)
+        return backend
+
+    monkeypatch.setattr(records_mod, "build_ots_backend", _fake_build)
+
+    # Early exits (synced, empty-remote initialized, untrusted_pending) skip backend construction.
+    write_config(tmp_git_repo)
+    untrusted_cfg = Config.from_repo(repo)
+    assert prepare_pulled_records(repo, untrusted_cfg, remote_oid) == PulledRecordsPlan(
+        status="synced", expected_local_oid=remote_oid
+    )
+    git(repo.toplevel, "update-ref", "-d", RECORDS_REF)
+    assert prepare_pulled_records(repo, untrusted_cfg, empty_oid) == PulledRecordsPlan(
+        status="initialized", expected_local_oid=None, target_oid=empty_oid
+    )
+    assert prepare_pulled_records(repo, untrusted_cfg, remote_oid) == PulledRecordsPlan(
+        status="untrusted_pending",
+        expected_local_oid=None,
+        target_oid=None,
+        untrusted_fingerprints=(fp,),
+    )
+    assert seen_configs == []
+
+    # Verification path resolves build_ots_backend(config) once when ots_backend is omitted.
+    write_config(tmp_git_repo, trusted_fingerprints=[fp])
+    trusted_cfg = Config.from_repo(repo)
+    assert prepare_pulled_records(repo, trusted_cfg, remote_oid) == PulledRecordsPlan(
+        status="initialized", expected_local_oid=None, target_oid=remote_oid
+    )
+    assert seen_configs == [trusted_cfg]
+
+
 def test_validate_records_history_valid_paths_and_diverged_deltas(
     tmp_git_repo: Path,
     ssh_ed25519_key: Path,
