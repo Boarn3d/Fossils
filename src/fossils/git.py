@@ -772,16 +772,9 @@ class Repo:
         proc = self._git(["ls-tree", "-r", "-t", "-z", "--", treeish])
         return _parse_ls_tree_output(proc.stdout)
 
-    def read_tree_dag(self, tree_oids: Sequence[str]) -> dict[str, list[tuple[str, str, str, bytes]]]:
-        """Load deduplicated raw Git tree objects for `tree_oids` in one `cat-file --batch` process."""
-        unique = list(dict.fromkeys(tree_oids))
-        if not unique:
-            return {}
-        for oid in unique:
-            _validate_oid(oid, "tree")
-        oid_len = len(unique[0]) // 2
-
-        direct: dict[str, list[tuple[str, str, str, bytes]]] = {}
+    @contextlib.contextmanager
+    def _cat_file_batch(self) -> Iterator[tuple[IO[bytes], IO[bytes]]]:
+        """Run a streaming `git cat-file --batch` process, yielding `(stdin, stdout)`."""
         try:
             proc = subprocess.Popen(
                 ["git", "cat-file", "--batch"],
@@ -796,29 +789,7 @@ class Repo:
 
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         try:
-            pending = list(unique)
-            while pending:
-                tid = pending.pop()
-                if tid in direct:
-                    continue
-                proc.stdin.write(tid.encode("ascii") + b"\n")
-                proc.stdin.flush()
-                header = proc.stdout.readline()
-                if not header:
-                    raise FossilsError(f"unexpected EOF from git cat-file --batch for {tid}")
-                parts = header.rstrip(b"\r\n").split(b" ")
-                if len(parts) != 3 or parts[1] != b"tree":
-                    raise FossilsError(f"expected tree object for {tid}, got header: {header!r}")
-                size = int(parts[2])
-                raw = proc.stdout.read(size)
-                if len(raw) != size or proc.stdout.read(1) != b"\n":
-                    raise FossilsError(f"truncated tree object stream for {tid}")
-                children = _parse_raw_tree_object(raw, oid_len)
-                direct[tid] = children
-                for _, obj_type, child_oid, _ in children:
-                    if obj_type == "tree" and child_oid not in direct:
-                        pending.append(child_oid)
-
+            yield proc.stdin, proc.stdout
             proc.stdin.close()
             stderr_bytes = proc.stderr.read()
             rc = proc.wait()
@@ -835,6 +806,40 @@ class Repo:
                 proc.stdin.close()
             proc.stdout.close()
             proc.stderr.close()
+
+    def read_tree_dag(self, tree_oids: Sequence[str]) -> dict[str, list[tuple[str, str, str, bytes]]]:
+        """Load deduplicated raw Git tree objects for `tree_oids` in one `cat-file --batch` process."""
+        unique = list(dict.fromkeys(tree_oids))
+        if not unique:
+            return {}
+        for oid in unique:
+            _validate_oid(oid, "tree")
+        oid_len = len(unique[0]) // 2
+
+        direct: dict[str, list[tuple[str, str, str, bytes]]] = {}
+        with self._cat_file_batch() as (stdin, stdout):
+            pending = list(unique)
+            while pending:
+                tid = pending.pop()
+                if tid in direct:
+                    continue
+                stdin.write(tid.encode("ascii") + b"\n")
+                stdin.flush()
+                header = stdout.readline()
+                if not header:
+                    raise FossilsError(f"unexpected EOF from git cat-file --batch for {tid}")
+                parts = header.rstrip(b"\r\n").split(b" ")
+                if len(parts) != 3 or parts[1] != b"tree":
+                    raise FossilsError(f"expected tree object for {tid}, got header: {header!r}")
+                size = int(parts[2])
+                raw = stdout.read(size)
+                if len(raw) != size or stdout.read(1) != b"\n":
+                    raise FossilsError(f"truncated tree object stream for {tid}")
+                children = _parse_raw_tree_object(raw, oid_len)
+                direct[tid] = children
+                for _, obj_type, child_oid, _ in children:
+                    if obj_type == "tree" and child_oid not in direct:
+                        pending.append(child_oid)
 
         return direct
 
@@ -955,25 +960,12 @@ class Repo:
         for oid in oids:
             _validate_oid(oid, "blob")
 
-        try:
-            proc = subprocess.Popen(
-                ["git", "cat-file", "--batch"],
-                cwd=self.toplevel,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=_git_env(None),
-            )
-        except FileNotFoundError as exc:
-            raise FossilsError("git executable not found in PATH") from exc
-
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-        try:
+        with self._cat_file_batch() as (stdin, stdout):
             for idx, oid in enumerate(oids):
-                proc.stdin.write(oid.encode("ascii") + b"\n")
-                proc.stdin.flush()
+                stdin.write(oid.encode("ascii") + b"\n")
+                stdin.flush()
 
-                header = proc.stdout.readline()
+                header = stdout.readline()
                 if not header:
                     raise FossilsError(f"unexpected EOF from git cat-file --batch for {oid}")
                 parts = header.rstrip(b"\r\n").split(b" ")
@@ -982,30 +974,13 @@ class Repo:
                 if len(parts) != 3 or parts[1] != b"blob":
                     raise FossilsError(f"expected blob object for {oid}, got header: {header!r}")
 
-                on_blob(idx, oid, int(parts[2]), proc.stdout)
+                on_blob(idx, oid, int(parts[2]), stdout)
 
-                trailing = proc.stdout.read(1)
+                trailing = stdout.read(1)
                 if trailing != b"\n":
                     raise FossilsError(
                         f"malformed trailing delimiter after blob {oid}: {trailing!r}"
                     )
-
-            proc.stdin.close()
-            stderr_bytes = proc.stderr.read()
-            rc = proc.wait()
-            if rc != 0:
-                stderr = redact_url(stderr_bytes.decode("utf-8", errors="replace").strip())
-                raise FossilsError(f"git cat-file --batch failed (exit {rc}): {stderr}")
-        except BaseException:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            raise
-        finally:
-            if not proc.stdin.closed:
-                proc.stdin.close()
-            proc.stdout.close()
-            proc.stderr.close()
 
     def read_blobs_batch(
         self,

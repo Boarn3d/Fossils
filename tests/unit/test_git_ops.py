@@ -115,6 +115,74 @@ def test_stream_blobs_batch_edge_cases(tmp_git_repo: Path) -> None:
         repo.stream_blobs_batch(["0" * 40], _unexpected_blob)  # missing object
 
 
+def test_cat_file_batch_cleanup_and_error_handling(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`read_tree_dag` and `stream_blobs_batch` clean up processes/pipes and raise `FossilsError`."""
+    c1 = commit_file(tmp_git_repo, "a.txt", b"hello", "c1")
+    tree_oid = git(tmp_git_repo, "rev-parse", f"{c1}^{{tree}}")
+    blob_oid = git(tmp_git_repo, "rev-parse", f"{c1}:a.txt")
+    repo = Repo.open(tmp_git_repo)
+
+    # Exception inside `on_blob` must kill/reap the real subprocess and close all pipes.
+    real_popen = subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def _track_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        proc = real_popen(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    def _boom(*_args: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(subprocess, "Popen", _track_popen)
+    with pytest.raises(RuntimeError, match="boom"):
+        repo.stream_blobs_batch([blob_oid], _boom)
+    proc = spawned[0]
+    assert proc.poll() is not None
+    assert proc.stdin and proc.stdin.closed
+    assert proc.stdout and proc.stdout.closed
+    assert proc.stderr and proc.stderr.closed
+
+    # Non-zero exit from `git cat-file --batch` raises FossilsError with redacted stderr.
+    class _FailingProc:
+        def __init__(self, stdout_bytes: bytes) -> None:
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(stdout_bytes)
+            self.stderr = io.BytesIO(b"fatal: https://user:secret@example.com/repo.git failed\n")
+
+        def poll(self) -> int:
+            return 128
+
+        def wait(self) -> int:
+            return 128
+
+        def kill(self) -> None:
+            pass
+
+    raw_tree = b"100644 a.txt\x00" + bytes.fromhex(blob_oid)
+    cases = (
+        (
+            f"{blob_oid} blob 5\n".encode("ascii") + b"hello\n",
+            lambda: repo.stream_blobs_batch([blob_oid], lambda _i, _o, s, st: st.read(s)),
+        ),
+        (
+            f"{tree_oid} tree {len(raw_tree)}\n".encode("ascii") + raw_tree + b"\n",
+            lambda: repo.read_tree_dag([tree_oid]),
+        ),
+    )
+    for payload, call in cases:
+        fake = _FailingProc(payload)
+        monkeypatch.setattr(subprocess, "Popen", lambda *_a, _f=fake, **_kw: _f)
+        with pytest.raises(FossilsError, match=r"git cat-file --batch failed \(exit 128\)") as exc:
+            call()
+        assert "secret" not in str(exc.value)
+        assert "https://***@example.com/repo.git" in str(exc.value)
+        assert fake.stdin.closed and fake.stdout.closed and fake.stderr.closed
+
+
 def test_hash_files_write_batch_and_errors(tmp_git_repo: Path, tmp_path: Path) -> None:
     repo = Repo.open(tmp_git_repo)
 
