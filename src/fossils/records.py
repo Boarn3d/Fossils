@@ -191,6 +191,29 @@ def list_record_digests(repo: Repo) -> set[str]:
     }
 
 
+def count_record_proofs(repo: Repo) -> dict[str, int]:
+    """Return `{m_hex: proof_count}` for valid 64-hex proof directories under `refs/fossils/records`."""
+    records_oid = repo.resolve_ref(RECORDS_REF)
+    if records_oid is None:
+        return {}
+    scheme_oid = repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}")
+    if scheme_oid is None:
+        return {}
+    counts: dict[str, int] = {}
+    for entry in repo.ls_tree_recursive_with_trees(scheme_oid):
+        if entry.mode != "040000" or entry.obj_type != "tree":
+            continue
+        parts = entry.path.split(b"/")
+        if (
+            len(parts) == 2
+            and _HEX64_BYTES_RE.fullmatch(parts[0])
+            and _HEX64_BYTES_RE.fullmatch(parts[1])
+        ):
+            m_hex = parts[0].decode("ascii")
+            counts[m_hex] = counts.get(m_hex, 0) + 1
+    return counts
+
+
 def parse_version_selector(
     repo: Repo,
     selector: str,
@@ -243,12 +266,20 @@ def parse_version_selector(
     )
 
 
-def load_snapshot_tree_oids(repo: Repo, records_oid: str | None = None) -> dict[str, str]:
+@dataclass(frozen=True)
+class AlignedDigest:
+    """One `merkle-v1` digest aligned with its matching repository commits (newest first)."""
+
+    digest_hex: str
+    commits: tuple[CommitSummary, ...] = ()
+
+
+def _load_snapshot_tree_oids(repo: Repo) -> dict[str, str]:
     """Return `{m_hex: snap_tree_oid}` from `refs/fossils/records` snapshots, if present."""
-    rec = records_oid if records_oid is not None else repo.resolve_ref(RECORDS_REF)
-    if rec is None:
+    records_oid = repo.resolve_ref(RECORDS_REF)
+    if records_oid is None:
         return {}
-    snaps_oid = repo.resolve_ref(f"{rec}:snapshots/{DIGEST_SCHEME}")
+    snaps_oid = repo.resolve_ref(f"{records_oid}:snapshots/{DIGEST_SCHEME}")
     if snaps_oid is None:
         return {}
     return {
@@ -261,16 +292,13 @@ def load_snapshot_tree_oids(repo: Repo, records_oid: str | None = None) -> dict[
 def align_digests_to_commits(
     repo: Repo,
     target_digests: AbstractSet[str],
-    *,
-    snapshot_tree_oids: Mapping[str, str] | None = None,
-    commits: Sequence[CommitSummary] | None = None,
-) -> dict[str, tuple[CommitSummary, ...]]:
-    """Map `merkle-v1` hex digests to matching non-Fossils commits (newest first)."""
+) -> tuple[AlignedDigest, ...]:
+    """Align `merkle-v1` hex digests to matching non-Fossils commits, ranked newest first."""
     if not target_digests:
-        return {}
-    work_commits = list(commits) if commits is not None else repo.list_work_commits()
+        return ()
+    work_commits = repo.list_work_commits()
     if not work_commits:
-        return {}
+        return tuple(AlignedDigest(digest_hex=m_hex) for m_hex in sorted(target_digests))
 
     by_tree: dict[str, list[CommitSummary]] = {}
     for commit in work_commits:
@@ -282,6 +310,7 @@ def align_digests_to_commits(
 
     # Normalize work trees in memory (100755 -> 100644, drop empty subtrees) so snapshot_tree_oids
     # matches every commit with identical work identity (including mode-only changes) without reading blobs.
+    snapshot_tree_oids = _load_snapshot_tree_oids(repo)
     snap_resolved: set[str] = set()
     if snapshot_tree_oids:
         known_snaps = {m: snapshot_tree_oids[m] for m in target_digests if m in snapshot_tree_oids}
@@ -309,7 +338,18 @@ def align_digests_to_commits(
             if m_hex in matched:
                 matched[m_hex].sort(key=lambda c: order[c.oid])
 
-    return {m_hex: tuple(cs) for m_hex, cs in matched.items()}
+    unmatched_rank = len(work_commits)
+    ranked = sorted(
+        target_digests,
+        key=lambda m_hex: (
+            order[matched[m_hex][0].oid] if m_hex in matched else unmatched_rank,
+            m_hex,
+        ),
+    )
+    return tuple(
+        AlignedDigest(digest_hex=m_hex, commits=tuple(matched.get(m_hex, ())))
+        for m_hex in ranked
+    )
 
 
 def _truncate_subject(subject: str, limit: int = _SUBJECT_MAX_CHARS) -> str:

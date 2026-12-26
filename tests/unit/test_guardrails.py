@@ -96,6 +96,11 @@ def test_layer_isolation_boundaries() -> None:
     assert "age" not in _local_imports("search")
     assert "publish" not in _local_imports("search")
     assert "config" not in _local_imports("search")
+    assert "merkle" not in _local_imports("status")
+
+    _, status_text, _ = modules["status"]
+    assert ":proofs" not in status_text
+    assert "proofs/" not in status_text
 
     _, search_text, search_tree = modules["search"]
     assert "fossils/pending" not in search_text

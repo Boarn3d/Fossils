@@ -21,7 +21,6 @@ from fossils import records as records_mod
 from fossils.config import Config
 from fossils.merkle import MerkleTree, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.git import (
-    CommitSummary,
     ConfigError,
     FossilsError,
     Repo,
@@ -32,6 +31,7 @@ from fossils.git import (
 from fossils.records import (
     PROOF_MAX_SIZES,
     RECORDS_REF,
+    AlignedDigest,
     ProofMaterials,
     PulledRecordsPlan,
     RecordsCommit,
@@ -1395,7 +1395,7 @@ def test_validate_records_history_rejects_gset_violations(
 def test_align_digests_and_normalize_snapshot_tree_agree_on_canonical_rules(
     tmp_git_repo: Path,
 ) -> None:
-    """In-memory DAG normalization and `normalize_snapshot_tree` share exact entry/pruning rules."""
+    """`align_digests_to_commits` ranks newest commits first, places unmatched last, and matches normalized 100755 trees."""
     repo = Repo.open(tmp_git_repo)
     blob_oid = repo.hash_object_write(b"#!/bin/sh\necho hi\n")
     empty_oid = repo.empty_tree_oid()
@@ -1409,25 +1409,43 @@ def test_align_digests_and_normalize_snapshot_tree_agree_on_canonical_rules(
         ]
     )
     snap_oid = normalize_snapshot_tree(repo, work_tree)
-    m_hex = digest_hex(merkle_from_tree(repo, snap_oid).root)
+    m_work = digest_hex(merkle_from_tree(repo, snap_oid).root)
+
+    newer_blob = repo.hash_object_write(b"newer work\n")
+    newer_tree = repo.mktree([TreeEntry("100644", "blob", newer_blob, b"notes.txt")])
+    m_newer = digest_hex(merkle_from_tree(repo, newer_tree).root)
 
     c_work = repo.commit_tree(work_tree, [], "work with 755 and empty dir")
+    c_newer = repo.commit_tree(newer_tree, [c_work], "newer commit")
     sym_tree = repo.mktree([TreeEntry("120000", "blob", blob_oid, b"link")])
     sub_tree = repo.mktree([TreeEntry("160000", "commit", c_work, b"sub")])
     c_sym = repo.commit_tree(sym_tree, [], "symlink commit")
     c_sub = repo.commit_tree(sub_tree, [], "submodule commit")
 
-    commits = [
-        CommitSummary(c_work, work_tree, "2026-01-01T00:00:00Z", (), "work"),
-        CommitSummary(c_sym, sym_tree, "2026-01-01T00:00:01Z", (), "sym"),
-        CommitSummary(c_sub, sub_tree, "2026-01-01T00:00:02Z", (), "sub"),
-    ]
-    aligned = align_digests_to_commits(
-        repo,
-        {m_hex},
-        snapshot_tree_oids={m_hex: snap_oid},
-        commits=commits,
+    # Store `m_work` snapshot in `refs/fossils/records` so `_load_snapshot_tree_oids` exercises DAG normalization.
+    snaps_scheme = repo.mktree([TreeEntry("040000", "tree", snap_oid, m_work.encode("ascii"))])
+    snaps_tree = repo.mktree([TreeEntry("040000", "tree", snaps_scheme, b"merkle-v1")])
+    rec_root = repo.mktree([TreeEntry("040000", "tree", snaps_tree, b"snapshots")])
+    rec_commit = repo.commit_tree(rec_root, [], "snapshot records")
+
+    repo.update_refs_atomic(
+        [
+            ("refs/heads/main", c_newer, None),
+            ("refs/heads/sym", c_sym, None),
+            ("refs/heads/sub", c_sub, None),
+            (RECORDS_REF, rec_commit, None),
+        ]
     )
-    assert aligned == {m_hex: (commits[0],)}
+
+    unmatched_hi = "f" * 64
+    unmatched_lo = "0" * 64
+    aligned = align_digests_to_commits(repo, {m_work, m_newer, unmatched_hi, unmatched_lo})
+    assert all(isinstance(entry, AlignedDigest) for entry in aligned)
+    assert [(entry.digest_hex, tuple(c.oid for c in entry.commits)) for entry in aligned] == [
+        (m_newer, (c_newer,)),
+        (m_work, (c_work,)),
+        (unmatched_lo, ()),
+        (unmatched_hi, ()),
+    ]
 
 

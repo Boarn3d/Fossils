@@ -154,9 +154,9 @@ def test_status_synthetic_records_pending_and_trusted_dedup(
     records_oid = _make_records_commit(
         tmp_git_repo,
         [
-            ("a" * 64, "p" * 64),
-            ("a" * 64, "q" * 64),
-            ("b" * 64, "r" * 64),
+            ("a" * 64, "1" * 64),
+            ("a" * 64, "2" * 64),
+            ("b" * 64, "3" * 64),
         ],
     )
     repo.update_refs_atomic([("refs/fossils/records", records_oid, None)])
@@ -186,6 +186,58 @@ def test_status_synthetic_records_pending_and_trusted_dedup(
     assert "req-2  (unreadable metadata)" in rendered
     assert "encrypted sync (epush/epull): not configured" in rendered
     assert "public publish (publish):     not configured" in rendered
+
+
+def test_status_ignores_malformed_non_hex_proof_paths(tmp_git_repo: Path) -> None:
+    """`fossils status` counts only valid 64-hex `040000` proof trees under `proofs/merkle-v1/`."""
+    repo = Repo.open(tmp_git_repo)
+    blob_oid = git(tmp_git_repo, "hash-object", "-w", "--stdin", input_bytes=b"merkle-v1:stub\n")
+    leaf_tree = git(
+        tmp_git_repo,
+        "mktree",
+        input_bytes=f"100644 blob {blob_oid}\tdigest.merkle-v1\n".encode(),
+    )
+
+    valid_m_tree = git(
+        tmp_git_repo,
+        "mktree",
+        input_bytes=(
+            f"040000 tree {leaf_tree}\t{'1' * 64}\n"
+            f"100644 blob {blob_oid}\t{'2' * 64}\n"
+            f"040000 tree {leaf_tree}\t{'p' * 64}\n"
+        ).encode(),
+    )
+    bad_m_tree = git(
+        tmp_git_repo,
+        "mktree",
+        input_bytes=f"040000 tree {leaf_tree}\t{'3' * 64}\n".encode(),
+    )
+    scheme_tree = git(
+        tmp_git_repo,
+        "mktree",
+        input_bytes=(
+            f"040000 tree {valid_m_tree}\t{'a' * 64}\n"
+            f"040000 tree {bad_m_tree}\tnot-hex-digest\n"
+        ).encode(),
+    )
+    proofs_tree = git(
+        tmp_git_repo,
+        "mktree",
+        input_bytes=f"040000 tree {scheme_tree}\tmerkle-v1\n".encode(),
+    )
+    root_tree = git(
+        tmp_git_repo,
+        "mktree",
+        input_bytes=f"040000 tree {proofs_tree}\tproofs\n".encode(),
+    )
+    records_oid = git(tmp_git_repo, "commit-tree", root_tree, "-m", "malformed proof paths")
+    repo.update_refs_atomic([("refs/fossils/records", records_oid, None)])
+
+    report = collect_status(tmp_git_repo)
+    assert report.proof_count == 1
+    assert len(report.confirmed_items) == 1
+    assert report.confirmed_items[0].short_id == "a" * 8
+    assert report.confirmed_items[0].proof_count == 1
 
 
 def test_status_aligns_pending_and_confirmed_commits_with_tag_and_truncation(
