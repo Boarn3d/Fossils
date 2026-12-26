@@ -119,7 +119,7 @@ WIN_RES = frozenset(
     | {f"lpt{i}" for i in range(1, 10)}
 )
 
-def validate_path(raw: bytes, seen: set[str]) -> bytes:
+def validate_path(raw: bytes, seen: dict[str, str]) -> bytes:
     if not raw or any(b < 0x20 or b == 0x7F for b in raw):
         raise ValueError(f"invalid path bytes: {raw!r}")
     text = raw.decode("utf-8", errors="strict")
@@ -135,11 +135,15 @@ def validate_path(raw: bytes, seen: set[str]) -> bytes:
             raise ValueError(f"reserved path name: {text!r}")
     parts = [s.casefold() for s in segs]
     folded = "/".join(parts)
-    prefixes = ["/".join(parts[:i]) for i in range(1, len(parts))]
-    if folded in seen or f"{folded}/" in seen or any(p in seen for p in prefixes):
+    prefixes = [("/".join(parts[:i]), "/".join(segs[:i])) for i in range(1, len(parts))]
+    if folded in seen or f"{folded}/" in seen:
         raise ValueError(f"case-folding path collision: {text!r}")
-    seen.add(folded)
-    seen.update(f"{p}/" for p in prefixes)
+    for fp, rp in prefixes:
+        if fp in seen or (f"{fp}/" in seen and seen[f"{fp}/"] != rp):
+            raise ValueError(f"case-folding path collision: {text!r}")
+    seen[folded] = text
+    for fp, rp in prefixes:
+        seen[f"{fp}/"] = rp
     return raw
 
 def is_lfs_pointer(data: bytes) -> bool:
@@ -225,7 +229,7 @@ if not root_dir.is_dir() or root_dir.is_symlink():
     raise ValueError("expected work directory")
 
 files = {}
-seen_work: set[str] = set()
+seen_work: dict[str, str] = {}
 pending = [root_dir]
 while pending:
     for path in pending.pop().iterdir():
@@ -264,7 +268,7 @@ if inc_path.exists() or inc_path.is_symlink():
     raw_files = inc["files"]
     if not isinstance(raw_files, list) or not raw_files:
         raise ValueError("inclusion.json files must be a non-empty list")
-    seen_inc: set[str] = set()
+    seen_inc: dict[str, str] = {}
     seen_idx: set[int] = set()
     entries = []
     for item in raw_files:
