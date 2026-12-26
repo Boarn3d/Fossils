@@ -32,7 +32,7 @@ from fossils.git import (
     Repo,
     TreeEntry,
     VerificationError,
-    normalize_tree_dag_oids,
+    hash_tree_entries,
 )
 from fossils.ots import MAX_OTS_BYTES, OtsBackend, OtsResult, build_ots_backend
 from fossils.signing import (
@@ -275,7 +275,7 @@ def align_digests_to_commits(
 
     order = {commit.oid: idx for idx, commit in enumerate(work_commits)}
     matched: dict[str, list[CommitSummary]] = {}
-    dag: dict[str, list[tuple[str, str, str, bytes]]] | None = None
+    dag: dict[str, list[TreeEntry]] | None = None
 
     # Normalize work trees in memory (100755 -> 100644, drop empty subtrees) so snapshot_tree_oids
     # matches every commit with identical work identity (including mode-only changes) without reading blobs.
@@ -284,7 +284,7 @@ def align_digests_to_commits(
         known_snaps = {m: snapshot_tree_oids[m] for m in target_digests if m in snapshot_tree_oids}
         if known_snaps:
             dag = repo.read_tree_dag(list(by_tree))
-            norm_by_tree = normalize_tree_dag_oids(list(by_tree), dag)
+            norm_by_tree = _normalize_tree_dag_oids(list(by_tree), dag)
             commits_by_norm: dict[str, list[CommitSummary]] = {}
             for tree_oid, norm_oid in norm_by_tree.items():
                 if norm_oid is not None:
@@ -309,33 +309,95 @@ def align_digests_to_commits(
     return {m_hex: tuple(cs) for m_hex, cs in matched.items()}
 
 
+def _normalize_snapshot_entry(entry: TreeEntry) -> TreeEntry:
+    """Validate one snapshot tree entry and rewrite executable `100755` blobs to `100644`."""
+    if entry.mode == "040000" and entry.obj_type == "tree":
+        return entry
+    if entry.mode == "100644" and entry.obj_type == "blob":
+        return entry
+    if entry.mode == "100755" and entry.obj_type == "blob":
+        return TreeEntry("100644", "blob", entry.oid, entry.path)
+    if entry.mode == "120000":
+        raise VerificationError(f"symlink not allowed in snapshot tree: {entry.path!r}")
+    if entry.mode == "160000" or entry.obj_type == "commit":
+        raise VerificationError(f"submodule not allowed in snapshot tree: {entry.path!r}")
+    raise VerificationError(
+        f"unsupported entry in snapshot tree ({entry.mode} {entry.obj_type}): {entry.path!r}"
+    )
+
+
+def _normalize_tree_dag_oids(
+    tree_oids: Sequence[str],
+    dag: Mapping[str, Sequence[TreeEntry]],
+) -> dict[str, str | None]:
+    """Compute canonical all-`100644` Git tree OIDs from a preloaded tree DAG (zero blob I/O).
+
+    Returns `None` for any tree containing unsupported entries (symlinks, submodules, etc.).
+    """
+    unique = list(dict.fromkeys(tree_oids))
+    if not unique:
+        return {}
+    oid_len = len(unique[0]) // 2
+    empty_oid = hash_tree_entries((), oid_len)
+    memo: dict[str, str | None] = {}
+
+    def _norm(tid: str) -> str | None:
+        if tid in memo:
+            return memo[tid]
+        changed = False
+        normalized: list[TreeEntry] = []
+        for entry in dag[tid]:
+            try:
+                norm = _normalize_snapshot_entry(entry)
+            except VerificationError:
+                memo[tid] = None
+                return None
+            if norm.obj_type == "tree":
+                sub_oid = _norm(norm.oid)
+                if sub_oid is None:
+                    memo[tid] = None
+                    return None
+                if sub_oid == empty_oid:
+                    changed = True
+                    continue
+                if sub_oid != norm.oid:
+                    changed = True
+                normalized.append(TreeEntry("040000", "tree", sub_oid, norm.path))
+            else:
+                if norm != entry:
+                    changed = True
+                normalized.append(norm)
+        result = tid if not changed else hash_tree_entries(normalized, oid_len)
+        memo[tid] = result
+        return result
+
+    out: dict[str, str | None] = {}
+    for tid in unique:
+        try:
+            out[tid] = _norm(tid)
+        except RecursionError:
+            out[tid] = None
+    return out
+
+
 def _normalize_tree_recursive(repo: Repo, tree_oid: str, empty_oid: str) -> str:
     changed = False
     normalized: list[TreeEntry] = []
 
     for entry in repo.ls_tree(tree_oid):
-        if entry.mode == "040000" and entry.obj_type == "tree":
-            sub_oid = _normalize_tree_recursive(repo, entry.oid, empty_oid)
+        norm = _normalize_snapshot_entry(entry)
+        if norm.obj_type == "tree":
+            sub_oid = _normalize_tree_recursive(repo, norm.oid, empty_oid)
             if sub_oid == empty_oid:
                 changed = True
                 continue
-            if sub_oid != entry.oid:
+            if sub_oid != norm.oid:
                 changed = True
-            normalized.append(TreeEntry("040000", "tree", sub_oid, entry.path))
-        elif entry.mode == "100644" and entry.obj_type == "blob":
-            normalized.append(entry)
-        elif entry.mode == "100755" and entry.obj_type == "blob":
-            changed = True
-            normalized.append(TreeEntry("100644", "blob", entry.oid, entry.path))
-        elif entry.mode == "120000":
-            raise VerificationError(f"symlink not allowed in snapshot tree: {entry.path!r}")
-        elif entry.mode == "160000" or entry.obj_type == "commit":
-            raise VerificationError(f"submodule not allowed in snapshot tree: {entry.path!r}")
+            normalized.append(TreeEntry("040000", "tree", sub_oid, norm.path))
         else:
-            raise VerificationError(
-                f"unsupported entry in snapshot tree ({entry.mode} {entry.obj_type}): "
-                f"{entry.path!r}"
-            )
+            if norm != entry:
+                changed = True
+            normalized.append(norm)
 
     return tree_oid if not changed else repo.mktree(normalized)
 

@@ -418,26 +418,26 @@ def merkle_from_tree(
 
 
 def _iter_dag_entries(
-    dag: Mapping[str, Sequence[tuple[str, str, str, bytes]]],
+    dag: Mapping[str, Sequence[TreeEntry]],
     root_oid: str,
 ) -> Iterator[TreeEntry]:
     """Stream leaf `TreeEntry` items for one tree in `dag` without caching flattened lists."""
     stack: list[tuple[bytes, str]] = [(b"", root_oid)]
     while stack:
         prefix, tid = stack.pop()
-        for mode, obj_type, child_oid, name in reversed(dag[tid]):
-            rel = name if not prefix else prefix + b"/" + name
-            if obj_type == "tree":
-                stack.append((rel, child_oid))
+        for entry in reversed(dag[tid]):
+            rel = entry.path if not prefix else prefix + b"/" + entry.path
+            if entry.obj_type == "tree":
+                stack.append((rel, entry.oid))
             else:
-                yield TreeEntry(mode=mode, obj_type=obj_type, oid=child_oid, path=rel)
+                yield TreeEntry(mode=entry.mode, obj_type=entry.obj_type, oid=entry.oid, path=rel)
 
 
 def merkle_roots_for_trees(
     repo: Repo,
     tree_oids: Sequence[str],
     *,
-    tree_dag: Mapping[str, Sequence[tuple[str, str, str, bytes]]] | None = None,
+    tree_dag: Mapping[str, Sequence[TreeEntry]] | None = None,
 ) -> dict[str, str]:
     """Compute `merkle-v1` hex roots for many trees with O(unique tree nodes + F) peak memory.
 
