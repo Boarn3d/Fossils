@@ -999,6 +999,13 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
             lambda d: (d / "proof" / "digest.merkle-v1").write_bytes(b"merkle-v1:bad\n"),
         ),
         (
+            "full_crlf_digest",
+            base_full,
+            lambda d: (d / "proof" / "digest.merkle-v1").write_bytes(
+                (d / "proof" / "digest.merkle-v1").read_bytes().replace(b"\n", b"\r\n")
+            ),
+        ),
+        (
             "full_noncanonical_base64_digest",
             base_full,
             _mutate_noncanonical_b64,
@@ -1101,19 +1108,23 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
                 continue
             raise
 
-        with pytest.raises(VerificationError):
+        with pytest.raises(VerificationError) as exc_info:
             verify_proof_dir(case_dir / "proof", work_dir=case_dir / "work", ots_backend=backend)
         proc = _run_standalone(case_dir)
         assert proc.returncode != 0, (
             f"standalone VERIFY.md unexpectedly ACCEPTED adversarial case {label!r}: "
             f"{proc.stdout!r} {proc.stderr!r}"
         )
-        if label in ("full_malformed_digest", "full_noncanonical_base64_digest"):
+        if label in ("full_malformed_digest", "full_crlf_digest", "full_noncanonical_base64_digest"):
             fmt_proc = _run_standalone(case_dir, proof_fmt_py)
             assert fmt_proc.returncode != 0, (
                 f"standalone VERIFY.md Section 2 unexpectedly ACCEPTED {label!r}: "
                 f"{fmt_proc.stdout!r} {fmt_proc.stderr!r}"
             )
+            if label == "full_crlf_digest":
+                assert "CRLF" in str(exc_info.value)
+                assert b"CRLF" in proc.stderr
+                assert b"CRLF" in fmt_proc.stderr
 
 
 def test_export_preserves_lf_under_autocrlf_while_crlf_worktree_fails_verify(

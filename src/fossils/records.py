@@ -126,6 +126,11 @@ class RecordsMap:
 def validate_digest_merkle_v1(data: bytes) -> str:
     """Validate 55-byte `digest.merkle-v1` wire format and return lowercase hex digest `M`."""
     if not _DIGEST_MERKLE_V1_RE.fullmatch(data):
+        if b"\r\n" in data:
+            raise VerificationError(
+                f"invalid {DIGEST_FILENAME} format: CRLF line endings detected "
+                "(re-clone with `git clone -c core.autocrlf=false` or re-export with `fossils export`)"
+            )
         raise VerificationError(f"invalid {DIGEST_FILENAME} format")
     b64_part = data[len(DIGEST_PREFIX) : -1]
     try:
