@@ -403,7 +403,31 @@ def _session_ssh_ed25519_key(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def ssh_ed25519_key(tmp_path: Path, _session_ssh_ed25519_key: Path) -> Path:
     """Provide an isolated per-test copy of a real unencrypted OpenSSH Ed25519 key pair."""
     key_path = tmp_path / "id_ed25519"
-    shutil.copy2(_session_ssh_ed25519_key, key_path)
+    if os.name == "nt":
+        # Windows OpenSSH enforces strict NTFS DACLs on private keys; `shutil.copy2`
+        # drops ACLs, whereas a hard link preserves the exact ACL created by `ssh-keygen`.
+        try:
+            os.link(_session_ssh_ed25519_key, key_path)
+        except OSError:
+            subprocess.run(
+                [
+                    "ssh-keygen",
+                    "-t",
+                    "ed25519",
+                    "-N",
+                    "",
+                    "-f",
+                    str(key_path),
+                    "-C",
+                    "test@host",
+                    "-q",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            return key_path
+    else:
+        shutil.copy2(_session_ssh_ed25519_key, key_path)
     shutil.copy2(
         _session_ssh_ed25519_key.with_name(f"{_session_ssh_ed25519_key.name}.pub"),
         key_path.with_name(f"{key_path.name}.pub"),
