@@ -207,6 +207,23 @@ def _run_age_pipeline(
         proc.stderr.close()
 
 
+def _build_age_cmd(
+    age_bin: str,
+    mode_flag: str,
+    identities: Sequence[str],
+    recipients: Sequence[str] = (),
+) -> list[str]:
+    cmd = [age_bin, mode_flag]
+    for raw_id in identities:
+        id_path = Path(raw_id).expanduser()
+        if not id_path.is_file():
+            raise ConfigError(f"age identity file not found: {id_path}")
+        cmd.extend(["-i", str(id_path)])
+    for recipient in recipients:
+        cmd.extend(["-r", recipient])
+    return cmd
+
+
 def encrypt_stream_to_tree(
     src_stream: BinaryIO,
     dest_dir: Path,
@@ -225,14 +242,7 @@ def encrypt_stream_to_tree(
     if not name or "/" in name or "\\" in name or name in (".", ".."):
         raise ConfigError(f"invalid encrypted output name: {name!r}")
 
-    cmd = [age_bin, "-e"]
-    for raw_id in identities:
-        id_path = Path(raw_id).expanduser()
-        if not id_path.is_file():
-            raise ConfigError(f"age identity file not found: {id_path}")
-        cmd.extend(["-i", str(id_path)])
-    for recipient in recipients:
-        cmd.extend(["-r", recipient])
+    cmd = _build_age_cmd(age_bin, "-e", identities, recipients)
 
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -307,12 +317,7 @@ def decrypt_git_blobs_to_file(
     if not identities:
         raise ConfigError("no age identities configured")
 
-    cmd = [age_bin, "-d"]
-    for raw_id in identities:
-        id_path = Path(raw_id).expanduser()
-        if not id_path.is_file():
-            raise ConfigError(f"age identity file not found: {id_path}")
-        cmd.extend(["-i", str(id_path)])
+    cmd = _build_age_cmd(age_bin, "-d", identities)
 
     def _feed_git_blobs(dst: IO[bytes]) -> None:
         def _forward_blob(_idx: int, oid: str, size: int, stream: IO[bytes]) -> None:

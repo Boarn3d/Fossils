@@ -46,9 +46,7 @@ REMOTE_RECIPIENTS_REF = "refs/fossils/remote/recipients"
 BUNDLE_RECIPIENTS_REF = "refs/fossils/recipients"
 SYNCED_HEAD_REF = "refs/fossils/synced/head"
 SYNCED_WORK_BRANCH_REF = "refs/fossils/synced/work-branch"
-_TMP_WORK_REF = "refs/fossils/tmp/work"
-_TMP_RECORDS_REF = "refs/fossils/tmp/records"
-_TMP_RECIPIENTS_REF = "refs/fossils/tmp/recipients"
+_TMP_REF_PREFIX = "refs/fossils/tmp"
 _RECIPIENTS_FILENAME = b"recipients.sha256"
 _DELTA_NAME_RE = re.compile(r"\A([0-9]{6})\.age\Z")
 _OID_HEX_RE = re.compile(r"\A[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
@@ -174,6 +172,24 @@ def _has_readable_outer_head(outer: Repo, commit_oid: str) -> bool:
     return outer.objects_exist([e.oid for e in entries])
 
 
+def _fetch_checked_outer_head(
+    outer: Repo,
+    remote_url: str,
+    remote_branch: str,
+    outer_head: str,
+    *,
+    moved_message: str = "remote encrypted branch moved during fetch; retry sync",
+) -> None:
+    outer_ref = f"refs/fossils/outer/{remote_branch}"
+    outer.fetch_ref(remote_url, f"+refs/heads/{remote_branch}:{outer_ref}", depth=1)
+    if outer.resolve_ref(outer_ref) != outer_head:
+        raise ConflictError(moved_message)
+    if not _has_readable_outer_head(outer, outer_head):
+        raise VerificationError(
+            "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
+        )
+
+
 class _SyncSession:
     """Exclusive `sync.lock` session owning local tracking state, `outer_cache.git`, and temp refs."""
 
@@ -189,12 +205,21 @@ class _SyncSession:
         self.repo = repo
         self.config = config
         self.work_branch = work_branch
+        self.work_ref = f"refs/heads/{work_branch}"
         self.remote_branch = remote_branch
         self.identity_paths = tuple(identity_paths)
-        self.cache_path = repo.common_dir / "fossils" / "outer_cache.git"
+        self.fossils_dir = repo.common_dir / "fossils"
+        self.cache_path = self.fossils_dir / "outer_cache.git"
         self._outer: Repo | None = None
         self._touched_tmp_refs = False
         self.tracking = self._load_tracking_state()
+
+    @contextlib.contextmanager
+    def temp_stage(self, prefix: str) -> Iterator[Path]:
+        """Yield an auto-cleaned staging temp directory under `.git/fossils/`."""
+        self.fossils_dir.mkdir(parents=True, exist_ok=True)
+        with temp_dir(prefix=prefix, dir=self.fossils_dir) as tmpdir:
+            yield tmpdir
 
     @classmethod
     @contextlib.contextmanager
@@ -286,8 +311,7 @@ class _SyncSession:
             if _has_readable_outer_head(outer, outer_head):
                 return outer
 
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with temp_dir(prefix=".tmp-cache-", dir=self.cache_path.parent) as tmp_root:
+        with self.temp_stage(".tmp-cache-") as tmp_root:
             staged_path = tmp_root / "outer_cache.git"
             staged = Repo.open_bare(
                 staged_path,
@@ -295,13 +319,7 @@ class _SyncSession:
                 git_config=_OUTER_CACHE_CONFIG,
                 rebuild=True,
             )
-            staged.fetch_ref(remote_url, refspec, depth=1)
-            if staged.resolve_ref(outer_ref) != outer_head:
-                raise ConflictError("remote encrypted branch moved during fetch; retry sync")
-            if not _has_readable_outer_head(staged, outer_head):
-                raise VerificationError(
-                    "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
-                )
+            _fetch_checked_outer_head(staged, remote_url, self.remote_branch, outer_head)
             backup_path = tmp_root / "prev_cache.git"
             moved_old = False
             if self.cache_path.exists():
@@ -343,6 +361,17 @@ class _SyncSession:
             with contextlib.suppress(FossilsError):
                 self.repo.update_refs_atomic(updates)
 
+    def record_synced(self, outer_repo: Repo, outer_oid: str) -> None:
+        """Record the synced outer commit and work branch inside `outer_cache.git`."""
+        wb_blob = outer_repo.hash_object_write(self.work_branch.encode("utf-8"))
+        outer_repo.update_refs_atomic(
+            [
+                (f"refs/fossils/outer/{self.remote_branch}", outer_oid, ""),
+                (SYNCED_HEAD_REF, outer_oid, ""),
+                (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
+            ]
+        )
+
     def advance_tracking(
         self,
         outer_repo: Repo,
@@ -364,14 +393,7 @@ class _SyncSession:
                 (REMOTE_RECIPIENTS_REF, rec_baseline_blob, self.tracking.recipients_ref),
             ]
         )
-        wb_blob = outer_repo.hash_object_write(self.work_branch.encode("utf-8"))
-        outer_repo.update_refs_atomic(
-            [
-                (f"refs/fossils/outer/{self.remote_branch}", new_outer_oid, ""),
-                (SYNCED_HEAD_REF, new_outer_oid, ""),
-                (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
-            ]
-        )
+        self.record_synced(outer_repo, new_outer_oid)
 
 
 def _is_valid_pkg_entry(entry: TreeEntry) -> bool:
@@ -604,15 +626,12 @@ def _epush_full(
     """Execute the full-push lifecycle: build standalone `base.age`, push, and prune outer cache."""
     repo = session.repo
     config = session.config
-    work_ref = f"refs/heads/{session.work_branch}"
     created_records_root: str | None = None
-    stage_parent = repo.common_dir / "fossils"
-    stage_parent.mkdir(parents=True, exist_ok=True)
 
     try:
-        with temp_dir(prefix=".tmp-epush-", dir=stage_parent) as tmpdir:
-            reject_git_lfs_pointers(repo, [work_ref])
-            validate_tree_paths(repo, work_ref)
+        with session.temp_stage(".tmp-epush-") as tmpdir:
+            reject_git_lfs_pointers(repo, [session.work_ref])
+            validate_tree_paths(repo, session.work_ref)
             if local_records is None:
                 local_records = ensure_records_root(repo)
                 created_records_root = local_records
@@ -622,13 +641,13 @@ def _epush_full(
             with session.stage_ref(BUNDLE_RECIPIENTS_REF, staged_bundle_rec):
                 pkg_path = _create_verified_encrypted_bundle(
                     repo,
-                    [work_ref, RECORDS_REF, BUNDLE_RECIPIENTS_REF],
+                    [session.work_ref, RECORDS_REF, BUNDLE_RECIPIENTS_REF],
                     {
-                        (local_work, work_ref),
+                        (local_work, session.work_ref),
                         (local_records, RECORDS_REF),
                         (staged_bundle_rec, BUNDLE_RECIPIENTS_REF),
                     },
-                    Path(tmpdir),
+                    tmpdir,
                     "base.age",
                     recipients=config.age_recipients,
                     identities=session.identity_paths,
@@ -755,20 +774,17 @@ def _epush_delta(
             records_untouched=records_untouched,
         )
 
-    work_ref = f"refs/heads/{session.work_branch}"
     pkg_name = f"{len(prev_outer.deltas) + 1:06d}.age"
     pkg_display = f"delta/{pkg_name}"
-    stage_parent = repo.common_dir / "fossils"
-    stage_parent.mkdir(parents=True, exist_ok=True)
 
-    with temp_dir(prefix=".tmp-epush-", dir=stage_parent) as tmpdir:
+    with session.temp_stage(".tmp-epush-") as tmpdir:
         bundle_args: list[str] = []
         expected_heads: set[tuple[str, str]] = set()
         if push_work:
-            reject_git_lfs_pointers(repo, [work_ref, f"^{remote_work}"])
-            validate_tree_paths(repo, work_ref)
-            bundle_args.extend([work_ref, f"^{remote_work}"])
-            expected_heads.add((local_work, work_ref))
+            reject_git_lfs_pointers(repo, [session.work_ref, f"^{remote_work}"])
+            validate_tree_paths(repo, session.work_ref)
+            bundle_args.extend([session.work_ref, f"^{remote_work}"])
+            expected_heads.add((local_work, session.work_ref))
         if new_records_to_push is not None:
             RecordsCommit.load(repo, new_records_to_push).validate_history(
                 since=remote_records
@@ -780,7 +796,7 @@ def _epush_delta(
             repo,
             bundle_args,
             expected_heads,
-            Path(tmpdir),
+            tmpdir,
             pkg_name,
             recipients=config.age_recipients,
             identities=session.identity_paths,
@@ -849,107 +865,85 @@ def epush(
         remote_branch=remote_branch,
         identity_paths=identity_paths,
     ) as session:
-        return _epush_locked(
-            session,
-            remote=remote,
-            full=full,
-            delta=delta,
-            force=force,
-            chunk_size_bytes=chunk_size_bytes,
+        local_work = repo.resolve_commit(session.work_ref)
+        if local_work is None:
+            raise ConfigError(f"work branch {work_branch!r} has no commits")
+        if repo.is_shallow():
+            raise ConfigError(
+                "cannot run epush from a shallow Git repository; "
+                "run `git fetch --unshallow` first so encrypted bundles contain complete history"
+            )
+
+        remote_url = repo.resolve_sync_remote_url(remote)
+        outer_head = ls_remote_head(remote_url, remote_branch)
+        remote_fmt = detect_remote_object_format(remote_url, outer_head)
+
+        synced_oid, synced_work_branch = session.read_synced_state(object_format=remote_fmt)
+        targets_digest = age_recipient_targets_digest(
+            config.age_recipients, session.identity_paths, age_bin=config.age_bin
+        )
+        eff_chunk_bytes = (
+            chunk_size_bytes if chunk_size_bytes is not None else config.chunk_size_mib * 1024 * 1024
         )
 
+        if outer_head is None:
+            if delta:
+                raise ConfigError("cannot run --delta on an empty remote branch; run epush --full")
+            outer_repo = session.outer_repo(object_format=remote_fmt)
+            return _epush_full(
+                session,
+                outer_repo,
+                local_work=local_work,
+                local_records=repo.resolve_ref(RECORDS_REF),
+                remote_url=remote_url,
+                outer_head=None,
+                targets_digest=targets_digest,
+                eff_chunk_bytes=eff_chunk_bytes,
+            )
 
-def _epush_locked(
-    session: _SyncSession,
-    *,
-    remote: str,
-    full: bool,
-    delta: bool,
-    force: bool,
-    chunk_size_bytes: int | None,
-) -> PushResult:
-    repo = session.repo
-    config = session.config
-    work_ref = f"refs/heads/{session.work_branch}"
-    local_work = repo.resolve_commit(work_ref)
-    if local_work is None:
-        raise ConfigError(f"work branch {session.work_branch!r} has no commits")
-    if repo.is_shallow():
-        raise ConfigError(
-            "cannot run epush from a shallow Git repository; "
-            "run `git fetch --unshallow` first so encrypted bundles contain complete history"
-        )
+        remote_work = session.tracking.work
+        remote_records = session.tracking.records
+        if remote_work is None or remote_records is None or synced_oid != outer_head:
+            raise ConflictError(
+                "remote encrypted branch does not match local tracking state/cache; "
+                "run epull first"
+            )
+        outer_repo = session.fetch_outer_head(remote_url, outer_head)
+        prev_outer = _OuterCommit.load(outer_repo, outer_head)
 
-    remote_url = repo.resolve_sync_remote_url(remote)
-    outer_head = ls_remote_head(remote_url, session.remote_branch)
-    remote_fmt = detect_remote_object_format(remote_url, outer_head)
+        if full:
+            local_records = repo.resolve_ref(RECORDS_REF)
+            if local_records is None or not repo.is_ancestor(remote_records, local_records):
+                raise ConflictError(
+                    "local records does not contain remote/records; "
+                    "run epull and verify remote proofs before --full"
+                )
+            if not force and not repo.is_ancestor(remote_work, local_work):
+                raise ConflictError(
+                    "work branch diverged from remote/work; run epull to merge, "
+                    "or pass --full --force to replace rewritten work history"
+                )
+            return _epush_full(
+                session,
+                outer_repo,
+                local_work=local_work,
+                local_records=local_records,
+                remote_url=remote_url,
+                outer_head=prev_outer.commit_oid,
+                targets_digest=targets_digest,
+                eff_chunk_bytes=eff_chunk_bytes,
+            )
 
-    synced_oid, synced_work_branch = session.read_synced_state(object_format=remote_fmt)
-    targets_digest = age_recipient_targets_digest(
-        config.age_recipients, session.identity_paths, age_bin=config.age_bin
-    )
-    eff_chunk_bytes = (
-        chunk_size_bytes if chunk_size_bytes is not None else config.chunk_size_mib * 1024 * 1024
-    )
-
-    if outer_head is None:
-        if delta:
-            raise ConfigError("cannot run --delta on an empty remote branch; run epush --full")
-        outer_repo = session.outer_repo(object_format=remote_fmt)
-        return _epush_full(
+        return _epush_delta(
             session,
             outer_repo,
             local_work=local_work,
-            local_records=repo.resolve_ref(RECORDS_REF),
             remote_url=remote_url,
-            outer_head=None,
+            prev_outer=prev_outer,
+            synced_work_branch=synced_work_branch,
             targets_digest=targets_digest,
             eff_chunk_bytes=eff_chunk_bytes,
         )
-
-    remote_work = session.tracking.work
-    remote_records = session.tracking.records
-    if remote_work is None or remote_records is None or synced_oid != outer_head:
-        raise ConflictError(
-            "remote encrypted branch does not match local tracking state/cache; "
-            "run epull first"
-        )
-    outer_repo = session.fetch_outer_head(remote_url, outer_head)
-    prev_outer = _OuterCommit.load(outer_repo, outer_head)
-
-    if full:
-        local_records = repo.resolve_ref(RECORDS_REF)
-        if local_records is None or not repo.is_ancestor(remote_records, local_records):
-            raise ConflictError(
-                "local records does not contain remote/records; "
-                "run epull and verify remote proofs before --full"
-            )
-        if not force and not repo.is_ancestor(remote_work, local_work):
-            raise ConflictError(
-                "work branch diverged from remote/work; run epull to merge, "
-                "or pass --full --force to replace rewritten work history"
-            )
-        return _epush_full(
-            session,
-            outer_repo,
-            local_work=local_work,
-            local_records=local_records,
-            remote_url=remote_url,
-            outer_head=prev_outer.commit_oid,
-            targets_digest=targets_digest,
-            eff_chunk_bytes=eff_chunk_bytes,
-        )
-
-    return _epush_delta(
-        session,
-        outer_repo,
-        local_work=local_work,
-        remote_url=remote_url,
-        prev_outer=prev_outer,
-        synced_work_branch=synced_work_branch,
-        targets_digest=targets_digest,
-        eff_chunk_bytes=eff_chunk_bytes,
-    )
 
 
 def _update_pulled_work(
@@ -1103,173 +1097,142 @@ def epull(
         remote_branch=remote_branch,
         identity_paths=identity_paths,
     ) as session:
-        return _epull_locked(
-            session,
-            target_remote=target_remote,
-            strict=strict,
-            ots_backend=ots_backend,
+        remote_url = repo.resolve_sync_remote_url(target_remote)
+        outer_head = ls_remote_head(remote_url, remote_branch)
+        if outer_head is None:
+            raise FossilsError(
+                f"remote branch {remote_branch!r} not found at {redact_url(target_remote)}"
+            )
+
+        remote_fmt = _oid_object_format(outer_head)
+        cur_remote_work = session.tracking.work
+        cur_remote_records = session.tracking.records
+        cur_remote_recipients = session.tracking.recipients_ref
+        existing_baseline = session.tracking.recipient_baseline
+        local_targets_digest = age_recipient_targets_digest(
+            config.age_recipients, session.identity_paths, age_bin=config.age_bin
         )
+        sealed_targets_digest: str | None = None
+        effective_baseline = existing_baseline
+        synced_oid, synced_work_branch = session.read_synced_state(object_format=remote_fmt)
 
+        if (
+            synced_oid == outer_head
+            and synced_work_branch is not None
+            and synced_work_branch != work_branch
+        ):
+            raise ConflictError(
+                f"work_branch changed ({synced_work_branch!r} -> {work_branch!r}); "
+                "run epush --full to rebuild base.age for the new branch"
+            )
 
-def _epull_locked(
-    session: _SyncSession,
-    *,
-    target_remote: str,
-    strict: bool,
-    ots_backend: object | None,
-) -> PullResult:
-    repo = session.repo
-    config = session.config
-    work_branch = session.work_branch
-    remote_branch = session.remote_branch
-    remote_url = repo.resolve_sync_remote_url(target_remote)
-    work_ref = f"refs/heads/{work_branch}"
-
-    outer_head = ls_remote_head(remote_url, remote_branch)
-    if outer_head is None:
-        raise FossilsError(
-            f"remote branch {remote_branch!r} not found at {redact_url(target_remote)}"
-        )
-
-    remote_fmt = _oid_object_format(outer_head)
-    cur_remote_work = session.tracking.work
-    cur_remote_records = session.tracking.records
-    cur_remote_recipients = session.tracking.recipients_ref
-    existing_baseline = session.tracking.recipient_baseline
-    local_targets_digest = age_recipient_targets_digest(
-        config.age_recipients, session.identity_paths, age_bin=config.age_bin
-    )
-    sealed_targets_digest: str | None = None
-    effective_baseline = existing_baseline
-    synced_oid, synced_work_branch = session.read_synced_state(object_format=remote_fmt)
-
-    if (
-        synced_oid == outer_head
-        and synced_work_branch is not None
-        and synced_work_branch != work_branch
-    ):
-        raise ConflictError(
-            f"work_branch changed ({synced_work_branch!r} -> {work_branch!r}); "
-            "run epush --full to rebuild base.age for the new branch"
-        )
-
-    skipped_download = False
-    if (
-        synced_oid == outer_head
-        and synced_work_branch == work_branch
-        and cur_remote_work is not None
-        and cur_remote_records is not None
-    ):
-        skipped_download = True
-    else:
-        outer_repo = session.fetch_outer_head(remote_url, outer_head)
-        new_outer = _OuterCommit.load(outer_repo, outer_head)
-        replay_entries, tmp_work, tmp_records = _select_replay_entries(
-            outer_repo,
-            new_outer,
-            synced_oid=synced_oid,
-            synced_work_branch=synced_work_branch,
-            work_branch=work_branch,
-            cur_remote_work=cur_remote_work,
-            cur_remote_records=cur_remote_records,
-        )
-
-        stage_parent = repo.common_dir / "fossils"
-        stage_parent.mkdir(parents=True, exist_ok=True)
-        with temp_dir(prefix=".tmp-epull-", dir=stage_parent) as tmp_root:
-            session.mark_tmp_refs_touched()
-            tmp_work, tmp_records, sealed_targets_digest = _replay_encrypted_bundles(
+        skipped_download = False
+        if (
+            synced_oid == outer_head
+            and synced_work_branch == work_branch
+            and cur_remote_work is not None
+            and cur_remote_records is not None
+        ):
+            skipped_download = True
+        else:
+            outer_repo = session.fetch_outer_head(remote_url, outer_head)
+            new_outer = _OuterCommit.load(outer_repo, outer_head)
+            replay_entries, tmp_work, tmp_records = _select_replay_entries(
                 outer_repo,
+                new_outer,
+                synced_oid=synced_oid,
+                synced_work_branch=synced_work_branch,
+                work_branch=work_branch,
+                cur_remote_work=cur_remote_work,
+                cur_remote_records=cur_remote_records,
+            )
+
+            with session.temp_stage(".tmp-epull-") as tmp_root:
+                session.mark_tmp_refs_touched()
+                tmp_work, tmp_records, sealed_targets_digest = _replay_encrypted_bundles(
+                    outer_repo,
+                    repo,
+                    replay_entries,
+                    tmp_root=tmp_root,
+                    work_ref=session.work_ref,
+                    stage_prefix=_TMP_REF_PREFIX,
+                    identity_paths=session.identity_paths,
+                    age_bin=config.age_bin,
+                    initial_work_oid=tmp_work,
+                    initial_records_oid=tmp_records,
+                )
+
+                atomic_updates: list[tuple[str, str | None, str | None]] = [
+                    (REMOTE_WORK_REF, tmp_work, cur_remote_work),
+                    (REMOTE_RECORDS_REF, tmp_records, cur_remote_records),
+                ]
+                # Initialize durable recipient baseline on a fresh device pull, or advance it
+                # when the remote switched to a brand-new `base.age`, using the authoritative
+                # digest sealed inside encrypted `base.age` (never guessing from local config).
+                # Never overwrite a stored baseline for the same `base.age` (e.g. after cache
+                # deletion/rebuild), and never silently heal a missing/corrupted baseline on an
+                # already-synced repo.
+                is_fresh_sync = (
+                    cur_remote_work is None
+                    and cur_remote_records is None
+                    and cur_remote_recipients is None
+                )
+                is_new_remote_base = (
+                    existing_baseline is not None
+                    and existing_baseline[0] != new_outer.base.oid
+                )
+                if is_fresh_sync or is_new_remote_base:
+                    assert sealed_targets_digest is not None
+                    rec_baseline_blob = _write_recipient_baseline_blob(
+                        repo, new_outer.base.oid, sealed_targets_digest
+                    )
+                    atomic_updates.append(
+                        (REMOTE_RECIPIENTS_REF, rec_baseline_blob, cur_remote_recipients)
+                    )
+                    effective_baseline = (new_outer.base.oid, sealed_targets_digest)
+                atomic_updates.extend(session.tmp_ref_deletes())
+                repo.update_refs_atomic(atomic_updates)
+
+            session.record_synced(outer_repo, outer_head)
+            cur_remote_work = tmp_work
+            cur_remote_records = tmp_records
+
+        assert cur_remote_work is not None and cur_remote_records is not None
+        if strict:
+            records_status, work_status = _apply_pulled_strict(
                 repo,
-                replay_entries,
-                tmp_root=tmp_root,
-                work_ref=work_ref,
-                stage_work_ref=_TMP_WORK_REF,
-                stage_records_ref=_TMP_RECORDS_REF,
-                stage_recipients_ref=_TMP_RECIPIENTS_REF,
-                identity_paths=session.identity_paths,
-                age_bin=config.age_bin,
-                initial_work_oid=tmp_work,
-                initial_records_oid=tmp_records,
+                config,
+                work_branch=work_branch,
+                remote_work=cur_remote_work,
+                remote_records=cur_remote_records,
+                ots_backend=ots_backend,
             )
-
-            atomic_updates: list[tuple[str, str | None, str | None]] = [
-                (REMOTE_WORK_REF, tmp_work, cur_remote_work),
-                (REMOTE_RECORDS_REF, tmp_records, cur_remote_records),
-            ]
-            # Initialize durable recipient baseline on a fresh device pull, or advance it
-            # when the remote switched to a brand-new `base.age`, using the authoritative
-            # digest sealed inside encrypted `base.age` (never guessing from local config).
-            # Never overwrite a stored baseline for the same `base.age` (e.g. after cache
-            # deletion/rebuild), and never silently heal a missing/corrupted baseline on an
-            # already-synced repo.
-            is_fresh_sync = (
-                cur_remote_work is None
-                and cur_remote_records is None
-                and cur_remote_recipients is None
+            untrusted_fps: tuple[str, ...] = ()
+            deferred_reason: str | None = None
+        else:
+            records_status, untrusted_fps, deferred_reason = sync_pulled_records(
+                repo, config, cur_remote_records, ots_backend=ots_backend  # type: ignore[arg-type]
             )
-            is_new_remote_base = (
-                existing_baseline is not None
-                and existing_baseline[0] != new_outer.base.oid
-            )
-            if is_fresh_sync or is_new_remote_base:
-                assert sealed_targets_digest is not None
-                rec_baseline_blob = _write_recipient_baseline_blob(
-                    repo, new_outer.base.oid, sealed_targets_digest
-                )
-                atomic_updates.append(
-                    (REMOTE_RECIPIENTS_REF, rec_baseline_blob, cur_remote_recipients)
-                )
-                effective_baseline = (new_outer.base.oid, sealed_targets_digest)
-            atomic_updates.extend(session.tmp_ref_deletes())
-            repo.update_refs_atomic(atomic_updates)
+            work_status = _update_pulled_work(repo, work_branch, cur_remote_work)
 
-        wb_blob = outer_repo.hash_object_write(work_branch.encode("utf-8"))
-        outer_repo.update_refs_atomic(
-            [
-                (SYNCED_HEAD_REF, outer_head, ""),
-                (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
-            ]
+        authoritative_digest = (
+            sealed_targets_digest
+            if sealed_targets_digest is not None
+            else (effective_baseline[1] if effective_baseline is not None else None)
         )
-        cur_remote_work = tmp_work
-        cur_remote_records = tmp_records
-
-    assert cur_remote_work is not None and cur_remote_records is not None
-    if strict:
-        records_status, work_status = _apply_pulled_strict(
-            repo,
-            config,
-            work_branch=work_branch,
-            remote_work=cur_remote_work,
-            remote_records=cur_remote_records,
-            ots_backend=ots_backend,
+        recipients_mismatch = (
+            authoritative_digest is not None and local_targets_digest != authoritative_digest
         )
-        untrusted_fps: tuple[str, ...] = ()
-        deferred_reason: str | None = None
-    else:
-        records_status, untrusted_fps, deferred_reason = sync_pulled_records(
-            repo, config, cur_remote_records, ots_backend=ots_backend  # type: ignore[arg-type]
+
+        return PullResult(
+            outer_commit=outer_head,
+            skipped_download=skipped_download,
+            records_status=records_status,
+            work_status=work_status,
+            untrusted_fingerprints=untrusted_fps,
+            deferred_reason=deferred_reason,
+            recipients_mismatch=recipients_mismatch,
         )
-        work_status = _update_pulled_work(repo, work_branch, cur_remote_work)
-
-    authoritative_digest = (
-        sealed_targets_digest
-        if sealed_targets_digest is not None
-        else (effective_baseline[1] if effective_baseline is not None else None)
-    )
-    recipients_mismatch = (
-        authoritative_digest is not None and local_targets_digest != authoritative_digest
-    )
-
-    return PullResult(
-        outer_commit=outer_head,
-        skipped_download=skipped_download,
-        records_status=records_status,
-        work_status=work_status,
-        untrusted_fingerprints=untrusted_fps,
-        deferred_reason=deferred_reason,
-        recipients_mismatch=recipients_mismatch,
-    )
 
 
 def _replay_encrypted_bundles(
@@ -1279,15 +1242,16 @@ def _replay_encrypted_bundles(
     *,
     tmp_root: Path,
     work_ref: str,
-    stage_work_ref: str,
-    stage_records_ref: str,
-    stage_recipients_ref: str,
+    stage_prefix: str,
     identity_paths: Sequence[str],
     age_bin: str,
     initial_work_oid: str | None = None,
     initial_records_oid: str | None = None,
 ) -> tuple[str, str, str | None]:
     """Decrypt, verify, allowlist-check, and fetch encrypted bundles into staging refs."""
+    stage_work_ref = f"{stage_prefix}/work"
+    stage_records_ref = f"{stage_prefix}/records"
+    stage_recipients_ref = f"{stage_prefix}/recipients"
     work_oid = initial_work_oid
     records_oid = initial_records_oid
     sealed_targets_digest: str | None = None
@@ -1407,14 +1371,13 @@ def open_replayed_remote(
         Repo.temporary(object_format=outer_fmt) as outer_repo,
         temp_dir(prefix="fossils-fsck-remote-") as tmp_root,
     ):
-        outer_ref = f"refs/fossils/outer/{remote_branch}"
-        outer_repo.fetch_ref(remote_url, f"+refs/heads/{remote_branch}:{outer_ref}", depth=1)
-        if outer_repo.resolve_ref(outer_ref) != outer_head:
-            raise ConflictError("remote encrypted branch moved during fsck fetch; retry")
-        if not _has_readable_outer_head(outer_repo, outer_head):
-            raise VerificationError(
-                "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
-            )
+        _fetch_checked_outer_head(
+            outer_repo,
+            remote_url,
+            remote_branch,
+            outer_head,
+            moved_message="remote encrypted branch moved during fsck fetch; retry",
+        )
         outer_commit = _OuterCommit.load(outer_repo, outer_head)
 
         base_bundle = tmp_root / "pkg-0.bundle"
@@ -1432,22 +1395,15 @@ def open_replayed_remote(
                 ("base.age", base_bundle),
                 *((f"delta/{e.path.decode('ascii')}", e) for e in outer_commit.deltas),
             ]
-            drill_work_ref = "refs/fossils/drill/work"
-            drill_records_ref = "refs/fossils/drill/records"
-            drill_recipients_ref = "refs/fossils/drill/recipients"
             work_oid, records_oid, _sealed_digest = _replay_encrypted_bundles(
                 outer_repo,
                 restored_repo,
                 replay_entries,
                 tmp_root=tmp_root,
                 work_ref=work_ref,
-                stage_work_ref=drill_work_ref,
-                stage_records_ref=drill_records_ref,
-                stage_recipients_ref=drill_recipients_ref,
+                stage_prefix="refs/fossils/drill",
                 identity_paths=identity_paths,
                 age_bin=config.age_bin,
-                initial_work_oid=None,
-                initial_records_oid=None,
             )
 
             restored_repo.fsck_full()
