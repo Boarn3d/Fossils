@@ -280,72 +280,28 @@ def _parse_ls_tree_output(data: bytes) -> list[TreeEntry]:
     return entries
 
 
-def _hash_raw_tree(entries: Sequence[tuple[str, str, bytes]], oid_len: int) -> str:
+def hash_tree_entries(entries: Sequence[TreeEntry], oid_len: int) -> str:
+    """Compute the Git tree OID for direct `entries` without invoking Git."""
     body = b"".join(
-        f"{mode.lstrip('0')} ".encode("ascii") + name + b"\x00" + bytes.fromhex(child_oid)
-        for mode, child_oid, name in entries
+        f"{entry.mode.lstrip('0')} ".encode("ascii")
+        + entry.path
+        + b"\x00"
+        + bytes.fromhex(entry.oid)
+        for entry in entries
     )
-    hasher = hashlib.sha1() if oid_len == 20 else hashlib.sha256()
+    if oid_len == 20:
+        hasher = hashlib.sha1()
+    elif oid_len == 32:
+        hasher = hashlib.sha256()
+    else:
+        raise FossilsError(f"unsupported Git OID byte length: {oid_len}")
     hasher.update(f"tree {len(body)}\x00".encode("ascii"))
     hasher.update(body)
     return hasher.hexdigest()
 
 
-def normalize_tree_dag_oids(
-    tree_oids: Sequence[str],
-    dag: Mapping[str, Sequence[tuple[str, str, str, bytes]]],
-) -> dict[str, str | None]:
-    """Compute canonical all-`100644` Git tree OIDs from a preloaded tree DAG (zero blob I/O).
-
-    Returns `None` for any tree containing unsupported entries (symlinks, submodules, etc.).
-    """
-    unique = list(dict.fromkeys(tree_oids))
-    if not unique:
-        return {}
-    oid_len = len(unique[0]) // 2
-    empty_oid = _hash_raw_tree((), oid_len)
-    memo: dict[str, str | None] = {}
-
-    def _norm(tid: str) -> str | None:
-        if tid in memo:
-            return memo[tid]
-        changed = False
-        normalized: list[tuple[str, str, bytes]] = []
-        for mode, obj_type, child_oid, name in dag[tid]:
-            if mode == "040000" and obj_type == "tree":
-                sub_oid = _norm(child_oid)
-                if sub_oid is None:
-                    memo[tid] = None
-                    return None
-                if sub_oid == empty_oid:
-                    changed = True
-                    continue
-                if sub_oid != child_oid:
-                    changed = True
-                normalized.append(("040000", sub_oid, name))
-            elif mode == "100644" and obj_type == "blob":
-                normalized.append(("100644", child_oid, name))
-            elif mode == "100755" and obj_type == "blob":
-                changed = True
-                normalized.append(("100644", child_oid, name))
-            else:
-                memo[tid] = None
-                return None
-        result = tid if not changed else _hash_raw_tree(normalized, oid_len)
-        memo[tid] = result
-        return result
-
-    out: dict[str, str | None] = {}
-    for tid in unique:
-        try:
-            out[tid] = _norm(tid)
-        except RecursionError:
-            out[tid] = None
-    return out
-
-
-def _parse_raw_tree_object(data: bytes, oid_len: int) -> list[tuple[str, str, str, bytes]]:
-    entries: list[tuple[str, str, str, bytes]] = []
+def _parse_raw_tree_object(data: bytes, oid_len: int) -> list[TreeEntry]:
+    entries: list[TreeEntry] = []
     pos = 0
     end = len(data)
     while pos < end:
@@ -358,7 +314,7 @@ def _parse_raw_tree_object(data: bytes, oid_len: int) -> list[tuple[str, str, st
             raise FossilsError("truncated Git tree object")
         oid_hex = data[nul + 1 : oid_end].hex()
         obj_type = "tree" if mode == "040000" else ("commit" if mode == "160000" else "blob")
-        entries.append((mode, obj_type, oid_hex, name))
+        entries.append(TreeEntry(mode=mode, obj_type=obj_type, oid=oid_hex, path=name))
         pos = oid_end
     return entries
 
@@ -846,7 +802,7 @@ class Repo:
             proc.stdout.close()
             proc.stderr.close()
 
-    def read_tree_dag(self, tree_oids: Sequence[str]) -> dict[str, list[tuple[str, str, str, bytes]]]:
+    def read_tree_dag(self, tree_oids: Sequence[str]) -> dict[str, list[TreeEntry]]:
         """Load deduplicated raw Git tree objects for `tree_oids` in one `cat-file --batch` process."""
         unique = list(dict.fromkeys(tree_oids))
         if not unique:
@@ -855,7 +811,7 @@ class Repo:
             _validate_oid(oid, "tree")
         oid_len = len(unique[0]) // 2
 
-        direct: dict[str, list[tuple[str, str, str, bytes]]] = {}
+        direct: dict[str, list[TreeEntry]] = {}
         with self._cat_file_batch() as (stdin, stdout):
             pending = list(unique)
             while pending:
@@ -868,9 +824,9 @@ class Repo:
                     raise FossilsError(f"truncated tree object stream for {tid}")
                 children = _parse_raw_tree_object(raw, oid_len)
                 direct[tid] = children
-                for _, obj_type, child_oid, _ in children:
-                    if obj_type == "tree" and child_oid not in direct:
-                        pending.append(child_oid)
+                for child in children:
+                    if child.obj_type == "tree" and child.oid not in direct:
+                        pending.append(child.oid)
 
         return direct
 

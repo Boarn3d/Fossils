@@ -22,8 +22,10 @@ from fossils.git import (
     ConflictError,
     FossilsError,
     Repo,
+    TreeEntry,
     VerificationError,
     WorkRepo,
+    hash_tree_entries,
     iter_blob_chunks,
     ls_remote_head,
     rmtree_force,
@@ -791,3 +793,33 @@ def test_list_refs_and_repo_identity_invariants(tmp_git_repo: Path, tmp_path: Pa
     reopened = Repo.open_bare(tmp_path / "b256.git", object_format="sha256")
     assert reopened.object_format() == "sha256"
     assert reopened == bare256
+
+
+def test_read_tree_dag_returns_tree_entries_and_hash_tree_entries_matches_mktree(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """`read_tree_dag` returns `TreeEntry` lists and `hash_tree_entries` matches `mktree`."""
+    for repo, oid_len in (
+        (Repo.open(tmp_git_repo), 20),
+        (Repo.open_bare(tmp_path / "sha256.git", object_format="sha256"), 32),
+    ):
+        blob_oid = repo.hash_object_write(b"payload\n")
+        sub_entries = [TreeEntry("100755", "blob", blob_oid, b"run.sh")]
+        sub_oid = repo.mktree(sub_entries)
+        root_entries = [
+            TreeEntry("100644", "blob", blob_oid, b"note.md"),
+            TreeEntry("040000", "tree", sub_oid, b"scripts"),
+        ]
+        root_oid = repo.mktree(root_entries)
+
+        dag = repo.read_tree_dag([root_oid])
+        assert dag == {root_oid: root_entries, sub_oid: sub_entries}
+        assert all(isinstance(e, TreeEntry) for entries in dag.values() for e in entries)
+        assert hash_tree_entries([], oid_len) == repo.empty_tree_oid()
+        assert hash_tree_entries(sub_entries, oid_len) == sub_oid
+        assert hash_tree_entries(root_entries, oid_len) == root_oid
+
+    with pytest.raises(FossilsError, match="unsupported Git OID byte length"):
+        hash_tree_entries([], 16)
+

@@ -19,12 +19,21 @@ from conftest import (
 
 from fossils.config import Config
 from fossils.merkle import MerkleTree, digest_hex, format_merkle_v1, merkle_from_tree
-from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError, rmtree_force
+from fossils.git import (
+    CommitSummary,
+    ConfigError,
+    FossilsError,
+    Repo,
+    TreeEntry,
+    VerificationError,
+    rmtree_force,
+)
 from fossils.records import (
     PROOF_MAX_SIZES,
     RECORDS_REF,
     ProofMaterials,
     RecordsCommit,
+    align_digests_to_commits,
     build_proofs_subtree,
     commit_admitted_proof,
     compute_proof_id,
@@ -1284,4 +1293,44 @@ def test_validate_records_history_rejects_gset_violations(
     status, _, err = sync_pulled_records(repo, cfg, diverged_drop, ots_backend=backend)
     assert status == "deferred"
     assert err is not None and "G-Set violation" in err
+
+
+def test_align_digests_and_normalize_snapshot_tree_agree_on_canonical_rules(
+    tmp_git_repo: Path,
+) -> None:
+    """In-memory DAG normalization and `normalize_snapshot_tree` share exact entry/pruning rules."""
+    repo = Repo.open(tmp_git_repo)
+    blob_oid = repo.hash_object_write(b"#!/bin/sh\necho hi\n")
+    empty_oid = repo.empty_tree_oid()
+
+    sub_755 = repo.mktree([TreeEntry("100755", "blob", blob_oid, b"run.sh")])
+    nested_empty = repo.mktree([TreeEntry("040000", "tree", empty_oid, b"inner")])
+    work_tree = repo.mktree(
+        [
+            TreeEntry("040000", "tree", nested_empty, b"empty_dir"),
+            TreeEntry("040000", "tree", sub_755, b"scripts"),
+        ]
+    )
+    snap_oid = normalize_snapshot_tree(repo, work_tree)
+    m_hex = digest_hex(merkle_from_tree(repo, snap_oid).root)
+
+    c_work = repo.commit_tree(work_tree, [], "work with 755 and empty dir")
+    sym_tree = repo.mktree([TreeEntry("120000", "blob", blob_oid, b"link")])
+    sub_tree = repo.mktree([TreeEntry("160000", "commit", c_work, b"sub")])
+    c_sym = repo.commit_tree(sym_tree, [], "symlink commit")
+    c_sub = repo.commit_tree(sub_tree, [], "submodule commit")
+
+    commits = [
+        CommitSummary(c_work, work_tree, "2026-01-01T00:00:00Z", (), "work"),
+        CommitSummary(c_sym, sym_tree, "2026-01-01T00:00:01Z", (), "sym"),
+        CommitSummary(c_sub, sub_tree, "2026-01-01T00:00:02Z", (), "sub"),
+    ]
+    aligned = align_digests_to_commits(
+        repo,
+        {m_hex},
+        snapshot_tree_oids={m_hex: snap_oid},
+        commits=commits,
+    )
+    assert aligned == {m_hex: (commits[0],)}
+
 
