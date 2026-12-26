@@ -81,12 +81,39 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: unit
-            pytest_args: '--ignore=tests/integration'
-          - shard: integration-core
-            pytest_args: 'tests/integration -k "not test_sync_matrix"'
-          - shard: integration-sync-matrix
-            pytest_args: 'tests/integration -k "test_sync_matrix"'
+          - shard: unit-and-core
+            pytest_args: >-
+              tests
+              --ignore=tests/integration/test_scenarios.py
+              --ignore=tests/integration/test_sync_multi_device.py
+              --ignore=tests/integration/test_review_regressions.py
+              --ignore=tests/integration/test_sync_state_machine.py
+              --ignore=tests/integration/test_sync_matrix_epush_guards.py
+              --ignore=tests/integration/test_sync_matrix_precedence.py
+              --ignore=tests/integration/test_sync_matrix_epush_keys.py
+              --ignore=tests/integration/test_sync_matrix_epull_apply.py
+              --ignore=tests/integration/test_sync_matrix_formats.py
+              --ignore=tests/integration/test_sync_matrix_multi_device_keys.py
+              --ignore=tests/integration/test_sync_matrix_epush_topology.py
+          - shard: integration-scenarios
+            pytest_args: >-
+              tests/integration/test_scenarios.py
+              tests/integration/test_sync_multi_device.py
+              tests/integration/test_review_regressions.py
+          - shard: integration-state-machine
+            pytest_args: >-
+              tests/integration/test_sync_state_machine.py
+              tests/integration/test_sync_matrix_epush_guards.py
+              tests/integration/test_sync_matrix_precedence.py
+          - shard: integration-sync-keys-apply
+            pytest_args: >-
+              tests/integration/test_sync_matrix_epush_keys.py
+              tests/integration/test_sync_matrix_epull_apply.py
+          - shard: integration-sync-formats-topology
+            pytest_args: >-
+              tests/integration/test_sync_matrix_formats.py
+              tests/integration/test_sync_matrix_multi_device_keys.py
+              tests/integration/test_sync_matrix_epush_topology.py
 
     steps:
       - name: Checkout repository
@@ -110,13 +137,43 @@ jobs:
               Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
             }
           } catch {
-            Write-Warning "Failed to add Windows Defender exclusions: $_"
+            Write-Warning "Failed to add Windows Defender path exclusions: $_"
+          }
+          try {
+            Add-MpPreference -ExclusionProcess @("git.exe", "age.exe", "age-keygen.exe", "ssh-keygen.exe", "python.exe") -ErrorAction Stop
+          } catch {
+            Write-Warning "Failed to add Windows Defender process exclusions: $_"
           }
 
-      - name: Install age (git and OpenSSH ssh-keygen are preinstalled)
+      - name: Cache age v1.4.0 (Windows)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\fossils-age-1.4.0
+          key: windows-amd64-age-v1.4.0-127128b0b996
+
+      - name: Install age v1.4.0 (git and OpenSSH ssh-keygen are preinstalled)
         shell: pwsh
         run: |
-          choco install age.portable -y --no-progress
+          $ageRoot = Join-Path $env:RUNNER_TEMP "fossils-age-1.4.0"
+          $ageExe = Get-ChildItem -Path $ageRoot -Recurse -Filter "age.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ageExe) {
+            New-Item -ItemType Directory -Force -Path $ageRoot | Out-Null
+            $zipPath = Join-Path $env:RUNNER_TEMP "age-v1.4.0-windows-amd64.zip"
+            Invoke-WebRequest -Uri "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-windows-amd64.zip" -OutFile $zipPath
+            $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expectedHash = "127128b0b996b289f83515cf623665c720260cbfbb3546fbf5954e5f50b7b45f"
+            if ($actualHash -ne $expectedHash) {
+              throw "age archive SHA-256 mismatch: expected $expectedHash, got $actualHash"
+            }
+            Expand-Archive -Path $zipPath -DestinationPath $ageRoot -Force
+            Remove-Item -Path $zipPath -Force
+            $ageExe = Get-ChildItem -Path $ageRoot -Recurse -Filter "age.exe" | Select-Object -First 1
+            if (-not $ageExe) {
+              throw "age.exe not found after extracting archive"
+            }
+          }
+          $ageExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$($ageExe.DirectoryName);$env:PATH"
           git --version
           age --version
           age-keygen --version
