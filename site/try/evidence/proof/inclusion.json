@@ -1,0 +1,20 @@
+{
+  "format": "fossils-inclusion-v2",
+  "digest": "merkle-v1:Ox6pQQ8k1km0p3Qbj/XOygUqpwWWmhlPqBISksEYv78=",
+  "tree_size": 70,
+  "files": [
+    {
+      "path": "README.md",
+      "index": 6,
+      "audit_path": [
+        "99ba7953fd5bf4f8b08ed82b6359a9418d145f91c0aec740884218b7bfeec276",
+        "63f9e93c0a5705b8ce468762d7dae087b56c0065df6b9e51030b82b47ebdd403",
+        "f4fb382e203e93d177f2ba8f29417bbbea2b49bb1c5fe0f3afc3ca3ed102d407",
+        "9c18a988ec902531e0e75d20c588a00eaeb4849534b05b691729ca190bae25ae",
+        "02f541c2fc82d20c938b8e5b755879f0c0f28f6d751061295458498d5044ff52",
+        "336a64241c4fff427d535f02cea7fe020b06c276294b0418d136e621c39dd058",
+        "383d759459df1577743652b3046da561f26445d20648e40637bc42282ffe98cc"
+      ]
+    }
+  ]
+}

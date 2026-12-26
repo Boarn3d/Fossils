@@ -1,0 +1,3 @@
+# Preserve exact bytes for cryptographic evidence and downloadable archive
+evidence/** -text
+*.tar.gz binary

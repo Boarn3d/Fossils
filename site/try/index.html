@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'self'">
+  <title>Fossils · Try it — v0.6.1 verification</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main class="page">
+    <header class="doc-header">
+      <div class="doc-title-line">
+        <a class="brand" href="https://github.com/Boarn3d/Fossils">Fossils</a>
+        <span class="sep" aria-hidden="true">·</span>
+        <a href="https://github.com/Boarn3d/Fossils/releases/tag/v0.6.1">v0.6.1</a>
+        <span class="sep" aria-hidden="true">·</span>
+        <a href="https://blockstream.info/block/000000000000000000019f9df6e7d3bf6020d2477da18f06576e21214b243ae2">Bitcoin block 981672</a>
+      </div>
+      <p class="provenance-note">
+        Selective-disclosure proof for 1 of 70 files (69 remain private). Ed25519 signature and Merkle path run locally in this tab; Bitcoin confirmation runs separately.
+      </p>
+    </header>
+
+    <section class="experiment" aria-labelledby="file-heading">
+      <div class="file-bar">
+        <h1 id="file-heading" class="file-ref">
+          <a href="https://github.com/Boarn3d/Fossils/blob/960c131f92a05468de949dc8bc14ab8d29a30e92/README.md#L11">README.md · line 11</a>
+        </h1>
+        <div class="file-meta">
+          <span title="Disclosed selectively from the 70-file v0.6.1 snapshot; the other 69 files stay private">1 of 70 files disclosed (69 private)</span>
+          <span class="sep" aria-hidden="true">·</span>
+          <span id="byte-meta" class="mono">8,660 bytes</span>
+          <span id="byte-diff" class="byte-diff mono" hidden></span>
+        </div>
+      </div>
+
+      <div class="poem-box">
+        <label class="sr-only" for="poem-editor">Editable text from README.md line 11</label>
+        <div class="quote-frame">
+          <span class="quote-mark" aria-hidden="true">“</span>
+          <textarea
+            id="poem-editor"
+            rows="1"
+            spellcheck="false"
+            autocorrect="off"
+            autocapitalize="off"
+            autocomplete="off"
+            aria-describedby="edit-hint poem-attribution"
+            disabled
+          >Poetry is as useful as a machine.</textarea>
+          <span class="quote-mark quote-mark-end" aria-hidden="true">”</span>
+        </div>
+        <div class="poem-footer">
+          <p id="poem-attribution" class="attribution">— Frank O’Hara, 1950</p>
+          <div class="controls-row">
+            <button id="toggle-punct" type="button" disabled>Switch . ↔ !</button>
+            <button id="restore-btn" type="button" disabled>Restore original</button>
+            <span id="edit-hint" class="edit-hint">Edit the line. Changes stay in this tab.</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="status-strip" aria-label="Verification status">
+        <div class="status-pills">
+          <div class="status-item">
+            <span class="status-label">Ed25519 signature</span>
+            <span id="sig-status" class="status-value" data-state="pending">… Checking…</span>
+          </div>
+          <div class="status-item">
+            <span class="status-label">README.md inclusion</span>
+            <span id="inc-status" class="status-value" data-state="pending">… Checking…</span>
+          </div>
+          <div class="status-item">
+            <span class="status-label">Bitcoin timestamp</span>
+            <span id="btc-status" class="status-value" data-state="pending">… Checking…</span>
+          </div>
+        </div>
+        <p id="status-summary" class="status-summary" role="status" aria-live="polite">
+          Loading v0.6.1 evidence…
+        </p>
+      </div>
+
+      <div class="proof-chain">
+        <div class="diagram-section" aria-label="Live Merkle inclusion diagram from README.md to root">
+          <div class="diagram-legend">
+            <span class="legend-item">
+              <span class="swatch swatch-sibling" aria-hidden="true"></span>
+              <strong class="legend-emphasis">The other 69 files remain undisclosed.</strong>
+              <span class="legend-sub">Fixed sibling hashes only.</span>
+            </span>
+            <span class="legend-tip">Click any hash to copy</span>
+          </div>
+          <div id="merkle-diagram" class="merkle-diagram" data-state="pending"></div>
+        </div>
+
+        <div id="root-junction" class="proof-connector" data-state="pending">
+          <span class="connector-stem connector-top" aria-hidden="true"></span>
+          <span id="junction-label" class="junction-label">Checking link to Proof 0cf24738…</span>
+          <span class="connector-stem connector-bottom" aria-hidden="true"></span>
+        </div>
+
+        <section id="proof-anchor" class="anchor-block" data-state="pending" aria-labelledby="anchor-heading">
+          <div class="anchor-header">
+            <h2 id="anchor-heading" class="anchor-title">
+              Fossils Proof ·
+              <a
+                class="mono"
+                href="https://github.com/Boarn3d/Fossils/tree/proofs/proofs/merkle-v1/3b1ea9410f24d649b4a7741b8ff5ceca052aa705969a194fa8121292c118bfbf/0cf24738cdacbf5500f18fbf0d14087834c527d6e365a2ae6c906c3fbcf2be3f"
+              >0cf24738…</a>
+              <span class="anchor-tag">immutable bundle · v0.6.1</span>
+            </h2>
+            <a class="inline-download" href="./evidence/proof/signed.ots" download="signed.ots">Download signed.ots</a>
+          </div>
+
+          <dl class="kv-list anchor-kv">
+            <div class="kv-row">
+              <dt>Computed root</dt>
+              <dd class="hash-cell">
+                <code id="computed-root" class="hash" data-state="pending">—</code>
+                <button type="button" class="copy-btn" data-copy-target="computed-root" aria-label="Copy computed Merkle root">Copy</button>
+              </dd>
+            </div>
+            <div class="kv-row">
+              <dt>Signed root <span class="kv-file">(digest.merkle-v1)</span></dt>
+              <dd class="hash-cell">
+                <code id="signed-root" class="hash">—</code>
+                <button type="button" class="copy-btn" data-copy-target="signed-root" aria-label="Copy signed Merkle root">Copy</button>
+              </dd>
+            </div>
+            <div class="kv-row">
+              <dt>Signature <span class="kv-file">(work.sig)</span></dt>
+              <dd id="anchor-sig-line" class="mono muted">Checking…</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Timestamp <span class="kv-file">(signed.ots)</span></dt>
+              <dd class="mono">
+                <a href="https://blockstream.info/block/000000000000000000019f9df6e7d3bf6020d2477da18f06576e21214b243ae2">Block 981672</a>
+                <span class="sep" aria-hidden="true">·</span>
+                <span>2026-12-26T09:56:17Z</span>
+                <span class="muted">(header time)</span>
+              </dd>
+            </div>
+            <div class="kv-row">
+              <dt>Block hash</dt>
+              <dd class="hash-cell">
+                <code id="btc-block-hash" class="hash">000000000000000000019f9df6e7d3bf6020d2477da18f06576e21214b243ae2</code>
+                <button type="button" class="copy-btn" data-copy-target="btc-block-hash" aria-label="Copy Bitcoin block hash">Copy</button>
+              </dd>
+            </div>
+            <div class="kv-row">
+              <dt>Proof ID <span class="kv-file">(4 files)</span></dt>
+              <dd class="hash-cell">
+                <code id="ots-proof-id" class="hash">—</code>
+                <button type="button" class="copy-btn" data-copy-target="ots-proof-id" aria-label="Copy Proof ID">Copy</button>
+              </dd>
+            </div>
+          </dl>
+
+          <p class="anchor-footnote">
+            Proof ID hashes <code>digest.merkle-v1</code>, <code>author.pub</code>, <code>work.sig</code>, and <code>signed.ots</code> locally. Block height and header time are reported by the v0.6.1 release (header time is not exact authoring time); Bitcoin verification runs separately.
+          </p>
+        </section>
+      </div>
+    </section>
+
+    <section class="evidence-sections" aria-label="Full hashes, signature, and independent verification">
+      <details id="details-merkle">
+        <summary>Inspect full hashes &amp; signature</summary>
+        <div class="details-body">
+          <h3 class="sub-heading">Merkle inclusion proof (full 64-char SHA-256)</h3>
+          <dl class="kv-list">
+            <div class="kv-row">
+              <dt>File path</dt>
+              <dd class="mono">README.md</dd>
+            </div>
+            <div class="kv-row">
+              <dt>File size</dt>
+              <dd id="merkle-size" class="mono">8,660 bytes</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Leaf position</dt>
+              <dd id="merkle-position" class="mono">index 6 of 70 (0-based)</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Original file SHA-256</dt>
+              <dd class="hash-cell">
+                <code id="orig-file-sha" class="hash">—</code>
+                <button type="button" class="copy-btn" data-copy-target="orig-file-sha" aria-label="Copy original file SHA-256">Copy</button>
+              </dd>
+            </div>
+            <div class="kv-row">
+              <dt>Current file SHA-256</dt>
+              <dd class="hash-cell">
+                <code id="curr-file-sha" class="hash">—</code>
+                <button type="button" class="copy-btn" data-copy-target="curr-file-sha" aria-label="Copy current file SHA-256">Copy</button>
+              </dd>
+            </div>
+            <div class="kv-row">
+              <dt>Leaf hash</dt>
+              <dd class="hash-cell">
+                <code id="curr-leaf-hash" class="hash">—</code>
+                <button type="button" class="copy-btn" data-copy-target="curr-leaf-hash" aria-label="Copy leaf hash">Copy</button>
+              </dd>
+            </div>
+          </dl>
+
+          <div class="path-table-wrap">
+            <table class="path-table" aria-label="Full Merkle inclusion hashes from leaf to root">
+              <thead>
+                <tr>
+                  <th scope="col">Step</th>
+                  <th scope="col">Fixed sibling</th>
+                  <th scope="col">Recomputed node</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody id="merkle-path-body"></tbody>
+            </table>
+          </div>
+
+          <h3 class="sub-heading">Ed25519 signature (OpenSSH SSHSIG)</h3>
+          <dl class="kv-list">
+            <div class="kv-row">
+              <dt>Public key</dt>
+              <dd class="hash-cell">
+                <code id="sig-pubkey" class="hash">—</code>
+                <button type="button" class="copy-btn" data-copy-target="sig-pubkey" aria-label="Copy public key">Copy</button>
+              </dd>
+            </div>
+            <div class="kv-row">
+              <dt>Actual fingerprint</dt>
+              <dd class="hash-cell">
+                <code id="sig-actual-fp" class="hash">—</code>
+                <button type="button" class="copy-btn" data-copy-target="sig-actual-fp" aria-label="Copy actual key fingerprint">Copy</button>
+              </dd>
+            </div>
+            <div class="kv-row">
+              <dt>Expected fingerprint</dt>
+              <dd class="hash-cell">
+                <code id="sig-expected-fp" class="hash">SHA256:h/U2n91AoXT3fCRRTJm/X+9mC7NyOjgUjepR6BMifx8</code>
+                <button type="button" class="copy-btn" data-copy-target="sig-expected-fp" aria-label="Copy expected key fingerprint">Copy</button>
+              </dd>
+            </div>
+            <div class="kv-row">
+              <dt>Namespace</dt>
+              <dd id="sig-namespace" class="mono">fossils-v2</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Signed digest</dt>
+              <dd class="hash-cell">
+                <code id="sig-digest-text" class="hash">—</code>
+                <button type="button" class="copy-btn" data-copy-target="sig-digest-text" aria-label="Copy signed digest">Copy</button>
+              </dd>
+            </div>
+          </dl>
+          <p class="inline-actions">
+            <a href="./evidence/proof/work.sig" download="work.sig">Download work.sig</a>
+            <span class="sep" aria-hidden="true">·</span>
+            <a href="./evidence/proof/author.pub" download="author.pub">Download author.pub</a>
+          </p>
+          <p class="note">
+            Verifying this signature proves the digest was signed by the holder of this Ed25519 key. Associating the key fingerprint with a real-world identity requires an independent channel.
+          </p>
+        </div>
+      </details>
+
+      <details id="details-verify">
+        <summary>Verify independently</summary>
+        <div class="details-body">
+          <div class="download-row">
+            <a class="button-link" href="./fossils-v0.6.1-readme-evidence.tar.gz" download="fossils-v0.6.1-readme-evidence.tar.gz">Download original evidence</a>
+            <a href="./evidence/VERIFY.md">Read VERIFY.md</a>
+          </div>
+          <p class="note">
+            The archive always contains the unmodified v0.6.1 selective-disclosure bundle: <code>work/README.md</code>, <code>proof/</code>, and <code>VERIFY.md</code> at its root.
+          </p>
+
+          <div class="cmd-block">
+            <div class="cmd-header">
+              <span>With Fossils CLI (run in the extracted directory; connects to the network for Bitcoin verification)</span>
+              <button type="button" class="copy-btn" data-copy-target="verify-cli-cmd" aria-label="Copy CLI verify commands">Copy</button>
+            </div>
+            <pre><code id="verify-cli-cmd">key='SHA256:h/U2n91AoXT3fCRRTJm/X+9mC7NyOjgUjepR6BMifx8'
+fossils verify proof work --require-signer "$key"</code></pre>
+          </div>
+
+          <p class="note">
+            To reproduce a mismatch locally, copy <code>work/README.md</code> into a separate directory, edit the copy, and pass that directory instead of <code>work</code> while keeping the original file untouched.
+          </p>
+          <p class="note">
+            Without installing Fossils, follow <a href="./evidence/VERIFY.md">VERIFY.md</a> using standard tools: Python 3, OpenSSH (<code>ssh-keygen</code>), and the upstream OpenTimestamps client (<code>ots</code>).
+          </p>
+          <p class="note">
+            Edits in this page stay in memory and never sign new content or create a new timestamp. Selective inclusion proves only this path and byte sequence within the snapshot—not undisclosed files or authorship.
+          </p>
+
+          <div class="ref-groups">
+            <div class="ref-group">
+              <h3 class="ref-group-title">Snapshot &amp; release</h3>
+              <ul class="ref-links">
+                <li><a href="https://github.com/Boarn3d/Fossils/releases/tag/v0.6.1">v0.6.1 Release</a></li>
+                <li><a href="https://github.com/Boarn3d/Fossils/blob/960c131f92a05468de949dc8bc14ab8d29a30e92/README.md#L11">README.md line 11 (fixed commit)</a></li>
+                <li><a href="https://github.com/Boarn3d/Fossils/archive/refs/tags/v0.6.1.tar.gz">Source archive (v0.6.1.tar.gz)</a></li>
+                <li><a href="https://github.com/Boarn3d/Fossils/releases/download/v0.6.1/fossils-proof-v0.6.1.tar.gz">Release proof archive</a></li>
+              </ul>
+            </div>
+            <div class="ref-group">
+              <h3 class="ref-group-title">Proof &amp; specification</h3>
+              <ul class="ref-links">
+                <li><a href="https://github.com/Boarn3d/Fossils/tree/proofs/proofs/merkle-v1/3b1ea9410f24d649b4a7741b8ff5ceca052aa705969a194fa8121292c118bfbf/0cf24738cdacbf5500f18fbf0d14087834c527d6e365a2ae6c906c3fbcf2be3f">Public proof directory</a></li>
+                <li><a href="https://blockstream.info/block/000000000000000000019f9df6e7d3bf6020d2477da18f06576e21214b243ae2">Bitcoin block 981672</a></li>
+                <li><a href="https://github.com/Boarn3d/Fossils/blob/v0.6.1/docs/PROTOCOL.md">v0.6.1 Protocol specification</a></li>
+                <li><a href="https://github.com/Boarn3d/Fossils/tree/main/site/try">View demo source</a></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <script type="module" src="./try.js"></script>
+</body>
+</html>
