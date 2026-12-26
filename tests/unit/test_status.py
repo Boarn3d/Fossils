@@ -519,3 +519,38 @@ def test_probe_tool_uses_sibling_ssh_preserving_exe_suffix(
     assert res.available is True
     assert res.version == "OpenSSH_for_Windows_9.5p1"
     assert seen_cmds == [[str(fake_ssh), "-V"]]
+
+
+def test_cli_status_succeeds_on_gbk_and_cp1252_stdout_with_unicode_subject(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`main(['status'])` degrades unencodable glyphs on GBK/cp1252 streams without crashing."""
+    import io
+    import sys
+
+    from conftest import FakeOtsBackend, admit_commit_for_test
+
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
+    c1 = commit_file(tmp_git_repo, "doc.md", b"v1\n", "中文记录 🚀")
+    admit_commit_for_test(
+        tmp_git_repo,
+        c1,
+        ssh_ed25519_key,
+        FakeOtsBackend(block_height=915000),
+        block_height=915000,
+    )
+    monkeypatch.chdir(tmp_git_repo)
+
+    for enc in ("gbk", "cp1252"):
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding=enc, errors="strict")
+        with monkeypatch.context() as mp:
+            mp.setattr(sys, "stdout", stream)
+            assert main(["status"]) == 0
+        stream.flush()
+        decoded = raw.getvalue().decode(enc)
+        assert c1[:8] in decoded
+        if enc == "gbk":
+            assert "中文记录" in decoded

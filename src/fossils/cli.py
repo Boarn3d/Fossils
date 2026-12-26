@@ -693,8 +693,19 @@ def _cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _configure_safe_stdio() -> None:
+    """Avoid `UnicodeEncodeError` when stdout/stderr uses a legacy codepage (e.g. GBK/cp1252)."""
+    for stream in (sys.stdout, sys.stderr):
+        encoding = getattr(stream, "encoding", None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if encoding and encoding.lower().replace("_", "-") != "utf-8" and callable(reconfigure):
+            with contextlib.suppress(OSError, ValueError):
+                reconfigure(errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the Fossils CLI and return the process exit code."""
+    _configure_safe_stdio()
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
