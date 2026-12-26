@@ -153,13 +153,17 @@ def _resolve_publish_target(
 def _guard_publish_target(repo: WorkRepo, config: Config, target_url: str, branch: str) -> None:
     target_key = _normalize_url_key(target_url)
 
-    if config.remote is not None and config.remote_branch is not None:
+    if (
+        config.remote is not None
+        and config.remote_branch is not None
+        and branch == config.remote_branch
+    ):
         enc_urls = (
             repo.resolve_remote_url(config.remote, push=False),
             repo.resolve_remote_url(config.remote, push=True),
         )
         enc_keys = {_normalize_url_key(u) for u in enc_urls}
-        if target_key in enc_keys and branch == config.remote_branch:
+        if target_key in enc_keys:
             raise ConfigError(
                 f"refusing to publish onto encrypted sync branch {branch!r} of "
                 f"{redact_url(target_url)}"

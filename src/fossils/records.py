@@ -829,12 +829,14 @@ def validate_records_history(
     records_commit: str,
     *,
     since_commit: str | None = None,
+    records_map: RecordsMap | None = None,
 ) -> None:
     """Verify every reachable commit edge in `records_commit` preserves prior proofs and snapshots."""
     tip = repo.resolve_commit(records_commit)
     if tip is None:
         raise VerificationError(f"cannot resolve records commit: {records_commit}")
-    load_records_map(repo, tip)
+    if records_map is None:
+        load_records_map(repo, tip)
 
     rev_args = [tip]
     if since_commit is not None:
@@ -905,12 +907,13 @@ def validate_records_tree(
     ots_backend: OtsBackend | None = None,
     config: Config | None = None,
     strict_ots: bool = True,
+    records_map: RecordsMap | None = None,
 ) -> RecordsMap:
     """Enforce all Fossils admission rules on a records tree and return its `RecordsMap`."""
     resolved_oid = repo.resolve_ref(tree_oid)
     if resolved_oid is None:
         raise VerificationError(f"cannot resolve records tree: {tree_oid}")
-    rmap = load_records_map(repo, resolved_oid)
+    rmap = records_map if records_map is not None else load_records_map(repo, resolved_oid)
     _verify_records_subset(
         repo,
         resolved_oid,
@@ -1059,7 +1062,12 @@ def sync_pulled_records(
     try:
         remote_rmap = load_records_map(repo, remote_records)
         local_rmap = load_records_map(repo, local_records) if local_records is not None else None
-        validate_records_history(repo, remote_records, since_commit=local_records)
+        validate_records_history(
+            repo,
+            remote_records,
+            since_commit=local_records,
+            records_map=remote_rmap,
+        )
     except FossilsError as exc:
         return "deferred", (), str(exc)
 
@@ -1095,6 +1103,7 @@ def sync_pulled_records(
                 trusted_fps=trusted_fps,
                 ots_backend=ots_backend,
                 config=config,
+                records_map=remote_rmap,
             )
         except ConflictError:
             raise

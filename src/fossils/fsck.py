@@ -79,18 +79,19 @@ def _audit_records(
     strict_ots: bool,
     ots_backend: OtsBackend | None,
 ) -> tuple[int, int]:
-    validate_records_history(records_repo, records_oid)
     rmap = load_records_map(records_repo, records_oid)
+    validate_records_history(records_repo, records_oid, records_map=rmap)
     if not rmap.proofs:
         return 0, 0
     trusted_fps = trusted_fingerprint_set(trust_repo, config, require_non_empty=True)
-    rmap = validate_records_tree(
+    validate_records_tree(
         records_repo,
         records_oid,
         trusted_fps=trusted_fps,
         ots_backend=ots_backend,
         config=config,
         strict_ots=strict_ots,
+        records_map=rmap,
     )
     return len(rmap.snapshots), sum(len(pm) for pm in rmap.proofs.values())
 
@@ -117,7 +118,7 @@ def _check_local(
             work_commit_date = repo.commit_committer_iso(work_ref)
 
     raw_records = repo.resolve_ref(RECORDS_REF)
-    records_oid = repo.resolve_commit(RECORDS_REF)
+    records_oid = repo.resolve_commit(RECORDS_REF) if raw_records is not None else None
     if raw_records is not None and records_oid is None:
         raise VerificationError(f"{RECORDS_REF} does not resolve to a valid commit: {raw_records}")
     records_present = records_oid is not None
