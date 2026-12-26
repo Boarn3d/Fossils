@@ -54,13 +54,11 @@ def rmtree_force(path: Path, *, ignore_errors: bool = False) -> None:
     """Remove a directory tree, clearing read-only attributes (e.g. Git packfiles on Windows)."""
     if not path.exists() and not path.is_symlink():
         return
-    if ignore_errors:
-        try:
-            shutil.rmtree(path, onexc=_remove_readonly)
-        except OSError:
-            pass
-    else:
+    try:
         shutil.rmtree(path, onexc=_remove_readonly)
+    except OSError:
+        if not ignore_errors:
+            raise
 
 
 @contextlib.contextmanager
@@ -230,10 +228,24 @@ def _validate_oid(oid: str, label: str) -> bytes:
     return oid.encode("ascii")
 
 
+def _require_safe_arg(
+    value: str,
+    label: str,
+    *,
+    allow_dash: bool = False,
+    forbid_colon: bool = False,
+    error_cls: type[FossilsError] = FossilsError,
+    redact: bool = False,
+) -> str:
+    bad = ("\x00", "\n", "\r", ":") if forbid_colon else ("\x00", "\n", "\r")
+    if not value or (not allow_dash and value.startswith("-")) or any(ch in value for ch in bad):
+        shown = redact_url(value) if redact else value
+        raise error_cls(f"invalid {label}: {shown!r}")
+    return value
+
+
 def _validate_remote_url(url: str) -> str:
-    if not url or url.startswith("-") or any(ch in url for ch in ("\x00", "\n", "\r")):
-        raise ConfigError(f"invalid remote URL: {redact_url(url)!r}")
-    return url
+    return _require_safe_arg(url, "remote URL", error_cls=ConfigError, redact=True)
 
 
 def is_local_path(target: str) -> bool:
@@ -398,11 +410,31 @@ def iter_blob_chunks(stream: IO[bytes], size: int, oid: str) -> Iterator[bytes]:
         yield chunk
 
 
+def _request_cat_file_object(
+    stdin: IO[bytes],
+    stdout: IO[bytes],
+    oid: str,
+    expected_type: bytes,
+) -> int:
+    stdin.write(oid.encode("ascii") + b"\n")
+    stdin.flush()
+    header = stdout.readline()
+    if not header:
+        raise FossilsError(f"unexpected EOF from git cat-file --batch for {oid}")
+    parts = header.rstrip(b"\r\n").split(b" ")
+    if len(parts) < 2 or parts[1] == b"missing":
+        raise FossilsError(f"missing Git object: {oid}")
+    if len(parts) != 3 or parts[1] != expected_type:
+        raise FossilsError(
+            f"expected {expected_type.decode('ascii')} object for {oid}, got header: {header!r}"
+        )
+    return int(parts[2])
+
+
 def ls_remote_head(remote_url: str, branch: str) -> str | None:
     """Query `refs/heads/<branch>` OID on `remote_url`, or return None if absent."""
     _validate_remote_url(remote_url)
-    if not branch or branch.startswith("-") or any(ch in branch for ch in ("\x00", "\n", "\r")):
-        raise FossilsError(f"invalid remote branch name: {branch!r}")
+    _require_safe_arg(branch, "remote branch name")
     ref = f"refs/heads/{branch}"
     ref_bytes = ref.encode("utf-8")
     proc = _run_git(["ls-remote", "--heads", "--", remote_url, ref])
@@ -550,51 +582,29 @@ class Repo:
             return None
         return self.resolve_ref(f"{rev}^{{commit}}")
 
+    def _for_each_ref(self, prefix: str, fmt: str) -> list[list[bytes]]:
+        if not prefix or any(ch in prefix for ch in ("\x00", "\n", "\r")):
+            return []
+        proc = self._git(["for-each-ref", f"--format={fmt}", "--", prefix], check=False)
+        if proc.returncode != 0:
+            return []
+        return [line.split(b"\x00") for line in proc.stdout.split(b"\n") if line]
+
     def list_refs(self, prefix: str) -> dict[str, str]:
         """List `{refname: object_oid}` under `prefix` (any object type) in one `for-each-ref`."""
-        if not prefix or any(ch in prefix for ch in ("\x00", "\n", "\r")):
-            return {}
-        proc = self._git(
-            ["for-each-ref", "--format=%(refname)%00%(objectname)", "--", prefix],
-            check=False,
-        )
-        if proc.returncode != 0:
-            return {}
         refs: dict[str, str] = {}
-        for raw_line in proc.stdout.split(b"\n"):
-            if not raw_line:
-                continue
-            parts = raw_line.split(b"\x00")
+        for parts in self._for_each_ref(prefix, "%(refname)%00%(objectname)"):
             if len(parts) != 2 or not parts[1]:
                 continue
-            try:
-                refname = parts[0].decode("utf-8")
-                oid = parts[1].decode("ascii")
-            except UnicodeDecodeError:
-                continue
-            refs[refname] = oid
+            with contextlib.suppress(UnicodeDecodeError):
+                refs[parts[0].decode("utf-8")] = parts[1].decode("ascii")
         return refs
 
     def list_commit_refs(self, prefix: str) -> dict[str, str]:
         """List `{refname: commit_oid}` under `prefix` in one `git for-each-ref` call."""
-        if not prefix or any(ch in prefix for ch in ("\x00", "\n", "\r")):
-            return {}
-        proc = self._git(
-            [
-                "for-each-ref",
-                "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
-                "--",
-                prefix,
-            ],
-            check=False,
-        )
-        if proc.returncode != 0:
-            return {}
+        fmt = "%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)"
         refs: dict[str, str] = {}
-        for raw_line in proc.stdout.split(b"\n"):
-            if not raw_line:
-                continue
-            parts = raw_line.split(b"\x00")
+        for parts in self._for_each_ref(prefix, fmt):
             if len(parts) != 5:
                 continue
             raw_ref, obj_type, obj_oid, peeled_type, peeled_oid = parts
@@ -604,20 +614,29 @@ class Repo:
                 commit_oid = peeled_oid.decode("ascii")
             else:
                 continue
-            try:
-                refname = raw_ref.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            refs[refname] = commit_oid
+            with contextlib.suppress(UnicodeDecodeError):
+                refs[raw_ref.decode("utf-8")] = commit_oid
         return refs
+
+    def _filter_existing_commits(self, candidates: Sequence[str]) -> list[str]:
+        if not candidates:
+            return []
+        payload = ("\n".join(candidates) + "\n").encode("ascii")
+        chk = self._git(["cat-file", "--batch-check"], input_bytes=payload, check=False)
+        if chk.returncode != 0:
+            return []
+        return [
+            parts[0].decode("ascii")
+            for line in chk.stdout.splitlines()
+            if len(parts := line.split(b" ")) == 3 and parts[1] == b"commit"
+        ]
 
     def resolve_tag_commit(self, tag: str) -> str | None:
         """Resolve an exact Git tag (`refs/tags/<tag>`) to its commit OID, or None if absent."""
         if not tag or any(ch in tag for ch in ("\x00", "\n", "\r")):
             return None
         full_ref = f"refs/tags/{tag}"
-        probe = self._git(["show-ref", "--verify", "--quiet", full_ref], check=False)
-        if probe.returncode != 0:
+        if self._git(["show-ref", "--verify", "--quiet", full_ref], check=False).returncode != 0:
             return None
         return self.resolve_commit(full_ref)
 
@@ -635,35 +654,16 @@ class Repo:
                 for line in proc.stdout.splitlines()
                 if line.strip()
             ]
-        if not candidates:
-            return None
-        payload = ("\n".join(candidates) + "\n").encode("ascii")
-        chk = self._git(["cat-file", "--batch-check"], input_bytes=payload, check=False)
-        if chk.returncode != 0:
-            return None
-        commits = [
-            parts[0].decode("ascii")
-            for line in chk.stdout.splitlines()
-            if len(parts := line.split(b" ")) == 3 and parts[1] == b"commit"
-        ]
+        commits = self._filter_existing_commits(candidates)
         if len(commits) > 1:
             raise ConfigError(f"ambiguous Git commit prefix: {hex_prefix!r}")
         return commits[0] if commits else None
 
     def commit_summaries(self, oids: Sequence[str]) -> dict[str, CommitSummary]:
         """Fetch tag/subject/date summaries for existing commit OIDs in one batched Git call."""
-        unique = [oid for oid in dict.fromkeys(oids) if _OID_RE.fullmatch(oid)]
-        if not unique:
-            return {}
-        payload = ("\n".join(unique) + "\n").encode("ascii")
-        chk = self._git(["cat-file", "--batch-check"], input_bytes=payload, check=False)
-        if chk.returncode != 0:
-            return {}
-        existing = [
-            parts[0].decode("ascii")
-            for line in chk.stdout.splitlines()
-            if len(parts := line.split(b" ")) == 3 and parts[1] == b"commit"
-        ]
+        existing = self._filter_existing_commits(
+            [oid for oid in dict.fromkeys(oids) if _OID_RE.fullmatch(oid)]
+        )
         if not existing:
             return {}
         proc = self._git(
@@ -704,9 +704,8 @@ class Repo:
 
     def is_ancestor(self, ancestor: str, descendant: str) -> bool:
         """Return True if `ancestor` is an ancestor of `descendant`."""
-        for label, val in (("ancestor", ancestor), ("descendant", descendant)):
-            if not val or val.startswith("-") or any(ch in val for ch in ("\x00", "\n", "\r")):
-                raise FossilsError(f"invalid {label} revision: {val!r}")
+        _require_safe_arg(ancestor, "ancestor revision")
+        _require_safe_arg(descendant, "descendant revision")
         if ancestor == descendant and _OID_RE.fullmatch(ancestor):
             return True
         proc = self._git(["merge-base", "--is-ancestor", ancestor, descendant], check=False)
@@ -735,8 +734,7 @@ class Repo:
         if not rev_args:
             return []
         for rev in rev_args:
-            if not rev or rev.startswith("-") or any(ch in rev for ch in ("\x00", "\n", "\r")):
-                raise FossilsError(f"invalid revision argument: {rev!r}")
+            _require_safe_arg(rev, "revision argument")
         proc = self._git(
             [
                 "log",
@@ -767,8 +765,7 @@ class Repo:
 
         chunks: list[bytes] = []
         for ref, new_oid, old_oid in updates:
-            if not ref or any(ch in ref for ch in ("\x00", "\n", "\r")):
-                raise FossilsError(f"invalid ref name: {ref!r}")
+            _require_safe_arg(ref, "ref name", allow_dash=True)
             ref_b = ref.encode("utf-8")
             if new_oid is None:
                 old_b = b"" if not old_oid else _validate_oid(old_oid, "old")
@@ -790,10 +787,10 @@ class Repo:
         """Validate a Git branch name via `git check-ref-format --branch`."""
         if not branch.strip():
             raise ConfigError(f"{label} must not be empty")
-        if branch.startswith("-") or any(c in branch for c in ("\x00", "\n", "\r", ":")):
-            raise ConfigError(f"invalid branch name for {label}: {branch!r}")
-        chk = self._git(["check-ref-format", "--branch", branch], check=False)
-        if chk.returncode != 0:
+        _require_safe_arg(
+            branch, f"branch name for {label}", forbid_colon=True, error_cls=ConfigError
+        )
+        if self._git(["check-ref-format", "--branch", branch], check=False).returncode != 0:
             raise ConfigError(f"invalid branch name for {label}: {branch!r}")
         return branch
 
@@ -865,15 +862,7 @@ class Repo:
                 tid = pending.pop()
                 if tid in direct:
                     continue
-                stdin.write(tid.encode("ascii") + b"\n")
-                stdin.flush()
-                header = stdout.readline()
-                if not header:
-                    raise FossilsError(f"unexpected EOF from git cat-file --batch for {tid}")
-                parts = header.rstrip(b"\r\n").split(b" ")
-                if len(parts) != 3 or parts[1] != b"tree":
-                    raise FossilsError(f"expected tree object for {tid}, got header: {header!r}")
-                size = int(parts[2])
+                size = _request_cat_file_object(stdin, stdout, tid, b"tree")
                 raw = stdout.read(size)
                 if len(raw) != size or stdout.read(1) != b"\n":
                     raise FossilsError(f"truncated tree object stream for {tid}")
@@ -1004,19 +993,8 @@ class Repo:
 
         with self._cat_file_batch() as (stdin, stdout):
             for idx, oid in enumerate(oids):
-                stdin.write(oid.encode("ascii") + b"\n")
-                stdin.flush()
-
-                header = stdout.readline()
-                if not header:
-                    raise FossilsError(f"unexpected EOF from git cat-file --batch for {oid}")
-                parts = header.rstrip(b"\r\n").split(b" ")
-                if len(parts) < 2 or parts[1] == b"missing":
-                    raise FossilsError(f"missing Git object: {oid}")
-                if len(parts) != 3 or parts[1] != b"blob":
-                    raise FossilsError(f"expected blob object for {oid}, got header: {header!r}")
-
-                on_blob(idx, oid, int(parts[2]), stdout)
+                size = _request_cat_file_object(stdin, stdout, oid, b"blob")
+                on_blob(idx, oid, size, stdout)
 
                 trailing = stdout.read(1)
                 if trailing != b"\n":
@@ -1102,8 +1080,7 @@ class Repo:
         args = ["push", "--no-verify"]
         if lease is not None:
             lease_ref, expected_oid = lease
-            if not lease_ref or any(ch in lease_ref for ch in ("\x00", "\n", "\r", ":")):
-                raise FossilsError(f"invalid lease ref name: {lease_ref!r}")
+            _require_safe_arg(lease_ref, "lease ref name", allow_dash=True, forbid_colon=True)
             expect_str = (
                 ""
                 if expected_oid is None
@@ -1285,8 +1262,13 @@ class WorkRepo(Repo):
 
     def resolve_remote_url(self, remote_or_url: str, *, push: bool = False) -> str:
         """Resolve a Git remote alias (fetch or push URL) or raw URL into a validated target."""
-        if not remote_or_url or any(ch in remote_or_url for ch in ("\x00", "\n", "\r")):
-            raise ConfigError(f"invalid remote target: {redact_url(remote_or_url)!r}")
+        _require_safe_arg(
+            remote_or_url,
+            "remote target",
+            allow_dash=True,
+            error_cls=ConfigError,
+            redact=True,
+        )
         cmd = (
             ["remote", "get-url", "--push", "--", remote_or_url]
             if push
