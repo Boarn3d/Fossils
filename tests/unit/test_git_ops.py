@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import errno
+import importlib.util
 import io
 import os
 import stat
 import subprocess
 import sys
+import types
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -435,6 +439,65 @@ def test_repo_lock_creates_lockfile_and_releases_on_exit_and_exception(tmp_git_r
             assert not _try_nonblocking_lock()
             raise RuntimeError("boom")
     assert _try_nonblocking_lock()
+
+
+def _load_windows_git_module(
+    monkeypatch: pytest.MonkeyPatch,
+    locking: Callable[[int, int, int], None],
+) -> types.ModuleType:
+    from fossils import git as git_mod
+
+    fake_msvcrt = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=locking)
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    assert git_mod.__file__ is not None
+    spec = importlib.util.spec_from_file_location("_test_fossils_git_win", git_mod.__file__)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_windows_lock_file_fails_closed_on_eacces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows `_lock_file` must propagate `EACCES` immediately instead of retrying."""
+    attempts = 0
+
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts > 5:
+            raise AssertionError("unbounded retry loop on EACCES")
+        raise OSError(errno.EACCES, "Permission denied")
+
+    win_git = _load_windows_git_module(monkeypatch, fake_locking)
+    with (tmp_path / "test.lock").open("a+b") as handle:
+        with pytest.raises(OSError) as exc_info:
+            win_git._lock_file(handle)
+    assert exc_info.value.errno == errno.EACCES
+    assert attempts == 1
+
+
+def test_windows_lock_file_retries_edeadlk_until_acquired(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows `_lock_file` must retry transient `EDEADLK` contention until acquired."""
+    attempts = 0
+
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+
+    win_git = _load_windows_git_module(monkeypatch, fake_locking)
+    with (tmp_path / "test.lock").open("a+b") as handle:
+        win_git._lock_file(handle)
+    assert attempts == 3
 
 
 def test_rmtree_force_and_temp_dir_clean_readonly_files(tmp_path: Path) -> None:
