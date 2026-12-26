@@ -69,6 +69,7 @@ _PROOFS_DIGEST_DIR_PREFIX = b"proofs/" + _SCHEME_BYTES + b"/"
 _PROOF_FILENAMES_BYTES = frozenset(name.encode("ascii") for name in PROOF_FILENAMES)
 _PROOF_MAX_SIZES_BYTES = {k.encode("ascii"): v for k, v in PROOF_MAX_SIZES.items()}
 _CANONICAL_MODES = frozenset({"100644"})
+_SUBJECT_MAX_CHARS = 60
 
 
 @dataclass(frozen=True)
@@ -307,6 +308,26 @@ def align_digests_to_commits(
                 matched[m_hex].sort(key=lambda c: order[c.oid])
 
     return {m_hex: tuple(cs) for m_hex, cs in matched.items()}
+
+
+def _truncate_subject(subject: str, limit: int = _SUBJECT_MAX_CHARS) -> str:
+    if len(subject) <= limit:
+        return subject
+    return subject[: limit - 3].rstrip() + "..."
+
+
+def format_aligned_commit(
+    short_id: str,
+    commit: CommitSummary,
+    *,
+    subject_limit: int = _SUBJECT_MAX_CHARS,
+) -> str:
+    """Format a Style-C aligned line: `<8hex>  [<8commit>] (tag)  <subject>`."""
+    head = f"{short_id}  [{commit.oid[:8]}]"
+    if commit.tags:
+        head += f" ({', '.join(commit.tags)})"
+    subj = _truncate_subject(commit.subject, subject_limit) if commit.subject else ""
+    return f"{head}  {subj}" if subj else head
 
 
 def _normalize_tree_recursive(repo: Repo, tree_oid: str, empty_oid: str) -> str:
@@ -674,6 +695,20 @@ def write_proof_tree(repo: Repo, materials: ProofMaterials) -> str:
     return repo.mktree(entries)
 
 
+def read_digest_proofs_batch(
+    repo: Repo,
+    m_tree_oid: str,
+    m_hex: str,
+) -> dict[str, ProofMaterials]:
+    """Read all 4-file proof materials under `proofs/merkle-v1/<M>/` in 2 Git subprocesses."""
+    pid_trees: dict[str, str] = {}
+    blob_oids: dict[str, dict[bytes, str]] = {}
+    for entry in repo.ls_tree_recursive_with_trees(m_tree_oid):
+        _collect_proof_dir_entry(entry, entry.path.split(b"/"), m_hex, pid_trees, blob_oids)
+    _require_complete_m_proofs(m_hex, pid_trees, blob_oids)
+    return _read_proof_materials_batch(repo, blob_oids, sorted(pid_trees))
+
+
 def select_earliest_proof(
     repo: Repo,
     m_tree_oid: str,
@@ -685,17 +720,9 @@ def select_earliest_proof(
     signer_fp: str | None = None,
 ) -> tuple[str, ProofMaterials, int]:
     """Scan and verify all proofs under `proofs/merkle-v1/<M>/` in 2 Git calls and return the earliest."""
-    pid_trees: dict[str, str] = {}
-    blob_oids: dict[str, dict[bytes, str]] = {}
-    for entry in repo.ls_tree_recursive_with_trees(m_tree_oid):
-        _collect_proof_dir_entry(entry, entry.path.split(b"/"), m_hex, pid_trees, blob_oids)
-    _require_complete_m_proofs(m_hex, pid_trees, blob_oids)
-
-    sorted_pids = sorted(pid_trees)
-    materials_by_pid = _read_proof_materials_batch(repo, blob_oids, sorted_pids)
+    materials_by_pid = read_digest_proofs_batch(repo, m_tree_oid, m_hex)
     candidates: list[tuple[int, str, ProofMaterials, str]] = []
-    for pid in sorted_pids:
-        materials = materials_by_pid[pid]
+    for pid, materials in materials_by_pid.items():
         _, _, ots_res = verify_proof_materials(
             materials,
             trusted_fps=trusted_fps,

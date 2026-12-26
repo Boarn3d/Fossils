@@ -1285,3 +1285,47 @@ def test_validate_records_history_rejects_gset_violations(
     assert status == "deferred"
     assert err is not None and "G-Set violation" in err
 
+
+def test_stamp_reuse_enforces_author_pub_mode_and_size_cap(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """`stamp` reuses signer proofs via `collect_tree_fingerprints` with 100644 mode & size cap."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"reuse-check\n"})
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    m_hex = digest_hex(merkle_from_tree(repo, c1).root)
+    pub_bytes = derive_public_key(ssh_ed25519_key)
+    pid_bytes = ("a" * 64).encode("ascii")
+
+    def _set_records_author_pub(mode: str, content: bytes) -> None:
+        blob_oid = repo.hash_object_write(content)
+        leaf = repo.mktree([TreeEntry(mode, "blob", blob_oid, b"author.pub")])
+        m_tree = repo.mktree([TreeEntry("040000", "tree", leaf, pid_bytes)])
+        scheme = repo.mktree([TreeEntry("040000", "tree", m_tree, m_hex.encode("ascii"))])
+        proofs = repo.mktree([TreeEntry("040000", "tree", scheme, b"merkle-v1")])
+        root = repo.mktree([TreeEntry("040000", "tree", proofs, b"proofs")])
+        old = repo.resolve_ref(RECORDS_REF)
+        rec = repo.commit_tree(root, [], "synthetic records for reuse check")
+        repo.update_refs_atomic([(RECORDS_REF, rec, old)])
+
+    # 1. Canonical 100644 author.pub within PROOF_MAX_SIZES["author.pub"] -> reused.
+    _set_records_author_pub("100644", pub_bytes)
+    reused = stamp(repo, cfg, target=c1, ots_backend=FakeOtsBackend(confirmed=False))
+    assert reused.reused_proof_hash == m_hex
+    assert reused.created_request_id is None
+
+    # 2. Oversized author.pub (> PROOF_MAX_SIZES["author.pub"]) -> fails closed.
+    oversized = pub_bytes + b" " * (PROOF_MAX_SIZES["author.pub"] - len(pub_bytes) + 1)
+    _set_records_author_pub("100644", oversized)
+    with pytest.raises(VerificationError, match="exceeds maximum allowed"):
+        stamp(repo, cfg, target=c1, ots_backend=FakeOtsBackend(confirmed=False))
+
+    # 3. Non-canonical 100755 author.pub -> ignored (not reused, creates pending request).
+    _set_records_author_pub("100755", pub_bytes)
+    fresh = stamp(repo, cfg, target=c1, ots_backend=FakeOtsBackend(confirmed=False))
+    assert fresh.reused_proof_hash is None
+    assert fresh.created_request_id is not None
+
+

@@ -15,11 +15,12 @@ from conftest import FakeOtsBackend, commit_file, commit_files, git, write_confi
 from fossils.cli import main
 from fossils.config import Config
 from fossils.export import export_proof
-from fossils.git import ConfigError, Repo, TreeEntry
+from fossils.git import ConfigError, Repo, TreeEntry, VerificationError
 from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.publish import publish_proofs
-from fossils.records import RECORDS_REF
+from fossils.records import RECORDS_REF, read_proofs_subtree_batch
 from fossils.search import format_search_report, search_repo, write_search_csv
+from fossils.signing import derive_public_key, public_key_fingerprint
 from fossils.stamp import stamp
 
 
@@ -336,3 +337,94 @@ def test_search_rejects_symlinked_intermediate_proofs_dir_and_malformed_digests(
     repo.update_refs_atomic([(RECORDS_REF, rec_commit, old_rec)])
     with pytest.raises(ConfigError):
         search_repo(repo, "deadbeef")
+
+
+def test_search_single_digest_succeeds_with_unrelated_malformed_proof(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Single-digest search reads only `proofs/merkle-v1/<M>/` and ignores unrelated bad entries."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
+    c1 = commit_file(tmp_git_repo, "doc.md", b"valid\n", "v1")
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    m1 = digest_hex(merkle_from_tree(repo, c1).root)
+
+    backend = FakeOtsBackend(block_height=940001, confirmed=True)
+    stamp(repo, cfg, target=c1, ots_backend=backend)
+    stamp(repo, cfg, update_only=True, ots_backend=backend)
+
+    # Inject a second, malformed digest subtree (missing 3 of 4 proof files) alongside the valid one.
+    old_rec = repo.resolve_ref(RECORDS_REF)
+    assert old_rec is not None
+    valid_m_oid = repo.resolve_ref(f"{old_rec}:proofs/{DIGEST_SCHEME}/{m1}")
+    snaps_oid = repo.resolve_ref(f"{old_rec}:snapshots")
+    assert valid_m_oid is not None and snaps_oid is not None
+
+    bad_m = "f" * 64 if m1 != "f" * 64 else "e" * 64
+    stub_blob = repo.hash_object_write(b"corrupt")
+    bad_leaf = repo.mktree([TreeEntry("100644", "blob", stub_blob, b"digest.merkle-v1")])
+    bad_m_tree = repo.mktree([TreeEntry("040000", "tree", bad_leaf, ("0" * 64).encode("ascii"))])
+    scheme_entries = sorted(
+        [
+            TreeEntry("040000", "tree", valid_m_oid, m1.encode("ascii")),
+            TreeEntry("040000", "tree", bad_m_tree, bad_m.encode("ascii")),
+        ],
+        key=lambda e: e.path,
+    )
+    proofs_tree = repo.mktree(
+        [TreeEntry("040000", "tree", repo.mktree(scheme_entries), DIGEST_SCHEME.encode("ascii"))]
+    )
+    rec_root = repo.mktree(
+        [
+            TreeEntry("040000", "tree", proofs_tree, b"proofs"),
+            TreeEntry("040000", "tree", snaps_oid, b"snapshots"),
+        ]
+    )
+    new_rec = repo.commit_tree(rec_root, [old_rec], "add unrelated corrupt proof")
+    repo.update_refs_atomic([(RECORDS_REF, new_rec, old_rec)])
+
+    # Single-digest search for m1 succeeds; full-tree batch reader still fails closed.
+    report = search_repo(repo, m1[:8])
+    assert len(report.entries) == 1
+    assert [c.oid for c in report.entries[0].commits] == [c1]
+    assert len(report.entries[0].proofs) == 1
+    assert report.entries[0].proofs[0].status == "confirmed"
+    assert report.entries[0].proofs[0].bitcoin_block == 940001
+
+    with pytest.raises(VerificationError):
+        read_proofs_subtree_batch(repo, proofs_tree)
+
+
+def test_search_worktree_reports_pending_signer_fingerprint_and_path(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Linked worktree search reports accurate pending signer fingerprint and real pending path."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
+    c1 = commit_file(tmp_git_repo, "doc.md", b"pending\n", "draft")
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    m1 = digest_hex(merkle_from_tree(repo, c1).root)
+    expected_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+
+    rep = stamp(repo, cfg, target=c1, ots_backend=FakeOtsBackend(confirmed=False))
+    req_id = rep.created_request_id
+    assert req_id is not None
+
+    main_report = search_repo(repo, m1[:8])
+    main_proof = main_report.entries[0].proofs[0]
+    assert main_proof.status == "pending"
+    assert main_proof.signer_fingerprint == expected_fp
+    assert main_proof.source == f".git/fossils/pending/{req_id}"
+
+    wt_path = tmp_path / "linked-wt"
+    git(tmp_git_repo, "worktree", "add", "-b", "wt-branch", str(wt_path), "HEAD")
+    wt_repo = Repo.open(wt_path)
+    wt_report = search_repo(wt_repo, m1[:8])
+    wt_proof = wt_report.entries[0].proofs[0]
+    assert wt_proof.status == "pending"
+    assert wt_proof.signer_fingerprint == expected_fp
+    assert wt_proof.source == str(repo.common_dir / "fossils" / "pending" / req_id)
+    assert Path(wt_proof.source).is_dir()

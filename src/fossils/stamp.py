@@ -34,10 +34,12 @@ from fossils.ots import (
     validate_ots_receipt_prefix,
 )
 from fossils.records import (
+    PROOF_MAX_SIZES,
     RECORDS_REF,
     ProofMaterials,
     collect_tree_fingerprints,
     commit_admitted_proof,
+    read_bounded_regular_file,
     read_proof_dir,
     validate_digest_merkle_v1,
     verify_proof_materials,
@@ -76,6 +78,8 @@ class PendingSummary:
     digest_hex: str | None
     commit_oid: str | None
     unreadable: bool = False
+    signer_fingerprint: str | None = None
+    path: Path | None = None
 
 
 def _pending_root(repo: Repo) -> Path:
@@ -106,6 +110,13 @@ def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
     for req_dir in pending_dirs:
         req_id = req_dir.name
         ref_commit = pending_refs.get(f"{PENDING_REF_PREFIX}{req_id}")
+        signer_fp: str | None = None
+        pub_path = req_dir / "author.pub"
+        if pub_path.is_file() and not pub_path.is_symlink():
+            with contextlib.suppress(FossilsError, OSError):
+                signer_fp = public_key_fingerprint(
+                    read_bounded_regular_file(pub_path, PROOF_MAX_SIZES["author.pub"])
+                )
         try:
             meta = json.loads((req_dir / "meta.json").read_text(encoding="utf-8"))
             if not isinstance(meta, dict):
@@ -119,6 +130,8 @@ def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
                     commit_oid=ref_commit
                     or (raw_commit if isinstance(raw_commit, str) and raw_commit else None),
                     unreadable=False,
+                    signer_fingerprint=signer_fp,
+                    path=req_dir,
                 )
             )
         except (OSError, UnicodeDecodeError, ValueError):
@@ -128,6 +141,8 @@ def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
                     digest_hex=None,
                     commit_oid=ref_commit,
                     unreadable=True,
+                    signer_fingerprint=signer_fp,
+                    path=req_dir,
                 )
             )
     return tuple(entries)

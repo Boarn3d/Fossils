@@ -485,11 +485,41 @@ def test_list_pending_entries_batched_refs_fallback_and_unreadable(
     (pending_root / "req-5").mkdir(parents=True)
 
     assert list_pending_entries(repo) == (
-        PendingSummary(request_id="req-1", digest_hex="1" * 64, commit_oid=c1, unreadable=False),
-        PendingSummary(request_id="req-2", digest_hex="2" * 64, commit_oid=c2, unreadable=False),
-        PendingSummary(request_id="req-3", digest_hex="3" * 64, commit_oid=c3, unreadable=False),
-        PendingSummary(request_id="req-4", digest_hex=None, commit_oid=c3, unreadable=True),
-        PendingSummary(request_id="req-5", digest_hex=None, commit_oid=None, unreadable=True),
+        PendingSummary(
+            request_id="req-1",
+            digest_hex="1" * 64,
+            commit_oid=c1,
+            unreadable=False,
+            path=pending_root / "req-1",
+        ),
+        PendingSummary(
+            request_id="req-2",
+            digest_hex="2" * 64,
+            commit_oid=c2,
+            unreadable=False,
+            path=pending_root / "req-2",
+        ),
+        PendingSummary(
+            request_id="req-3",
+            digest_hex="3" * 64,
+            commit_oid=c3,
+            unreadable=False,
+            path=pending_root / "req-3",
+        ),
+        PendingSummary(
+            request_id="req-4",
+            digest_hex=None,
+            commit_oid=c3,
+            unreadable=True,
+            path=pending_root / "req-4",
+        ),
+        PendingSummary(
+            request_id="req-5",
+            digest_hex=None,
+            commit_oid=None,
+            unreadable=True,
+            path=pending_root / "req-5",
+        ),
     )
 
 

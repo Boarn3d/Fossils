@@ -76,6 +76,9 @@ def test_layer_isolation_boundaries() -> None:
     assert "sync" not in _local_imports("records")
     assert "age" not in _local_imports("records")
     assert "stamp" not in _local_imports("records")
+    assert "status" not in _local_imports("search")
+    assert "sync" not in _local_imports("search")
+    assert "config" not in _local_imports("search")
 
     _, sync_text, sync_tree = modules["sync"]
     assert "fossils/pending" not in sync_text

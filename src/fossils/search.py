@@ -11,7 +11,7 @@ from typing import TextIO
 
 from fossils.git import CommitSummary, ConfigError, FossilsError, Repo, VerificationError
 from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, format_merkle_v1
-from fossils.ots.wire import parse_ots_proof
+from fossils.ots import parse_ots_proof
 from fossils.records import (
     PROOF_FILENAMES,
     PROOF_MAX_SIZES,
@@ -19,16 +19,16 @@ from fossils.records import (
     ProofMaterials,
     align_digests_to_commits,
     compute_proof_id,
+    format_aligned_commit,
     list_record_digests,
     load_snapshot_tree_oids,
     parse_version_selector,
     read_bounded_regular_file,
-    read_proofs_subtree_batch,
+    read_digest_proofs_batch,
     validate_digest_merkle_v1,
 )
 from fossils.signing import public_key_fingerprint
-from fossils.stamp import list_pending_entries
-from fossils.status import format_aligned_commit
+from fossils.stamp import PendingSummary, list_pending_entries
 
 _CSV_COLUMNS = (
     "digest_hex",
@@ -215,71 +215,52 @@ def _discover_external_proofs(path: Path) -> tuple[bool, dict[str, list[ProofInf
     )
 
 
+def _pending_source_label(repo: Repo, entry: PendingSummary) -> str:
+    if entry.path is None:
+        return entry.request_id
+    try:
+        return entry.path.relative_to(repo.toplevel).as_posix()
+    except ValueError:
+        return str(entry.path)
+
+
 def _load_local_proofs(
     repo: Repo,
+    digest_hex: str,
     *,
-    only_digests: set[str] | None = None,
-) -> dict[str, list[ProofInfo]]:
-    """Collect unverified offline proof metadata from `refs/fossils/records` and local pending."""
-    grouped: dict[str, list[ProofInfo]] = {}
+    pending_entries: Sequence[PendingSummary],
+) -> list[ProofInfo]:
+    """Collect unverified offline proof metadata for `digest_hex` from records and local pending."""
+    proofs: list[ProofInfo] = []
 
     records_oid = repo.resolve_ref(RECORDS_REF)
     if records_oid is not None:
-        proofs_tree = repo.resolve_ref(f"{records_oid}:proofs")
-        if proofs_tree is not None:
-            scheme_oid = repo.resolve_ref(f"{proofs_tree}:{DIGEST_SCHEME}")
-            if scheme_oid is not None:
-                if only_digests is not None:
-                    keys: set[tuple[str, str]] = set()
-                    for m_hex in only_digests:
-                        m_oid = repo.resolve_ref(f"{scheme_oid}:{m_hex}")
-                        if m_oid is None:
-                            continue
-                        for pid_entry in repo.ls_tree(m_oid):
-                            if pid_entry.obj_type == "tree":
-                                keys.add((m_hex, pid_entry.path.decode("ascii", errors="replace")))
-                    materials_map = (
-                        read_proofs_subtree_batch(repo, proofs_tree, only_keys=keys)[1]
-                        if keys
-                        else {}
+        m_tree_oid = repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}/{digest_hex}")
+        if m_tree_oid is not None:
+            for pid, mat in read_digest_proofs_batch(repo, m_tree_oid, digest_hex).items():
+                proofs.append(
+                    _proof_info_from_materials(
+                        mat,
+                        status="confirmed",
+                        source=RECORDS_REF,
+                        proof_id=pid,
                     )
-                else:
-                    materials_map = read_proofs_subtree_batch(repo, proofs_tree)[1]
-                for (m_hex, pid), mat in sorted(materials_map.items()):
-                    grouped.setdefault(m_hex, []).append(
-                        _proof_info_from_materials(
-                            mat,
-                            status="confirmed",
-                            source=RECORDS_REF,
-                            proof_id=pid,
-                        )
-                    )
-
-    pending_root = repo.common_dir / "fossils" / "pending"
-    for entry in list_pending_entries(repo):
-        if entry.digest_hex is None:
-            continue
-        if only_digests is not None and entry.digest_hex not in only_digests:
-            continue
-        req_dir = pending_root / entry.request_id
-        fp: str | None = None
-        pub_path = req_dir / "author.pub"
-        if pub_path.is_file() and not pub_path.is_symlink():
-            with contextlib.suppress(FossilsError, OSError):
-                fp = public_key_fingerprint(
-                    read_bounded_regular_file(pub_path, PROOF_MAX_SIZES["author.pub"])
                 )
-        grouped.setdefault(entry.digest_hex, []).append(
+
+    for entry in pending_entries:
+        if entry.digest_hex != digest_hex:
+            continue
+        proofs.append(
             ProofInfo(
                 status="pending",
                 proof_id=entry.request_id,
-                signer_fingerprint=fp,
+                signer_fingerprint=entry.signer_fingerprint,
                 bitcoin_block=None,
-                source=f".git/fossils/pending/{entry.request_id}",
+                source=_pending_source_label(repo, entry),
             )
         )
 
-    return grouped
+    return proofs
 
 
 def _build_entries(
@@ -340,18 +321,19 @@ def search_repo(
     if proofs_dir is not None:
         _, ext_pool = _discover_external_proofs(proofs_dir)
 
+    pending_entries = list_pending_entries(repo) if ext_pool is None else ()
     digest_candidates = (
         ext_pool
         if ext_pool is not None
         else list_record_digests(repo)
-        | {entry.digest_hex for entry in list_pending_entries(repo) if entry.digest_hex}
+        | {entry.digest_hex for entry in pending_entries if entry.digest_hex}
     )
     m_hex = parse_version_selector(repo, target, digest_candidates=digest_candidates)
 
     proofs_by_digest = (
         {m_hex: ext_pool.get(m_hex, [])}
         if ext_pool is not None
-        else _load_local_proofs(repo, only_digests={m_hex})
+        else {m_hex: _load_local_proofs(repo, m_hex, pending_entries=pending_entries)}
     )
     entries = _build_entries(repo, [m_hex], proofs_by_digest)
     return SearchReport(query=target, batch=False, entries=entries)
