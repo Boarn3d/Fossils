@@ -658,7 +658,24 @@ def _cmd_search(args: argparse.Namespace) -> int:
             if out_path.is_dir():
                 raise ConfigError(f"CSV output path is a directory: {out_path}")
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(csv_text, encoding="utf-8", newline="\n")
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    "w",
+                    encoding="utf-8",
+                    newline="\n",
+                    prefix=".tmp-search-",
+                    suffix=".csv",
+                    dir=out_path.parent,
+                    delete=False,
+                ) as tmp:
+                    tmp_path = Path(tmp.name)
+                    tmp.write(csv_text)
+                os.replace(tmp_path, out_path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
             print(f"wrote CSV ({len(report.entries)} digest(s)) -> {out_path}")
         return 0
     print(format_search_report(report))

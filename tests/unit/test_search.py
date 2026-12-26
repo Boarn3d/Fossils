@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -102,6 +104,50 @@ def test_search_bidirectional_local_confirmed_pending_and_csv(
     for bad in ("HEAD", "HEAD~1", "main", c1[:7], m1[:7], f"merkle-v1:{'A' * 43}="):
         with pytest.raises(ConfigError):
             search_repo(repo, bad)
+
+
+def test_search_csv_failure_preserves_existing_file_and_cleans_temp(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Mid-write and os.replace failures leave existing CSV intact and remove `.tmp-search-*`."""
+    c1 = commit_file(tmp_git_repo, "doc.md", b"v1\n", "initial")
+    csv_file = tmp_path / "existing.csv"
+    original = "digest_hex,commit_short\nkeep,me\n"
+    csv_file.write_text(original, encoding="utf-8")
+    monkeypatch.chdir(tmp_git_repo)
+
+    # 1. os.replace failure preserves existing CSV and unlinks staged temp file.
+    def fail_replace(_src: object, _dst: object) -> None:
+        raise OSError("simulated replace failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", fail_replace)
+        assert main(["search", c1[:8], "--csv", str(csv_file)]) == 1
+    assert "simulated replace failure" in capsys.readouterr().err
+    assert csv_file.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob(".tmp-search-*")) == []
+
+    # 2. Mid-write failure also preserves existing CSV and unlinks staged temp file.
+    real_ntf = tempfile.NamedTemporaryFile
+
+    def failing_ntf(*args: object, **kwargs: object) -> object:
+        tmp = real_ntf(*args, **kwargs)
+
+        def fail_write(_data: str) -> int:
+            raise OSError("simulated disk full")
+
+        tmp.write = fail_write  # type: ignore[method-assign]
+        return tmp
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tempfile, "NamedTemporaryFile", failing_ntf)
+        assert main(["search", c1[:8], "--csv", str(csv_file)]) == 1
+    assert "simulated disk full" in capsys.readouterr().err
+    assert csv_file.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob(".tmp-search-*")) == []
 
 
 def test_search_external_proofs_batch_plain_repo_and_csv(
