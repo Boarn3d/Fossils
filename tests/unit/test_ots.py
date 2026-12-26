@@ -12,12 +12,24 @@ import pytest
 from conftest import make_fake_ots_proof, make_pending_ots_proof
 
 from fossils.git import FossilsError, VerificationError
-from fossils.ots import MAX_OTS_BYTES, CliOtsBackend, OtsResult, PendingOtsError
+from fossils.ots import (
+    MAX_OTS_BYTES,
+    BlockHeader,
+    CliOtsBackend,
+    NativeOtsBackend,
+    OtsResult,
+    PendingOtsError,
+    parse_ots_proof,
+    serialize_ots_proof,
+)
 from fossils.ots.wire import (
+    OP_APPEND,
     OP_SHA256,
     OTS_HEADER_MAGIC,
     OTS_V1_SHA256_PREFIX,
     BitcoinAttestation,
+    OtsOp,
+    Timestamp,
 )
 
 
@@ -365,3 +377,157 @@ def test_real_ots_binary_cli_contract() -> None:
     )
     with pytest.raises(VerificationError):
         backend.inspect_structure(bad_ots, expected_signed_sha256=expected_sha256)
+
+
+def _make_multi_height_ots(signed: bytes, branches: list[tuple[bytes, int]]) -> bytes:
+    """Build a valid multi-branch `.ots` tree where each `(salt, height)` produces a distinct leaf."""
+    root_digest = hashlib.sha256(signed).digest()
+    ops: dict[OtsOp, Timestamp] = {}
+    for salt, height in branches:
+        op_append = OtsOp(OP_APPEND, salt)
+        op_sha = OtsOp(OP_SHA256)
+        salted = op_append.apply(root_digest)
+        leaf_msg = op_sha.apply(salted)
+        ops[op_append] = Timestamp(
+            msg=salted,
+            ops={op_sha: Timestamp(msg=leaf_msg, attestations=[BitcoinAttestation(height)])},
+        )
+    return serialize_ots_proof(Timestamp(msg=root_digest, ops=ops))
+
+
+class _MappingVerifier:
+    """Minimal `BitcoinVerifier` backed by an explicit `{height: merkle_root}` map."""
+
+    def __init__(self, headers: dict[int, bytes]) -> None:
+        self._headers = headers
+
+    def get_block_header(self, height: int) -> BlockHeader:
+        merkle_root = self._headers.get(height)
+        if merkle_root is None:
+            raise VerificationError(f"unknown Bitcoin block {height}")
+        return BlockHeader(
+            height=height,
+            block_hash=f"{height:064x}",
+            merkle_root=merkle_root,
+            block_time=1700000000 + height,
+            source="stub-verifier",
+        )
+
+
+def _install_simulated_cli_ots(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[int, bytes],
+) -> None:
+    """Simulate upstream `ots info` / `ots verify` semantics (verify stops at earliest valid block)."""
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[1] == "info":
+            ots_bytes = Path(cmd[2]).read_bytes()
+            try:
+                root = parse_ots_proof(ots_bytes)
+            except VerificationError as exc:
+                return subprocess.CompletedProcess(cmd, 1, b"", str(exc).encode("utf-8"))
+            lines = [f"File sha256 hash: {root.msg.hex()}", "Timestamp:"]
+            for _, pending in root.iter_pending_nodes():
+                lines.append(f" pending verify PendingAttestation('{pending.uri}')")
+            for height, _ in root.bitcoin_attestations():
+                lines.append(f" verify BitcoinBlockHeaderAttestation({height})")
+            return subprocess.CompletedProcess(cmd, 0, ("\n".join(lines) + "\n").encode("utf-8"), b"")
+
+        if "verify" in cmd:
+            signed_path = Path(cmd[cmd.index("-f") + 1])
+            ots_path = Path(cmd[-1])
+            expected_sha = hashlib.sha256(signed_path.read_bytes()).digest()
+            try:
+                root = parse_ots_proof(ots_path.read_bytes(), expected_signed_sha256=expected_sha)
+            except VerificationError as exc:
+                return subprocess.CompletedProcess(cmd, 1, b"", str(exc).encode("utf-8"))
+            btc_atts = sorted(root.bitcoin_attestations(), key=lambda pair: pair[0])
+            if not btc_atts:
+                return subprocess.CompletedProcess(
+                    cmd, 0, b"", b"Pending confirmation in Bitcoin blockchain\n"
+                )
+            notes: list[str] = []
+            for height, merkle_root in btc_atts:
+                if headers.get(height) == merkle_root:
+                    notes.append(f"Success! Bitcoin block {height} attests existence as of 2024-01-01")
+                    return subprocess.CompletedProcess(
+                        cmd, 0, b"", ("\n".join(notes) + "\n").encode("utf-8")
+                    )
+                notes.append(f"BitcoinBlockHeaderAttestation({height}) verification failed")
+            return subprocess.CompletedProcess(
+                cmd, 1, b"", ("\n".join(notes) + "\n").encode("utf-8")
+            )
+
+        raise AssertionError(f"unexpected ots command: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+
+@pytest.mark.parametrize("backend_kind", ["native", "cli"])
+def test_ots_backends_shared_strict_and_inspect_contract(
+    backend_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both `NativeOtsBackend` and `CliOtsBackend` enforce the same shared OTS contract."""
+    signed = b"shared-ots-contract-payload"
+    expected_sha = hashlib.sha256(signed).digest()
+
+    multi_valid = _make_multi_height_ots(signed, [(b"a", 850005), (b"b", 850000)])
+    valid_roots = dict(parse_ots_proof(multi_valid).bitcoin_attestations())
+    forged_earlier = _make_multi_height_ots(signed, [(b"bad", 849999), (b"b", 850000)])
+    forged_later = _make_multi_height_ots(signed, [(b"b", 850000), (b"bad", 850005)])
+    pending_ots = make_pending_ots_proof(signed)
+
+    # Known authoritative headers match `multi_valid`'s 850000 and 850005 merkle roots,
+    # while 849999 and the tampered 850005 branch do NOT match.
+    headers = {850000: valid_roots[850000], 850005: valid_roots[850005], 849999: b"\x00" * 32}
+
+    if backend_kind == "native":
+        backend = NativeOtsBackend(verifier=_MappingVerifier(headers))
+    else:
+        _install_simulated_cli_ots(monkeypatch, headers)
+        backend = CliOtsBackend("ots")
+
+    # 1. Malformed/empty/non-SHA256 headers and root-digest mismatches fail closed.
+    sha1_ots = OTS_HEADER_MAGIC + b"\x01\x02" + (b"\x00" * 32)
+    truncated_ots = OTS_V1_SHA256_PREFIX + (b"\x00" * 31)
+    for bad in (b"", sha1_ots, truncated_ots):
+        with pytest.raises(VerificationError):
+            backend.inspect_structure(bad, expected_signed_sha256=expected_sha)
+        with pytest.raises(VerificationError):
+            backend.verify_strict(signed, bad)
+
+    with pytest.raises(VerificationError, match="root digest"):
+        backend.inspect_structure(multi_valid, expected_signed_sha256=b"\x11" * 32)
+    with pytest.raises(VerificationError):
+        backend.verify_strict(b"different-signed-bytes", multi_valid)
+
+    # 2. Pending-only receipt raises PendingOtsError in both inspect and verify_strict.
+    with pytest.raises(PendingOtsError):
+        backend.inspect_structure(pending_ots, expected_signed_sha256=expected_sha)
+    with pytest.raises(PendingOtsError):
+        backend.verify_strict(signed, pending_ots)
+
+    # 3. Valid multi-branch proof returns the earliest Bitcoin block height.
+    assert backend.inspect_structure(multi_valid, expected_signed_sha256=expected_sha) == OtsResult(
+        block_height=850000
+    )
+    strict_res = backend.verify_strict(signed, multi_valid)
+    assert strict_res.block_height == 850000
+    if backend_kind == "native":
+        assert strict_res.block_time == 1700850000
+    else:
+        assert strict_res.block_time is None
+
+    # 4. Both backends reject a forged earlier height (anti-backdating invariant).
+    with pytest.raises(VerificationError):
+        backend.verify_strict(signed, forged_earlier)
+
+    # 5. Documented scope difference on a forged LATER branch (> earliest verified block):
+    #    native verifies every Bitcoin branch; cli stops at upstream `ots verify`'s earliest hit.
+    if backend_kind == "native":
+        with pytest.raises(VerificationError, match="merkle root mismatch"):
+            backend.verify_strict(signed, forged_later)
+    else:
+        assert backend.verify_strict(signed, forged_later).block_height == 850000

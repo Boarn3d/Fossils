@@ -169,7 +169,7 @@ bitcoin_rpc_user = "fossils"
 
 ### Mode C: External `ots` CLI (`backend = "cli"`)
 
-If you prefer the upstream `opentimestamps-client` binary:
+If you prefer the upstream `opentimestamps-client` binary (note: upstream `ots verify` stops after verifying the earliest valid Bitcoin block and does not check higher redundant branches or emit a machine-parsed header timestamp; Fossils still cross-checks `ots info` to reject unverified earlier heights):
 
 ```toml
 [ots]

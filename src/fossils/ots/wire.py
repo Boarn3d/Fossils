@@ -50,7 +50,21 @@ class PendingOtsError(VerificationError):
 
 
 class OtsBackend(Protocol):
-    """Injectable OpenTimestamps client boundary."""
+    """Injectable OpenTimestamps client boundary.
+
+    `verify_strict` contract shared by all backends:
+    - Rejects malformed/non-SHA256 headers and root-digest mismatches (`VerificationError`).
+    - Raises `PendingOtsError` when no complete Bitcoin attestation exists.
+    - Strictly verifies the returned earliest `block_height` and rejects any unverified
+      Bitcoin attestation at an earlier height (`< block_height`).
+
+    Backend-specific extras:
+    - `NativeOtsBackend` verifies *every* Bitcoin attestation branch (including `> block_height`)
+      and populates `OtsResult.block_time` from the validated 80-byte block header.
+    - `CliOtsBackend` delegates to upstream `ots verify` (which stops after the first verified
+      earliest block) plus an `ots info` cross-check against `< block_height`; higher unvisited
+      branches are not checked by upstream `ots` and `OtsResult.block_time` is `None`.
+    """
 
     def stamp(self, signed_bytes: bytes) -> bytes: ...
 
