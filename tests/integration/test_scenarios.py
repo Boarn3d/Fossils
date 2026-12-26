@@ -28,7 +28,7 @@ from fossils.merkle import format_merkle_v1, merkle_from_tree
 from fossils.export import export_proof, verify_proof_dir
 from fossils.git import ConflictError, Repo
 from fossils.publish import publish_proofs
-from fossils.records import RECORDS_REF, load_proofs_subtree, load_records_map
+from fossils.records import RECORDS_REF, load_records_map, read_proofs_subtree_batch
 from fossils.signing import derive_public_key, public_key_fingerprint
 from fossils.stamp import list_pending_ids, stamp
 from fossils.status import collect_status, format_status
@@ -544,9 +544,9 @@ def test_scenario_20_dual_device_publish_race_and_clean_recovery(
     pub_repo = Repo(public_bare, public_bare)
     proofs_oid = pub_repo.resolve_ref(f"{res.commit_oid}:proofs")
     assert proofs_oid is not None
-    published = load_proofs_subtree(pub_repo, proofs_oid)
-    assert pid_a in published[h_a]
-    assert pid_b in published[h_b]
+    tree_oids, _ = read_proofs_subtree_batch(pub_repo, proofs_oid)
+    assert (h_a, pid_a) in tree_oids
+    assert (h_b, pid_b) in tree_oids
 
 
 def test_scenario_25_stateful_multi_device_walk_invariants(
@@ -684,8 +684,8 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
                 assert root_names == {b".gitattributes", b"README.md", b"VERIFY.md", b"proofs"}
                 proofs_oid = pub_repo.resolve_ref(f"{pub_res.commit_oid}:proofs")
                 assert proofs_oid is not None
-                pmap = load_proofs_subtree(pub_repo, proofs_oid)
-                cur_pub = {(h, pid) for h, pm in pmap.items() for pid in pm}
+                tree_oids, _ = read_proofs_subtree_batch(pub_repo, proofs_oid)
+                cur_pub = set(tree_oids)
                 assert public_proofs_seen <= cur_pub
                 public_proofs_seen.update(cur_pub)
 

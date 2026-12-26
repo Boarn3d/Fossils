@@ -141,7 +141,7 @@ def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
         pid = next(iter(rmap.proofs[h_hex]))
         proofs_oid = repo_b.resolve_ref(f"{rec_oid}:proofs")
         assert proofs_oid is not None
-        _, materials = read_proofs_subtree_batch(repo_b, proofs_oid, only_keys={(h_hex, pid)})
+        _, materials = read_proofs_subtree_batch(repo_b, proofs_oid)
         mat = materials[(h_hex, pid)]
         recovered.append(((dev_b / "payload.bin").read_bytes(), mat))
 

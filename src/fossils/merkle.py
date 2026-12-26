@@ -408,20 +408,25 @@ def _hash_blobs_checked(
     return blob_hashes
 
 
-def merkle_from_tree(
+def hash_tree_blobs(
     repo: Repo,
-    treeish: str,
+    entries: Iterable[TreeEntry],
     *,
     allowed_modes: frozenset[str] = _ALLOWED_BLOB_MODES,
-) -> MerkleTree:
-    """Compute the RFC 6962 Merkle Tree directly from a Git tree."""
-    validated = _validate_tree_entries(repo.ls_tree_recursive(treeish), allowed_modes)
+) -> list[tuple[bytes, bytes]]:
+    """Validate leaf Git `TreeEntry` items and batch-hash their blobs (rejecting LFS pointers)."""
+    validated = _validate_tree_entries(entries, allowed_modes)
     unique_oids = list(dict.fromkeys(oid for _, oid in validated))
     oid_to_path: dict[str, bytes] = {}
     for rel_bytes, oid in validated:
         oid_to_path.setdefault(oid, rel_bytes)
     blob_hashes = _hash_blobs_checked(repo, unique_oids, raise_on_lfs_paths=oid_to_path)
-    return build_merkle_tree([(rel_bytes, blob_hashes[oid]) for rel_bytes, oid in validated])
+    return [(rel_bytes, blob_hashes[oid]) for rel_bytes, oid in validated]
+
+
+def merkle_from_tree(repo: Repo, treeish: str) -> MerkleTree:
+    """Compute the RFC 6962 Merkle Tree directly from a Git work tree."""
+    return build_merkle_tree(hash_tree_blobs(repo, repo.ls_tree_recursive(treeish)))
 
 
 def _iter_dag_entries(

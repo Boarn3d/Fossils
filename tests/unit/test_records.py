@@ -825,12 +825,12 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
         assert expected_msg in errors[req_id]
 
 
-def test_batch_validate_merge_and_only_keys_fail_closed(
+def test_batch_validate_merge_and_fail_closed(
     tmp_git_repo: Path,
     tmp_path: Path,
     ssh_ed25519_key: Path,
 ) -> None:
-    """Batch proof verification handles empty/multi-proof trees, only_keys, and tampered deltas."""
+    """Batch proof verification handles empty/multi-proof trees, corrupt subtrees, and tampered deltas."""
     repo = Repo.open(tmp_git_repo)
     backend = FakeOtsBackend(confirmed=True)
     trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
@@ -875,16 +875,12 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     assert set(rmap.proofs[h1]) == {pid1a, pid1b}
     assert set(rmap.proofs[h2]) == {pid2}
 
-    # read_proofs_subtree_batch(only_keys=...) loads only requested keys and rejects missing keys.
+    # read_proofs_subtree_batch loads all proof trees and materials in one batch.
     proofs_tree = repo.resolve_ref(f"{multi_oid}:proofs")
     assert proofs_tree is not None
-    tree_oids, subset = read_proofs_subtree_batch(
-        repo, proofs_tree, only_keys=frozenset({(h1, pid1b), (h2, pid2)})
-    )
-    assert set(tree_oids) == {(h1, pid1b), (h2, pid2)}
-    assert set(subset) == {(h1, pid1b), (h2, pid2)}
-    with pytest.raises(VerificationError, match="missing"):
-        read_proofs_subtree_batch(repo, proofs_tree, only_keys=frozenset({(h1, "0" * 64)}))
+    tree_oids, batch_materials = read_proofs_subtree_batch(repo, proofs_tree)
+    assert set(tree_oids) == {(h1, pid1a), (h1, pid1b), (h2, pid2)}
+    assert set(batch_materials) == {(h1, pid1a), (h1, pid1b), (h2, pid2)}
 
     # Single-digest read_digest_proofs ignores unrelated corrupt digests while full scans fail closed.
     bad_leaf = repo.mktree([TreeEntry("100644", "blob", repo.hash_object_write(b"x"), b"author.pub")])
@@ -907,10 +903,6 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
         read_digest_proofs(repo, bad_m_hex)
     with pytest.raises(VerificationError):
         read_proofs_subtree_batch(repo, corrupt_proofs_tree)
-    with pytest.raises(VerificationError):
-        read_proofs_subtree_batch(
-            repo, corrupt_proofs_tree, only_keys=frozenset({(h2, pid2)})
-        )
     repo.update_refs_atomic([(RECORDS_REF, multi_oid, corrupt_rec)])
 
     # Mismatched digest directory key (proof for h1 placed under h2) fails validate_proofs.
@@ -934,10 +926,10 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
 
     # Oversized proof blob fails validate_proofs.
     oversized_mat = ProofMaterials(
-        digest_merkle_v1=subset[(h2, pid2)].digest_merkle_v1,
-        author_pub=subset[(h2, pid2)].author_pub,
+        digest_merkle_v1=batch_materials[(h2, pid2)].digest_merkle_v1,
+        author_pub=batch_materials[(h2, pid2)].author_pub,
         work_sig=b"x" * (PROOF_MAX_SIZES["work.sig"] + 1),
-        signed_ots=subset[(h2, pid2)].signed_ots,
+        signed_ots=batch_materials[(h2, pid2)].signed_ots,
     )
     oversized_pid = compute_proof_id(oversized_mat)
     oversized_leaf = repo.mktree(
@@ -1504,5 +1496,67 @@ def test_align_digests_and_normalize_snapshot_tree_agree_on_canonical_rules(
         (unmatched_lo, ()),
         (unmatched_hi, ()),
     ]
+
+
+def test_records_map_proof_blobs_immutability_and_snapshot_single_pass_validation(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RecordsMap deeply freezes proof_blobs and validate_normalized_snapshot rejects bad entries."""
+    c1 = commit_files(tmp_git_repo, {"docs/doc.md": b"hello\n"})
+    repo = Repo.open(tmp_git_repo)
+    backend = FakeOtsBackend(block_height=840001)
+    fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    trusted = frozenset({fp})
+
+    m_hex, pid, _ = admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=840001),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    records_oid = repo.resolve_ref(RECORDS_REF)
+    assert records_oid is not None
+
+    rec = RecordsCommit.load(repo, records_oid)
+    assert (m_hex, pid) in rec.tree.proof_blobs
+    with pytest.raises(TypeError):
+        rec.tree.proof_blobs[(m_hex, "0" * 64)] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        rec.tree.proof_blobs[(m_hex, pid)][b"extra"] = "0" * 40  # type: ignore[index]
+    rec.validate_proofs(trusted_fps=trusted, ots_backend=backend)
+    assert rec.fingerprints() == (fp,)
+
+    # validate_normalized_snapshot rejects empty subtrees, bad tree modes, non-100644, symlinks, submodules, mismatch.
+    blob_oid = repo.hash_object_write(b"hello\n")
+    sub_tree = repo.mktree([TreeEntry("100644", "blob", blob_oid, b"doc.md")])
+    canon_root = repo.mktree([TreeEntry("040000", "tree", sub_tree, b"docs")])
+    canon_hex = digest_hex(merkle_from_tree(repo, canon_root).root)
+    assert digest_hex(validate_normalized_snapshot(repo, canon_root, canon_hex).root) == canon_hex
+
+    with pytest.raises(VerificationError, match="snapshot digest mismatch"):
+        validate_normalized_snapshot(repo, canon_root, "0" * 64)
+    empty_parent = repo.mktree([TreeEntry("040000", "tree", repo.empty_tree_oid(), b"empty")])
+    with pytest.raises(VerificationError, match="empty subtree"):
+        validate_normalized_snapshot(repo, empty_parent, canon_hex)
+    exec_tree = repo.mktree([TreeEntry("100755", "blob", blob_oid, b"run.sh")])
+    with pytest.raises(VerificationError, match="unsupported Git tree entry"):
+        validate_normalized_snapshot(repo, exec_tree, canon_hex)
+    sym_tree = repo.mktree([TreeEntry("120000", "blob", blob_oid, b"link")])
+    with pytest.raises(VerificationError, match="symlink"):
+        validate_normalized_snapshot(repo, sym_tree, canon_hex)
+    sub_mod_tree = repo.mktree([TreeEntry("160000", "commit", c1, b"sub")])
+    with pytest.raises(VerificationError, match="submodule"):
+        validate_normalized_snapshot(repo, sub_mod_tree, canon_hex)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Repo,
+            "ls_tree_recursive_with_trees",
+            lambda _self, _t: [TreeEntry("040755", "tree", sub_tree, b"docs")],
+        )
+        with pytest.raises(VerificationError, match="unsupported tree mode"):
+            validate_normalized_snapshot(repo, canon_root, canon_hex)
 
 

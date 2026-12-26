@@ -829,7 +829,7 @@ def test_publish_all_rejects_tampered_local_existing_and_new_proof(
         rmap = load_records_map(repo, rec_oid)
         proofs_oid = repo.resolve_ref(f"{rec_oid}:proofs")
         assert proofs_oid is not None
-        _, materials = read_proofs_subtree_batch(repo, proofs_oid, only_keys={(h_hex, pid)})
+        _, materials = read_proofs_subtree_batch(repo, proofs_oid)
         mat = materials[(h_hex, pid)]
         bad_sig = mat.work_sig[:-1] + bytes([mat.work_sig[-1] ^ 0x01])
         bad_mat = type(mat)(mat.digest_merkle_v1, mat.author_pub, bad_sig, mat.signed_ots)
