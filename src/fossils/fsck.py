@@ -200,9 +200,9 @@ def run_fsck(
         do_remote = bool(config.remote or config.remote_branch)
         do_publish = bool(config.publish_remote or config.publish_branch)
         if not do_remote:
-            skipped.append("remote (not configured)")
+            skipped.append("remote")
         if not do_publish:
-            skipped.append("publish (not configured)")
+            skipped.append("publish")
 
     strict_ots = not offline
     backend = ots_backend if ots_backend is not None else build_ots_backend(config)
@@ -256,7 +256,7 @@ def format_fsck(report: FsckReport) -> str:
             f", latest_work={loc.work_commit_date}" if loc.work_commit_date is not None else ""
         )
         lines.append(
-            f"  local:   ok (format={loc.object_format}, records={rec_desc}, "
+            f"  local:            ok (format={loc.object_format}, records={rec_desc}, "
             f"pending={loc.pending_healthy} ok{work_date_note})"
         )
 
@@ -264,22 +264,23 @@ def format_fsck(report: FsckReport) -> str:
         rem = report.remote
         rp = rem.replay
         lines.append(
-            f"  remote:  ok ({rp.remote_url} [{rp.remote_branch}] @ {rp.outer_commit[:12]}, "
+            f"  encrypted remote: ok ({rp.remote_url} [{rp.remote_branch}] @ {rp.outer_commit[:12]}, "
             f"base.age + {rp.delta_count} delta(s), inner={rp.inner_object_format}, "
             f"records={rem.snapshot_count} snapshot(s) / {rem.proof_count} proof(s), "
             f"latest_work={rp.work_commit_date}, "
             f"work={rem.work_relation}, records_sync={rem.records_relation}; "
             "decrypted with local identities only)"
         )
+    elif "remote" in report.skipped:
+        lines.append("  encrypted remote: skipped (not configured)")
 
     if report.publish is not None:
         pub = report.publish
         lines.append(
-            f"  publish: ok ({pub.remote_url} [{pub.branch}] @ {pub.commit_oid[:12]}, "
+            f"  publish:          ok ({pub.remote_url} [{pub.branch}] @ {pub.commit_oid[:12]}, "
             f"{pub.snapshot_count} snapshot(s) / {pub.proof_count} proof(s), zero-leakage layout)"
         )
-
-    if report.skipped:
-        lines.append(f"  skipped: {', '.join(report.skipped)}")
+    elif "publish" in report.skipped:
+        lines.append("  publish:          skipped (not configured)")
 
     return "\n".join(lines)

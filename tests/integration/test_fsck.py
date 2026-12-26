@@ -125,7 +125,10 @@ def test_fsck_full_drill_local_remote_publish_offline_and_strict_ots(
     monkeypatch.chdir(minimal)
     assert main(["fsck"]) == 0
     out = capsys.readouterr().out
-    assert "skipped: remote (not configured), publish (not configured)" in out
+    assert "  local:            ok (" in out
+    assert "  encrypted remote: skipped (not configured)" in out
+    assert "  publish:          skipped (not configured)" in out
+    assert out.index("local:") < out.index("encrypted remote:") < out.index("publish:")
     assert main(["fsck", "--remote"]) == 2
     assert main(["fsck", "--publish"]) == 2
     with pytest.raises(ConfigError):
