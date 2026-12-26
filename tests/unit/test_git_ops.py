@@ -22,6 +22,7 @@ from fossils.git import (
     WorkRepo,
     iter_blob_chunks,
     ls_remote_head,
+    non_interactive_popen_kwargs,
     rmtree_force,
     temp_dir,
 )
@@ -632,3 +633,13 @@ def test_is_local_path_distinguishes_windows_paths_from_urls() -> None:
         "[2001:db8::1]:repos/vault.git",
     ):
         assert is_local_path(remote) is False, remote
+
+
+def test_non_interactive_popen_kwargs_by_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert non_interactive_popen_kwargs() == {"start_new_session": True}
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    assert non_interactive_popen_kwargs() == {"creationflags": 0x200 | 0x08000000}

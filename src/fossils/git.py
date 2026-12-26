@@ -10,21 +10,14 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import IO, TypedDict
 
-try:
-    import fcntl
-
-    def _lock_file(handle: IO[bytes]) -> None:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-
-    def _unlock_file(handle: IO[bytes]) -> None:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-except ImportError:
+if sys.platform == "win32":
     import msvcrt
 
     def _lock_file(handle: IO[bytes]) -> None:
@@ -40,6 +33,14 @@ except ImportError:
     def _unlock_file(handle: IO[bytes]) -> None:
         handle.seek(0)
         msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _lock_file(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+    def _unlock_file(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _remove_readonly(func: Callable[[str], object], path: str, exc: BaseException) -> None:
@@ -73,9 +74,14 @@ def temp_dir(*, prefix: str = "tmp", dir: Path | None = None) -> Iterator[Path]:
         rmtree_force(created, ignore_errors=True)
 
 
-def non_interactive_popen_kwargs() -> dict[str, object]:
+class _NonInteractivePopenKwargs(TypedDict, total=False):
+    creationflags: int
+    start_new_session: bool
+
+
+def non_interactive_popen_kwargs() -> _NonInteractivePopenKwargs:
     """Return `subprocess` kwargs that detach a child process from the controlling terminal."""
-    if hasattr(subprocess, "CREATE_NO_WINDOW"):
+    if sys.platform == "win32":
         return {
             "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
         }
