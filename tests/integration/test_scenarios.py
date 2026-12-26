@@ -19,6 +19,7 @@ from conftest import (
     commit_files,
     git,
     init_repo,
+    make_age_keypair,
     write_config,
 )
 
@@ -742,3 +743,93 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
         )
         assert vres.work_verified is True
         assert vres.digest_hex == h_hex
+
+
+def test_whitespace_paths_end_to_end_across_stamp_sync_publish_export_search(
+    tmp_path: Path,
+) -> None:
+    """Repos, remotes, keys, files, and export destinations with spaces work end to end."""
+    import subprocess
+
+    from fossils.search import search_repo
+
+    root = tmp_path / "My Work 2026"
+    dev_a = init_repo(root / "repo with spaces")
+    dev_b = init_repo(root / "device two repo")
+    enc_bare = root / "vault dir" / "encrypted remote.git"
+    pub_bare = root / "public dir" / "proofs remote.git"
+    enc_bare.mkdir(parents=True)
+    pub_bare.mkdir(parents=True)
+    git(enc_bare, "init", "--bare")
+    git(pub_bare, "init", "--bare")
+
+    key_dir = root / "my keys"
+    key_dir.mkdir(parents=True)
+    ssh_key = key_dir / "my signing ed25519"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(ssh_key), "-C", "space@test", "-q"],
+        check=True,
+        capture_output=True,
+    )
+    _recipient, age_id = make_age_keypair(key_dir, "my age identity.key")
+
+    c1 = commit_files(
+        dev_a,
+        {"chapters/chapter 01.md": b"Once upon a time\n", "notes/my draft.txt": b"draft\n"},
+        "initial chapter",
+    )
+    write_config(
+        dev_a,
+        signing_key=ssh_key,
+        work_branch="main",
+        remote=enc_bare,
+        remote_branch="main",
+        age_identities=[age_id],
+        publish_remote=pub_bare.as_uri(),
+        publish_branch="proofs",
+    )
+
+    repo_a = Repo.open(dev_a)
+    cfg_a = Config.from_repo(repo_a)
+    backend = FakeOtsBackend(block_height=930001, confirmed=True)
+
+    # 1. Stamp + admit (ssh-keygen + git on paths with spaces).
+    stamp(repo_a, cfg_a, ots_backend=backend)
+    rep = stamp(repo_a, cfg_a, update_only=True, ots_backend=backend)
+    assert len(rep.admitted) == 1
+    m_hex = rep.admitted[0][0]
+
+    # 2. Encrypted epush + fresh-device epull --strict (age + age-keygen + bundle on space paths).
+    push_res = epush(repo_a, cfg_a)
+    assert push_res.mode == "full"
+    write_config(
+        dev_b,
+        signing_key=ssh_key,
+        work_branch="main",
+        remote=enc_bare,
+        remote_branch="main",
+        age_identities=[age_id],
+    )
+    repo_b = Repo.open(dev_b)
+    pull_res = epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend)
+    assert pull_res.work_status == "checked_out"
+    assert (dev_b / "chapters" / "chapter 01.md").read_bytes() == b"Once upon a time\n"
+
+    # 3. Publish via file:// URI containing %20 spaces.
+    pub_res = publish_proofs(repo_a, cfg_a, version=c1[:8], ots_backend=backend)
+    assert pub_res.nothing_to_publish is False
+
+    # 4. Export + verify + offline search into paths with spaces.
+    export_dest = root / "evidence output" / "bundle v1"
+    exp = export_proof(repo_b, Config.from_repo(repo_b), version=m_hex[:8], dest=export_dest, ots_backend=backend)
+    assert exp.file_count == 2
+    ver = verify_proof_dir(
+        export_dest / "proof",
+        work_dir=export_dest / "work",
+        trusted_fps=frozenset({public_key_fingerprint(derive_public_key(ssh_key))}),
+        ots_backend=backend,
+    )
+    assert ver.work_verified is True
+
+    found = search_repo(repo_b, str(export_dest))
+    assert len(found.entries) == 1 and found.entries[0].commits[0].oid == c1
