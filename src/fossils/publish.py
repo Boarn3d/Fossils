@@ -128,8 +128,29 @@ def _normalize_url_key(url: str) -> str:
         raise ConfigError(f"invalid path: {redact_url(url)!r}") from exc
 
 
+def _resolve_publish_target(
+    repo: WorkRepo,
+    config: Config,
+    *,
+    remote: str | None,
+    branch: str | None,
+    push: bool,
+) -> tuple[str, str]:
+    target_remote = remote if remote is not None else config.publish_remote
+    if not target_remote:
+        raise ConfigError(
+            "no publish remote specified and [publish].remote is not configured"
+        )
+    target_branch = branch if branch is not None else config.publish_branch
+    if not target_branch:
+        raise ConfigError(
+            "no publish branch specified and [publish].branch is not configured"
+        )
+    repo.validate_branch_name(target_branch, "publish branch")
+    return repo.resolve_remote_url(target_remote, push=push), target_branch
+
+
 def _guard_publish_target(repo: WorkRepo, config: Config, target_url: str, branch: str) -> None:
-    repo.validate_branch_name(branch, "publish branch")
     target_key = _normalize_url_key(target_url)
 
     if config.remote is not None and config.remote_branch is not None:
@@ -291,17 +312,9 @@ def publish_proofs(
     if not publish_all and version is None:
         raise ConfigError("specify a <version> to publish or pass --all")
 
-    target_remote = remote if remote is not None else config.publish_remote
-    if not target_remote:
-        raise ConfigError(
-            "no publish remote specified and [publish].remote is not configured"
-        )
-    target_branch = branch if branch is not None else config.publish_branch
-    if not target_branch:
-        raise ConfigError(
-            "no publish branch specified and [publish].branch is not configured"
-        )
-    target_url = repo.resolve_remote_url(target_remote, push=True)
+    target_url, target_branch = _resolve_publish_target(
+        repo, config, remote=remote, branch=branch, push=True
+    )
     _guard_publish_target(repo, config, target_url, target_branch)
 
     trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
@@ -399,18 +412,9 @@ def audit_public_branch(
     ots_backend: OtsBackend | None = None,
 ) -> PublicAuditResult:
     """Fetch the public proofs branch into an isolated temp repo and verify layout & every proof."""
-    target_remote = remote if remote is not None else config.publish_remote
-    if not target_remote:
-        raise ConfigError(
-            "no publish remote specified and [publish].remote is not configured"
-        )
-    target_branch = branch if branch is not None else config.publish_branch
-    if not target_branch:
-        raise ConfigError(
-            "no publish branch specified and [publish].branch is not configured"
-        )
-    repo.validate_branch_name(target_branch, "publish branch")
-    target_url = repo.resolve_remote_url(target_remote, push=False)
+    target_url, target_branch = _resolve_publish_target(
+        repo, config, remote=remote, branch=branch, push=False
+    )
 
     remote_head = ls_remote_head(target_url, target_branch)
     if remote_head is None:

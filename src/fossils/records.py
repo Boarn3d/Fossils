@@ -407,7 +407,7 @@ def _expect_single_dir(entries: list[TreeEntry], expected_name: bytes, context: 
     return entries[0].oid
 
 
-def decode_hex64(raw_name: bytes, context: str) -> str:
+def _decode_hex64(raw_name: bytes, context: str) -> str:
     """Decode and validate a 64-character lowercase hexadecimal Git tree entry name."""
     try:
         name = raw_name.decode("ascii")
@@ -432,7 +432,7 @@ def _collect_proof_dir_entry(
             raise VerificationError(
                 f"expected proof directory under proofs/{DIGEST_SCHEME}/{m_hex}/: {entry.path!r}"
             )
-        pid = decode_hex64(rel_parts[0], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
+        pid = _decode_hex64(rel_parts[0], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
         pid_trees[pid] = entry.oid
         blob_oids[pid] = {}
     elif depth == 2:
@@ -445,7 +445,7 @@ def _collect_proof_dir_entry(
                 f"invalid entry in proof directory ({entry.mode} {entry.obj_type}): "
                 f"{entry.path!r}"
             )
-        pid = decode_hex64(rel_parts[0], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
+        pid = _decode_hex64(rel_parts[0], f"proofs/{DIGEST_SCHEME}/{m_hex}/")
         blob_oids.setdefault(pid, {})[rel_parts[1]] = entry.oid
     else:
         raise VerificationError(
@@ -495,12 +495,12 @@ def _scan_proofs_subtree(
                 raise VerificationError(
                     f"expected directory under proofs/{DIGEST_SCHEME}/: {entry.path!r}"
                 )
-            m_hex = decode_hex64(parts[1], f"proofs/{DIGEST_SCHEME}/")
+            m_hex = _decode_hex64(parts[1], f"proofs/{DIGEST_SCHEME}/")
             proofs.setdefault(m_hex, {})
         else:
             if parts[0] != _SCHEME_BYTES:
                 raise VerificationError(f"unexpected nested entry under proofs/: {entry.path!r}")
-            m_hex = decode_hex64(parts[1], f"proofs/{DIGEST_SCHEME}/")
+            m_hex = _decode_hex64(parts[1], f"proofs/{DIGEST_SCHEME}/")
             _collect_proof_dir_entry(
                 entry,
                 parts[2:],
@@ -636,7 +636,7 @@ def load_records_map(repo: Repo, treeish: str) -> RecordsMap:
             raise VerificationError(
                 f"expected snapshot tree under snapshots/{DIGEST_SCHEME}/: {entry.path!r}"
             )
-        snapshots[decode_hex64(entry.path, f"snapshots/{DIGEST_SCHEME}/")] = entry.oid
+        snapshots[_decode_hex64(entry.path, f"snapshots/{DIGEST_SCHEME}/")] = entry.oid
 
     if set(snapshots) != set(proofs):
         raise VerificationError(
@@ -661,7 +661,7 @@ def write_proof_tree(repo: Repo, materials: ProofMaterials) -> str:
     return repo.mktree(entries)
 
 
-def collect_records_fingerprints(repo: Repo, treeish: str) -> tuple[str, ...]:
+def _collect_records_fingerprints(repo: Repo, treeish: str) -> tuple[str, ...]:
     """Collect deduplicated author public key fingerprints present in a records tree (batched)."""
     proofs_oid = repo.resolve_ref(f"{treeish}:proofs")
     if proofs_oid is None:
@@ -1083,7 +1083,7 @@ def sync_pulled_records(
             return "deferred", (), str(exc)
         if not trusted_fps:
             try:
-                return "untrusted_pending", collect_records_fingerprints(repo, remote_records), None
+                return "untrusted_pending", _collect_records_fingerprints(repo, remote_records), None
             except FossilsError as exc:
                 return "deferred", (), str(exc)
 
