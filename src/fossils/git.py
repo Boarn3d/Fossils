@@ -34,7 +34,7 @@ except ImportError:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
                 return
             except OSError as exc:
-                if exc.errno not in (errno.EDEADLK, errno.EACCES):
+                if exc.errno != errno.EDEADLK:
                     raise
 
     def _unlock_file(handle: IO[bytes]) -> None:
