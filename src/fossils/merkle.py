@@ -80,7 +80,7 @@ def reject_git_lfs_pointers(repo: Repo, rev_args: Sequence[str]) -> None:
             )
 
 
-def validate_path(raw_path: bytes, seen_casefold: set[str]) -> bytes:
+def validate_path(raw_path: bytes, seen_casefold: dict[str, str]) -> bytes:
     """Validate a relative file path against Fossils path safety rules."""
     if not raw_path:
         raise VerificationError("empty file path is not allowed")
@@ -118,26 +118,33 @@ def validate_path(raw_path: bytes, seen_casefold: set[str]) -> bytes:
 
     folded_parts = [segment.casefold() for segment in segments]
     folded = "/".join(folded_parts)
-    parent_prefixes = ["/".join(folded_parts[:i]) for i in range(1, len(folded_parts))]
+    parent_prefixes = [
+        ("/".join(folded_parts[:i]), "/".join(segments[:i]))
+        for i in range(1, len(folded_parts))
+    ]
 
-    # File entries are stored without trailing '/'; directory prefixes with trailing '/'.
-    # This detects file-vs-file, file-vs-dir, and dir-vs-file collisions regardless of order.
+    # File entries are stored without trailing '/'; directory prefixes with trailing '/' mapped
+    # to their original spelling. This detects file-vs-file, file-vs-dir, dir-vs-file, and
+    # dir-vs-dir case-folding collisions (e.g. `Notes/a.md` vs `notes/b.md`) regardless of order.
     if folded in seen_casefold or f"{folded}/" in seen_casefold:
         raise VerificationError(f"case-folding path collision: {text!r}")
-    for prefix in parent_prefixes:
-        if prefix in seen_casefold:
+    for folded_prefix, raw_prefix in parent_prefixes:
+        if folded_prefix in seen_casefold:
+            raise VerificationError(f"case-folding path collision: {text!r}")
+        existing_dir = seen_casefold.get(f"{folded_prefix}/")
+        if existing_dir is not None and existing_dir != raw_prefix:
             raise VerificationError(f"case-folding path collision: {text!r}")
 
-    seen_casefold.add(folded)
-    for prefix in parent_prefixes:
-        seen_casefold.add(f"{prefix}/")
+    seen_casefold[folded] = text
+    for folded_prefix, raw_prefix in parent_prefixes:
+        seen_casefold[f"{folded_prefix}/"] = raw_prefix
 
     return raw_path
 
 
 def validate_tree_paths(repo: Repo, treeish: str) -> None:
     """Fail closed if any path in `treeish` violates Fossils cross-platform path rules."""
-    seen_casefold: set[str] = set()
+    seen_casefold: dict[str, str] = {}
     for entry in repo.ls_tree_recursive(treeish):
         validate_path(entry.path, seen_casefold)
 
@@ -315,7 +322,7 @@ def scan_directory_files(root: Path) -> list[tuple[bytes, Path]]:
     if root.is_symlink() or not root.is_dir():
         raise VerificationError(f"expected non-symlink directory: {root}")
 
-    seen_casefold: set[str] = set()
+    seen_casefold: dict[str, str] = {}
     files: list[tuple[bytes, Path]] = []
     pending: list[tuple[bytes, Path]] = [(b"", root)]
 
@@ -352,7 +359,7 @@ def _validate_tree_entries(
     entries: Iterable[TreeEntry],
     allowed_modes: frozenset[str],
 ) -> list[tuple[bytes, str]]:
-    seen_casefold: set[str] = set()
+    seen_casefold: dict[str, str] = {}
     validated: list[tuple[bytes, str]] = []
 
     for entry in entries:
@@ -532,7 +539,7 @@ def select_snapshot_indices(all_paths: Sequence[bytes], selectors: Sequence[str]
         if not trimmed:
             raise ConfigError(f"invalid --only path selector: {raw_sel!r}")
         try:
-            sel_bytes = validate_path(trimmed.encode("utf-8"), set())
+            sel_bytes = validate_path(trimmed.encode("utf-8"), {})
         except (UnicodeEncodeError, VerificationError) as exc:
             raise ConfigError(f"invalid --only path selector {raw_sel!r}: {exc}") from exc
 
@@ -635,7 +642,7 @@ def parse_inclusion_json(raw: bytes, *, expected_digest: bytes) -> InclusionProo
             f"invalid {INCLUSION_FILENAME}: files must be a non-empty list"
         )
 
-    seen_casefold: set[str] = set()
+    seen_casefold: dict[str, str] = {}
     seen_indices: set[int] = set()
     entries: list[InclusionEntry] = []
     for item in raw_files:

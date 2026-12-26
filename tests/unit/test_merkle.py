@@ -362,7 +362,7 @@ def test_large_file_streaming_and_duplicate_blobs(tmp_path: Path, tmp_git_repo: 
 )
 def test_validate_path_rejects_unsafe_paths(bad_path: bytes) -> None:
     with pytest.raises(VerificationError) as exc_info:
-        validate_path(bad_path, set())
+        validate_path(bad_path, {})
     assert exc_info.value.exit_code == 3
 
 
@@ -381,11 +381,11 @@ def test_validate_path_rejects_unsafe_paths(bad_path: bytes) -> None:
     ],
 )
 def test_validate_path_accepts_safe_cross_platform_paths(good_path: bytes) -> None:
-    assert validate_path(good_path, set()) == good_path
+    assert validate_path(good_path, {}) == good_path
 
 
 def test_casefold_collision_in_validate_path_and_git_tree(tmp_git_repo: Path) -> None:
-    seen: set[str] = set()
+    seen: dict[str, str] = {}
     validate_path(b"dir/Note.md", seen)
     with pytest.raises(VerificationError):
         validate_path(b"DIR/note.md", seen)
@@ -400,6 +400,68 @@ def test_casefold_collision_in_validate_path_and_git_tree(tmp_git_repo: Path) ->
         merkle_from_tree(repo, tree_oid)
 
 
+def test_parent_dir_casefold_collision_rejected(tmp_path: Path, tmp_git_repo: Path) -> None:
+    """Conflicting parent directory casings (`Notes/a.md` vs `notes/b.md`) are rejected fail-closed."""
+    # Consistent directory casing across sibling/nested files passes and round-trips identically.
+    ok_seen: dict[str, str] = {}
+    validate_path(b"Notes/a.md", ok_seen)
+    validate_path(b"Notes/b.md", ok_seen)
+    validate_path(b"Notes/Sub/c.md", ok_seen)
+
+    for first, second in [
+        (b"Notes/a.md", b"notes/b.md"),
+        (b"notes/b.md", b"Notes/a.md"),
+        (b"A/B/x.md", b"A/b/y.md"),
+        (b"A/B/x.md", b"a/B/y.md"),
+    ]:
+        seen: dict[str, str] = {}
+        validate_path(first, seen)
+        with pytest.raises(VerificationError, match="case-folding"):
+            validate_path(second, seen)
+
+    # Git object database is always case-sensitive (even on Windows), so build a real Git tree
+    # with `Notes/a.md` and `notes/b.md` and confirm tree hashing rejects it.
+    repo = Repo.open(tmp_git_repo)
+    blob_a = git(tmp_git_repo, "hash-object", "-w", "--stdin", input_bytes=b"alpha\n")
+    blob_b = git(tmp_git_repo, "hash-object", "-w", "--stdin", input_bytes=b"beta\n")
+    tree_upper = git(tmp_git_repo, "mktree", input_bytes=f"100644 blob {blob_a}\ta.md\n".encode())
+    tree_lower = git(tmp_git_repo, "mktree", input_bytes=f"100644 blob {blob_b}\tb.md\n".encode())
+    root_tree = git(
+        tmp_git_repo,
+        "mktree",
+        input_bytes=(
+            f"040000 tree {tree_upper}\tNotes\n"
+            f"040000 tree {tree_lower}\tnotes\n"
+        ).encode(),
+    )
+    with pytest.raises(VerificationError, match="case-folding"):
+        merkle_from_tree(repo, root_tree)
+
+    # Standalone VERIFY.md template script must enforce the exact same parent-dir collision rule.
+    from fossils.templates import VERIFY_MD
+
+    script = VERIFY_MD.rsplit("python3 - <<'PYTHON'\n", 1)[1].split("\nPYTHON", 1)[0]
+    ns: dict[str, object] = {}
+    exec(script.split("\nroot_dir = ", 1)[0], ns)
+    tpl_validate = ns["validate_path"]
+    assert callable(tpl_validate)
+    tpl_seen: dict[str, str] = {}
+    tpl_validate(b"Notes/a.md", tpl_seen)
+    with pytest.raises(ValueError, match="case-folding"):
+        tpl_validate(b"notes/b.md", tpl_seen)
+
+    # Mixed-case consistent directory tree round-trips identically between Git tree and disk.
+    consistent_root = git(
+        tmp_git_repo,
+        "mktree",
+        input_bytes=f"040000 tree {tree_upper}\tNotes\n".encode(),
+    )
+    work_dir = tmp_path / "roundtrip_work"
+    (work_dir / "Notes").mkdir(parents=True)
+    (work_dir / "Notes" / "a.md").write_bytes(b"alpha\n")
+    assert merkle_from_tree(repo, consistent_root).root == merkle_from_directory(work_dir).root
+
+
 def test_file_vs_dir_casefold_collision_both_orders(
     tmp_path: Path,
     tmp_git_repo: Path,
@@ -411,7 +473,7 @@ def test_file_vs_dir_casefold_collision_both_orders(
         (b"sub/foo", b"SUB/FOO/bar.txt"),
         (b"SUB/FOO/bar.txt", b"sub/foo"),
     ]:
-        seen: set[str] = set()
+        seen: dict[str, str] = {}
         validate_path(first, seen)
         with pytest.raises(VerificationError, match="case-folding"):
             validate_path(second, seen)
