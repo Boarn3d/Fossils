@@ -45,6 +45,7 @@ from fossils.sync import (
     REMOTE_RECORDS_REF,
     REMOTE_WORK_REF,
     SYNCED_HEAD_REF,
+    _SyncContext,
     _create_verified_encrypted_bundle,
     epull,
     epush,
@@ -526,17 +527,23 @@ def test_epull_dirty_unborn_worktree_and_failed_bundle_cleanup(
     # Failed upstream `git bundle create` must clean up any temporary files.
     stage = tmp_path / "bundle_fail_stage"
     stage.mkdir()
+    ctx = _SyncContext(
+        work_branch="main",
+        remote_url="",
+        remote_branch="main",
+        identity_paths=(),
+        age_recipients=(recipient,),
+        age_bin="age",
+        chunk_size_bytes=64 * 1024,
+    )
     with pytest.raises(FossilsError, match="bundle create"):
         _create_verified_encrypted_bundle(
             repo_a,
+            ctx,
             ["refs/heads/nonexistent-branch-xyz"],
             {(c1, "refs/heads/nonexistent-branch-xyz")},
             stage,
             "base.age",
-            recipients=(recipient,),
-            identities=[],
-            chunk_size_bytes=64 * 1024,
-            age_bin="age",
         )
     assert not (stage / "base.age").exists()
 
@@ -865,17 +872,23 @@ def test_shallow_repo_rejected_by_epush_and_full_bundle_standalone_verified(
     rec_oid = ensure_records_root(shallow_repo)
     stage = tmp_path / "shallow_stage"
     stage.mkdir()
+    ctx = _SyncContext(
+        work_branch="main",
+        remote_url="",
+        remote_branch="main",
+        identity_paths=(),
+        age_recipients=(recipient,),
+        age_bin="age",
+        chunk_size_bytes=64 * 1024,
+    )
     with pytest.raises(VerificationError, match="standalone import verification"):
         _create_verified_encrypted_bundle(
             shallow_repo,
+            ctx,
             ["refs/heads/main", RECORDS_REF],
             {(c2, "refs/heads/main"), (rec_oid, RECORDS_REF)},
             stage,
             "base.age",
-            recipients=(recipient,),
-            identities=[],
-            chunk_size_bytes=64 * 1024,
-            age_bin="age",
             verify_standalone=True,
         )
 

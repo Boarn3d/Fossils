@@ -43,6 +43,7 @@ from fossils.status import collect_status, format_status
 from fossils.sync import (
     REMOTE_RECORDS_REF,
     REMOTE_WORK_REF,
+    _SyncContext,
     _create_verified_encrypted_bundle,
     epull,
     epush,
@@ -385,17 +386,23 @@ def test_08_bundle_head_verification_catches_mid_epush_amend(
     stage = tmp_path / "stage"
     stage.mkdir()
     # Expected pinned OID is c1, while refs/heads/main already points to c2 -> must raise Conflict!
+    ctx = _SyncContext(
+        work_branch="main",
+        remote_url="",
+        remote_branch="main",
+        identity_paths=(),
+        age_recipients=(recipient,),
+        age_bin="age",
+        chunk_size_bytes=64 * 1024,
+    )
     with pytest.raises(ConflictError, match="changed while creating bundle"):
         _create_verified_encrypted_bundle(
             repo,
+            ctx,
             ["refs/heads/main"],
             {(c1, "refs/heads/main")},
             stage,
             "base.age",
-            recipients=(recipient,),
-            identities=[],
-            chunk_size_bytes=64 * 1024,
-            age_bin="age",
         )
 
 

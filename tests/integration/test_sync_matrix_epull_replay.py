@@ -16,7 +16,7 @@ from conftest import (
     write_config,
 )
 
-from fossils.age import encrypt_stream_to_tree
+from fossils.age import decrypt_git_blobs_to_file, encrypt_stream_to_tree
 from fossils.config import Config
 from fossils.git import (
     ConfigError,
@@ -31,7 +31,11 @@ from fossils.sync import (
     REMOTE_RECIPIENTS_REF,
     REMOTE_RECORDS_REF,
     REMOTE_WORK_REF,
+    _OuterCommit,
+    _SyncContext,
+    _entry_blob_oids,
     _read_recipient_baseline,
+    _replay_encrypted_bundles,
     epull,
     epush,
 )
@@ -532,3 +536,75 @@ def test_d17_d18_partial_deltas_and_explicit_remote_override(
     assert (dev_b / "doc.md").read_bytes() == b"v2\n"
     assert repo_b.resolve_ref(REMOTE_WORK_REF) == c2
     assert repo_b.resolve_ref(REMOTE_RECORDS_REF) is not None
+
+
+def test_replay_preserves_caller_path_and_unlinks_temp_bundles(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    """Caller-supplied Path bundles remain intact after replay; decrypted TreeEntry temp bundles are unlinked."""
+    recipient, identity = age_keypair
+    dev_a = init_repo(tmp_path / "dev_a")
+    write_config(
+        dev_a,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+        age_recipients=[recipient],
+    )
+    commit_file(dev_a, "doc.md", b"v1\n", "v1")
+    repo_a = Repo.open(dev_a)
+    epush(repo_a, Config.from_repo(repo_a))
+
+    c2 = commit_file(dev_a, "doc.md", b"v2\n", "v2")
+    delta_push = epush(repo_a, Config.from_repo(repo_a))
+    assert delta_push.outer_commit is not None
+
+    outer = Repo.open_bare(bare_git_repo)
+    outer_commit = _OuterCommit.load(outer, delta_push.outer_commit)
+    assert len(outer_commit.deltas) == 1
+
+    caller_dir = tmp_path / "caller_owned"
+    caller_dir.mkdir()
+    base_bundle = caller_dir / "base.bundle"
+    decrypt_git_blobs_to_file(
+        outer,
+        _entry_blob_oids(outer, outer_commit.base, "base.age"),
+        base_bundle,
+        identities=(str(identity),),
+        age_bin="age",
+    )
+
+    replay_tmp = tmp_path / "replay_tmp"
+    replay_tmp.mkdir()
+    ctx = _SyncContext(
+        work_branch="main",
+        remote_url=str(bare_git_repo),
+        remote_branch="main",
+        identity_paths=(str(identity),),
+        age_recipients=(recipient,),
+        age_bin="age",
+        chunk_size_bytes=64 * 1024,
+    )
+    with Repo.temporary() as target:
+        work_oid, records_oid, sealed_digest = _replay_encrypted_bundles(
+            outer,
+            target,
+            [
+                ("base.age", base_bundle),
+                (f"delta/{outer_commit.deltas[0].path.decode('ascii')}", outer_commit.deltas[0]),
+            ],
+            ctx,
+            tmp_root=replay_tmp,
+            stage_prefix="refs/fossils/test-stage",
+        )
+        assert work_oid == c2
+        assert records_oid == delta_push.records_oid
+        assert sealed_digest is not None
+        assert target.resolve_commit("refs/fossils/test-stage/work") == c2
+        assert target.resolve_commit("refs/fossils/test-stage/records") == records_oid
+
+    assert base_bundle.is_file()
+    assert list(replay_tmp.iterdir()) == []
