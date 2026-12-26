@@ -88,6 +88,7 @@ For the full threat model, network hardening, and metadata privacy trade-offs, s
 ## Documentation
 
 - [docs/GUIDE.md](./docs/GUIDE.md) — Key setup, complete command & `.git/fossils/config.toml` reference, Bitcoin Core RPC, key rotation, and troubleshooting.
+- [docs/FAQ.md](./docs/FAQ.md) — Common questions, cross-platform CRLF/Windows pitfalls, and non-obvious behaviors.
 - [docs/SCENARIOS.md](./docs/SCENARIOS.md) — Orthogonal 3-channel deployment matrix and copy-paste configuration recipes.
 - [docs/PROTOCOL.md](./docs/PROTOCOL.md) — Cryptographic formats, encrypted sync layout, and manual recovery without Fossils.
 - [docs/SECURITY.md](./docs/SECURITY.md) — Threat model, cryptographic boundaries, network hardening, and privacy trade-offs.
