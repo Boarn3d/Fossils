@@ -606,3 +606,114 @@ def test_cli_status_succeeds_on_gbk_and_cp1252_stdout_with_unicode_subject(
         assert c1[:8] in decoded
         if enc == "gbk":
             assert "中文记录" in decoded
+
+
+def test_pending_boundary_rejects_bad_root_symlinks_stray_files_and_oversized_meta(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """Layer 1 & 2A guard bad pending roots, stray files, symlinks, and oversized meta.json."""
+    import json
+    import shutil
+
+    from conftest import FakeOtsBackend
+
+    from fossils.config import Config
+    from fossils.git import VerificationError
+    from fossils.stamp import (
+        PendingSummary,
+        audit_pending_items,
+        list_pending_entries,
+        list_pending_ids,
+        stamp,
+    )
+
+    repo = Repo.open(tmp_git_repo)
+    pending_root = repo.common_dir / "fossils" / "pending"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    # 1. Mixed entries inside a valid pending root.
+    good_dir = pending_root / "req-good"
+    good_dir.mkdir(parents=True)
+    (good_dir / "meta.json").write_text(json.dumps({"digest_hex": "a" * 64}), encoding="utf-8")
+
+    oversized_dir = pending_root / "req-oversized"
+    oversized_dir.mkdir(parents=True)
+    (oversized_dir / "meta.json").write_text(
+        json.dumps({"digest_hex": "b" * 64, "pad": "x" * 4096}),
+        encoding="utf-8",
+    )
+
+    stray_file = pending_root / "stray-file"
+    stray_file.write_bytes(b"not a directory\n")
+
+    ext_meta = outside / "bad_type_meta.json"
+    ext_meta.write_text(json.dumps({"digest_hex": 12345}), encoding="utf-8")
+    ext_req = outside / "ext_req"
+    ext_req.mkdir()
+    (ext_req / "meta.json").write_text(
+        json.dumps({"digest_hex": "cafebabe" * 8}),
+        encoding="utf-8",
+    )
+
+    file_link_dir = pending_root / "req-file-link"
+    file_link_dir.mkdir(parents=True)
+    symlinks_created = True
+    try:
+        (file_link_dir / "meta.json").symlink_to(ext_meta)
+        (pending_root / "req-dir-link").symlink_to(ext_req, target_is_directory=True)
+    except OSError:
+        symlinks_created = False
+        file_link_dir.rmdir()
+
+    listed_ids = set(list_pending_ids(repo))
+    assert "req-good" in listed_ids
+    assert "req-oversized" in listed_ids
+    assert "stray-file" not in listed_ids
+    assert "req-dir-link" not in listed_ids
+
+    entries = {e.request_id: e for e in list_pending_entries(repo)}
+    assert entries["req-good"] == PendingSummary(
+        request_id="req-good", digest_hex="a" * 64, commit_oid=None, unreadable=False
+    )
+    assert entries["req-oversized"].unreadable is True
+    assert "stray-file" not in entries
+    if symlinks_created:
+        assert entries["req-file-link"].unreadable is True
+        assert entries["req-dir-link"].unreadable is True
+
+    _, audit_errors = audit_pending_items(repo)
+    err_map = dict(audit_errors)
+    assert "exceeds maximum allowed" in err_map["req-oversized"]
+    assert "stray-file" not in err_map
+    if symlinks_created:
+        assert "symlink" in err_map["req-file-link"]
+        assert "invalid meta.json field" not in err_map["req-file-link"]
+        assert "not a regular directory" in err_map["req-dir-link"]
+
+    # 2. Regular file as `.git/fossils/pending` root fails closed on audit/stamp, safe on status.
+    shutil.rmtree(pending_root)
+    pending_root.write_bytes(b"not a dir\n")
+    assert list_pending_ids(repo) == ()
+    assert list_pending_entries(repo) == ()
+    with pytest.raises(VerificationError, match="not a directory"):
+        audit_pending_items(repo)
+    with pytest.raises(VerificationError, match="not a directory"):
+        stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=FakeOtsBackend())
+
+    # 3. Symlink as `.git/fossils/pending` root fails closed on audit/stamp, safe on status.
+    pending_root.unlink()
+    try:
+        pending_root.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        return
+    assert list_pending_ids(repo) == ()
+    assert list_pending_entries(repo) == ()
+    status_report = collect_status(tmp_git_repo)
+    assert status_report.pending_items == ()
+    assert "cafebabe" not in format_status(status_report)
+    with pytest.raises(VerificationError, match="symlink"):
+        audit_pending_items(repo)
+    with pytest.raises(VerificationError, match="symlink"):
+        stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=FakeOtsBackend())

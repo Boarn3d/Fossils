@@ -427,10 +427,11 @@ def test_cli_stamp_update_rejects_oversized_ots_upgrade_from_shim(
         (
             "import hashlib, pathlib, sys\n"
             "HDR = b'\\x00OpenTimestamps\\x00\\x00Proof\\x00\\xbf\\x89\\xe2\\xe8\\x84\\xe8\\x92\\x94\\x01\\x08'\n"
+            "PENDING_ATT = b'\\x00\\x83\\xdf\\xe3\\r.\\xf9\\x0c\\x8e\\x14\\x13https://cal.example'\n"
             "cmd, path = sys.argv[1], pathlib.Path(sys.argv[2])\n"
             "if cmd == 'stamp':\n"
             "    root = hashlib.sha256(path.read_bytes()).digest()\n"
-            "    path.with_name(path.name + '.ots').write_bytes(HDR + root + b'\\x00' * 16)\n"
+            "    path.with_name(path.name + '.ots').write_bytes(HDR + root + PENDING_ATT)\n"
             "elif cmd == 'upgrade':\n"
             "    prefix = path.read_bytes()[:65]\n"
             "    path.write_bytes(prefix + b'\\x00' * (1024 * 1024 + 1 - len(prefix)))\n"
@@ -1361,3 +1362,93 @@ def test_mixed_lf_crlf_binary_without_gitattributes_under_autocrlf_sync_and_expo
     export_proof(repo_a, cfg_a, version=c2[:8], dest=v2_out, ots_backend=backend)
     assert (v2_out / "work" / "lf.txt").read_bytes() == b"alpha\r\nbeta\r\n"
     assert verify_proof_dir(v2_out / "proof", work_dir=v2_out / "work", ots_backend=backend).work_verified
+
+
+def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tampered author.pub, untrusted key, and mismatched meta.json fields fail closed before upgrade."""
+    import json
+
+    from fossils.git import rmtree_force
+    from fossils.stamp import audit_pending_items
+
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    (tmp_git_repo / "doc.md").write_bytes(b"v1\n")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "v1")
+    v1_oid = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    (tmp_git_repo / "doc.md").write_bytes(b"v2\n")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "v2")
+    v2_oid = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=880000, confirmed=False)
+
+    req1 = stamp(repo, cfg, target=v1_oid, ots_backend=backend).created_request_id
+    assert req1 is not None
+    req1_dir = repo.common_dir / "fossils" / "pending" / req1
+    orig_pub = (req1_dir / "author.pub").read_bytes()
+    orig_meta = (req1_dir / "meta.json").read_text(encoding="utf-8")
+
+    upgrade_calls: list[bytes] = []
+    orig_upgrade = backend.upgrade
+
+    def _counting_upgrade(ots_bytes: bytes) -> bytes:
+        upgrade_calls.append(ots_bytes)
+        return orig_upgrade(ots_bytes)
+
+    monkeypatch.setattr(backend, "upgrade", _counting_upgrade)
+
+    # 1. Tampered author.pub fails closed before upgrade and is not reused in pending_keys.
+    (req1_dir / "author.pub").write_bytes(orig_pub.rstrip(b"\n") + b" tampered@host\n")
+    rep_pub = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert upgrade_calls == []
+    assert rep_pub.strict_update_exit_code() == VerificationError.exit_code
+    assert rep_pub.upgrade_errors[0].request_id == req1
+
+    rep_retry = stamp(repo, cfg, target=v1_oid, ots_backend=backend)
+    assert rep_retry.reused_pending_id is None
+    assert rep_retry.created_request_id is not None
+    rmtree_force(repo.common_dir / "fossils" / "pending" / rep_retry.created_request_id)
+    (req1_dir / "author.pub").write_bytes(orig_pub)
+    upgrade_calls.clear()
+
+    # 2. Untrusted signer fails closed before upgrade.
+    untrusted_cfg = Config(signing_key=None, trusted_fingerprints=("SHA256:other-key",))
+    rep_untrusted = stamp(repo, untrusted_cfg, update_only=True, ots_backend=backend)
+    assert upgrade_calls == []
+    assert rep_untrusted.strict_update_exit_code() == VerificationError.exit_code
+    assert "untrusted" in rep_untrusted.upgrade_errors[0].message
+
+    # 3. Mismatched meta.json request_id (e.g., renamed directory) fails closed in audit & upgrade.
+    bad_req_meta = json.loads(orig_meta)
+    bad_req_meta["request_id"] = "renamed-other-id"
+    (req1_dir / "meta.json").write_text(json.dumps(bad_req_meta), encoding="utf-8")
+    _, audit_errs = audit_pending_items(repo)
+    assert dict(audit_errs)[req1].startswith("meta.json request_id")
+    rep_req_id = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert upgrade_calls == []
+    assert rep_req_id.strict_update_exit_code() == VerificationError.exit_code
+
+    # 4. Mismatched meta.json digest_hex fails closed before upgrade, while healthy item admits.
+    bad_digest_meta = json.loads(orig_meta)
+    bad_digest_meta["digest_hex"] = "0" * 64
+    (req1_dir / "meta.json").write_text(json.dumps(bad_digest_meta), encoding="utf-8")
+
+    req2 = stamp(repo, cfg, target=v2_oid, ots_backend=backend).created_request_id
+    assert req2 is not None
+    backend.confirmed = True
+    upgrade_calls.clear()
+    rep_mixed = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert len(upgrade_calls) == 1
+    assert len(rep_mixed.admitted) == 1
+    assert rep_mixed.admitted[0][2] == 880000
+    assert rep_mixed.pending_remaining == (req1,)
+    assert [err.request_id for err in rep_mixed.upgrade_errors] == [req1]
+    assert rep_mixed.strict_update_exit_code() == VerificationError.exit_code
