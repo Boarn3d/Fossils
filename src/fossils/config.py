@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from fossils.git import ConfigError, Repo, WorkRepo
+from fossils.git import ConfigError, Repo, WorkRepo, redact_url
 
 DEFAULT_PUBLIC_SOURCES: tuple[str, ...] = (
     "mempool.space",
@@ -55,6 +55,8 @@ _SCHEMA: dict[str, tuple[tuple[str, str, str], ...]] = {
 _SECTION_KEYS: dict[str, frozenset[str]] = {
     sec: frozenset(key for _, key, _ in fields) for sec, fields in _SCHEMA.items()
 }
+
+_REDACTED_URL_ATTRS: frozenset[str] = frozenset({"remote", "publish_remote", "bitcoin_rpc_url"})
 
 
 def _toml_str(val: str) -> str:
@@ -235,6 +237,26 @@ class Config:
         except (OSError, UnicodeDecodeError) as exc:
             raise ConfigError(f"cannot read config {cfg_path}: {exc}") from exc
         return cls.from_toml(repo, raw_text, source=str(cfg_path))
+
+
+def format_config(cfg_path: Path, cfg: Config) -> str:
+    """Format a validated `Config` for display, derived directly from `_SCHEMA`."""
+    width = max(len(key) for fields in _SCHEMA.values() for _, key, _ in fields)
+    lines = [f"Config: {cfg_path}"]
+    for section, fields in _SCHEMA.items():
+        lines.append(f"[{section}]")
+        for attr, key, _kind in fields:
+            val = getattr(cfg, attr)
+            if val is None:
+                rendered = "(not set)"
+            elif isinstance(val, tuple):
+                rendered = ", ".join(val) if val else "(none)"
+            elif attr in _REDACTED_URL_ATTRS:
+                rendered = redact_url(str(val))
+            else:
+                rendered = str(val)
+            lines.append(f"  {key:<{width}} = {rendered}")
+    return "\n".join(lines)
 
 
 # -- Standalone comment decorator for user-edited initial config files --
