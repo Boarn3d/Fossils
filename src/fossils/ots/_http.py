@@ -71,7 +71,10 @@ def parse_and_validate_url(
             f"invalid character in URL (printable ASCII without whitespace/backslash required): "
             f"{sanitize_remote_text(url)!r}"
         )
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise error_cls(f"invalid URL {sanitize_remote_text(url)!r}: {exc}") from exc
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise error_cls(f"unsupported URL scheme or host: {sanitize_remote_text(url)!r}")
     try:
