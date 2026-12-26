@@ -20,6 +20,7 @@ from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, digest_hex, format_me
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF
 from fossils.search import format_search_report, search_repo, write_search_csv
+from fossils.signing import derive_public_key, public_key_fingerprint
 from fossils.stamp import stamp
 
 
@@ -336,3 +337,71 @@ def test_search_rejects_symlinked_intermediate_proofs_dir_and_malformed_digests(
     repo.update_refs_atomic([(RECORDS_REF, rec_commit, old_rec)])
     with pytest.raises(ConfigError):
         search_repo(repo, "deadbeef")
+
+
+def test_search_single_digest_ignores_unrelated_corrupt_record_and_worktree_pending_source(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Single-digest search tolerates unrelated corrupt records and formats worktree pending paths."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
+    c1 = commit_file(tmp_git_repo, "doc.md", b"v1\n", "confirmed commit")
+    c2 = commit_file(tmp_git_repo, "doc.md", b"v2\n", "pending commit")
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    expected_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+
+    backend = FakeOtsBackend(block_height=940001, confirmed=True)
+    stamp(repo, cfg, target=c1, ots_backend=backend)
+    stamp(repo, cfg, update_only=True, ots_backend=backend)
+    pending_rep = stamp(repo, cfg, target=c2, ots_backend=FakeOtsBackend(confirmed=False))
+    assert pending_rep.created_request_id is not None
+
+    # Inject an unrelated malformed digest directory into refs/fossils/records:proofs/merkle-v1/.
+    old_rec = repo.resolve_ref(RECORDS_REF)
+    assert old_rec is not None
+    scheme_oid = repo.resolve_ref(f"{old_rec}:proofs/{DIGEST_SCHEME}")
+    assert scheme_oid is not None
+    bad_leaf = repo.mktree([TreeEntry("100644", "blob", repo.hash_object_write(b"x"), b"author.pub")])
+    bad_dir = repo.mktree([TreeEntry("040000", "tree", bad_leaf, ("e" * 64).encode("ascii"))])
+    corrupt_scheme = repo.mktree(
+        [*repo.ls_tree(scheme_oid), TreeEntry("040000", "tree", bad_dir, ("f" * 64).encode("ascii"))]
+    )
+    corrupt_proofs = repo.mktree([TreeEntry("040000", "tree", corrupt_scheme, b"merkle-v1")])
+    snaps_oid = repo.resolve_ref(f"{old_rec}:snapshots")
+    assert snaps_oid is not None
+    corrupt_root = repo.mktree(
+        [
+            TreeEntry("040000", "tree", corrupt_proofs, b"proofs"),
+            TreeEntry("040000", "tree", snaps_oid, b"snapshots"),
+        ]
+    )
+    corrupt_commit = repo.commit_tree(corrupt_root, [old_rec], "add unrelated corrupt digest")
+    repo.update_refs_atomic([(RECORDS_REF, corrupt_commit, old_rec)])
+
+    # 1. Single-digest confirmed search still succeeds despite unrelated corrupt digest.
+    r_confirmed = search_repo(repo, c1[:8])
+    assert len(r_confirmed.entries[0].proofs) == 1
+    assert r_confirmed.entries[0].proofs[0].status == "confirmed"
+    assert r_confirmed.entries[0].proofs[0].bitcoin_block == 940001
+    assert r_confirmed.entries[0].proofs[0].signer_fingerprint == expected_fp
+
+    # 2. Standard repo pending search formats `.git/fossils/pending/<id>` and reports signer fp.
+    r_main_pending = search_repo(repo, c2[:8])
+    p_main = r_main_pending.entries[0].proofs[0]
+    assert p_main.status == "pending"
+    assert p_main.signer_fingerprint == expected_fp
+    assert p_main.source == f".git/fossils/pending/{pending_rep.created_request_id}"
+
+    # 3. Linked Git worktree pending search reports signer fp and accurate common_dir path.
+    wt_dir = tmp_path / "linked_wt"
+    git(tmp_git_repo, "worktree", "add", "--detach", str(wt_dir), c2)
+    wt_repo = Repo.open(wt_dir)
+    r_wt_pending = search_repo(wt_repo, c2[:8])
+    p_wt = r_wt_pending.entries[0].proofs[0]
+    assert p_wt.status == "pending"
+    assert p_wt.signer_fingerprint == expected_fp
+    assert Path(p_wt.source) == wt_repo.common_dir / "fossils" / "pending" / pending_rep.created_request_id
+    assert not p_wt.source.startswith(".git/")
+

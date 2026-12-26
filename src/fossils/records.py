@@ -70,6 +70,7 @@ _PROOFS_DIGEST_DIR_PREFIX = b"proofs/" + _SCHEME_BYTES + b"/"
 _PROOF_FILENAMES_BYTES = frozenset(name.encode("ascii") for name in PROOF_FILENAMES)
 _PROOF_MAX_SIZES_BYTES = {k.encode("ascii"): v for k, v in PROOF_MAX_SIZES.items()}
 _CANONICAL_MODES = frozenset({"100644"})
+_SUBJECT_MAX_CHARS = 60
 
 
 @dataclass(frozen=True)
@@ -308,6 +309,26 @@ def align_digests_to_commits(
                 matched[m_hex].sort(key=lambda c: order[c.oid])
 
     return {m_hex: tuple(cs) for m_hex, cs in matched.items()}
+
+
+def _truncate_subject(subject: str, limit: int = _SUBJECT_MAX_CHARS) -> str:
+    if len(subject) <= limit:
+        return subject
+    return subject[: limit - 3].rstrip() + "..."
+
+
+def format_aligned_commit(
+    short_id: str,
+    commit: CommitSummary,
+    *,
+    subject_limit: int = _SUBJECT_MAX_CHARS,
+) -> str:
+    """Format a Style-C aligned line: `<8hex>  [<8commit>] (tag)  <subject>`."""
+    head = f"{short_id}  [{commit.oid[:8]}]"
+    if commit.tags:
+        head += f" ({', '.join(commit.tags)})"
+    subj = _truncate_subject(commit.subject, subject_limit) if commit.subject else ""
+    return f"{head}  {subj}" if subj else head
 
 
 def _normalize_snapshot_entry(entry: TreeEntry) -> TreeEntry:
@@ -631,6 +652,39 @@ def _read_proof_materials_batch(
     }
 
 
+def _scan_digest_proofs_tree(
+    repo: Repo,
+    m_tree_oid: str,
+    m_hex: str,
+) -> tuple[dict[str, str], dict[str, dict[bytes, str]]]:
+    """Scan and validate `proofs/<scheme>/<M>/` in one `git ls-tree -r -t -z` call."""
+    try:
+        entries = repo.ls_tree_recursive_with_trees(m_tree_oid)
+    except FossilsError as exc:
+        raise VerificationError(
+            f"expected directory under proofs/{DIGEST_SCHEME}/{m_hex}/: {exc}"
+        ) from exc
+    pid_trees: dict[str, str] = {}
+    blob_oids: dict[str, dict[bytes, str]] = {}
+    for entry in entries:
+        _collect_proof_dir_entry(entry, entry.path.split(b"/"), m_hex, pid_trees, blob_oids)
+    _require_complete_m_proofs(m_hex, pid_trees, blob_oids)
+    return pid_trees, blob_oids
+
+
+def read_digest_proofs(repo: Repo, m_hex: str) -> dict[str, ProofMaterials]:
+    """Read all 4-file proof materials for one digest under `refs/fossils/records` in one batch."""
+    if not _HEX64_RE.fullmatch(m_hex):
+        raise VerificationError(
+            f"invalid 64-hex directory name under proofs/{DIGEST_SCHEME}/: {m_hex!r}"
+        )
+    m_tree_oid = repo.resolve_ref(f"{RECORDS_REF}:proofs/{DIGEST_SCHEME}/{m_hex}")
+    if m_tree_oid is None:
+        return {}
+    pid_trees, blob_oids = _scan_digest_proofs_tree(repo, m_tree_oid, m_hex)
+    return _read_proof_materials_batch(repo, blob_oids, sorted(pid_trees))
+
+
 def read_proofs_subtree_batch(
     repo: Repo,
     proofs_tree_oid: str,
@@ -748,11 +802,7 @@ def select_earliest_proof(
     signer_fp: str | None = None,
 ) -> tuple[str, ProofMaterials, int]:
     """Scan and verify all proofs under `proofs/merkle-v1/<M>/` in 2 Git calls and return the earliest."""
-    pid_trees: dict[str, str] = {}
-    blob_oids: dict[str, dict[bytes, str]] = {}
-    for entry in repo.ls_tree_recursive_with_trees(m_tree_oid):
-        _collect_proof_dir_entry(entry, entry.path.split(b"/"), m_hex, pid_trees, blob_oids)
-    _require_complete_m_proofs(m_hex, pid_trees, blob_oids)
+    pid_trees, blob_oids = _scan_digest_proofs_tree(repo, m_tree_oid, m_hex)
 
     sorted_pids = sorted(pid_trees)
     materials_by_pid = _read_proof_materials_batch(repo, blob_oids, sorted_pids)

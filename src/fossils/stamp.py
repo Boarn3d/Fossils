@@ -34,10 +34,12 @@ from fossils.ots import (
     validate_ots_receipt_prefix,
 )
 from fossils.records import (
+    PROOF_MAX_SIZES,
     RECORDS_REF,
     ProofMaterials,
     collect_tree_fingerprints,
     commit_admitted_proof,
+    read_bounded_regular_file,
     read_proof_dir,
     validate_digest_merkle_v1,
     verify_proof_materials,
@@ -76,10 +78,31 @@ class PendingSummary:
     digest_hex: str | None
     commit_oid: str | None
     unreadable: bool = False
+    signer_fingerprint: str | None = None
 
 
 def _pending_root(repo: Repo) -> Path:
     return repo.common_dir / "fossils" / "pending"
+
+
+def format_pending_source(repo: Repo, request_id: str) -> str:
+    """Format a display path for a local pending directory (worktree-safe)."""
+    path = _pending_root(repo) / request_id
+    try:
+        return path.relative_to(repo.toplevel).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _read_pending_signer_fingerprint(req_dir: Path) -> str | None:
+    pub_path = req_dir / "author.pub"
+    if not pub_path.is_file() or pub_path.is_symlink():
+        return None
+    with contextlib.suppress(FossilsError, OSError):
+        return public_key_fingerprint(
+            read_bounded_regular_file(pub_path, PROOF_MAX_SIZES["author.pub"])
+        )
+    return None
 
 
 def _iter_pending_dirs(repo: Repo) -> list[Path]:
@@ -119,6 +142,7 @@ def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
                     commit_oid=ref_commit
                     or (raw_commit if isinstance(raw_commit, str) and raw_commit else None),
                     unreadable=False,
+                    signer_fingerprint=_read_pending_signer_fingerprint(req_dir),
                 )
             )
         except (OSError, UnicodeDecodeError, ValueError):

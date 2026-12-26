@@ -44,6 +44,7 @@ from fossils.records import (
     normalize_snapshot_tree,
     parse_version_selector,
     prepare_pulled_records,
+    read_digest_proofs,
     read_proofs_subtree_batch,
     select_earliest_proof,
     validate_digest_merkle_v1,
@@ -884,6 +885,33 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     assert set(subset) == {(h1, pid1b), (h2, pid2)}
     with pytest.raises(VerificationError, match="missing"):
         read_proofs_subtree_batch(repo, proofs_tree, only_keys=frozenset({(h1, "0" * 64)}))
+
+    # Single-digest read_digest_proofs ignores unrelated corrupt digests while full scans fail closed.
+    bad_leaf = repo.mktree([TreeEntry("100644", "blob", repo.hash_object_write(b"x"), b"author.pub")])
+    bad_m_hex = "f" * 64
+    bad_m_tree = repo.mktree([TreeEntry("040000", "tree", bad_leaf, ("e" * 64).encode("ascii"))])
+    scheme_entries = repo.ls_tree(repo.resolve_ref(f"{proofs_tree}:merkle-v1") or "")
+    corrupt_scheme = repo.mktree(
+        [*scheme_entries, TreeEntry("040000", "tree", bad_m_tree, bad_m_hex.encode("ascii"))]
+    )
+    corrupt_proofs_tree = repo.mktree([TreeEntry("040000", "tree", corrupt_scheme, b"merkle-v1")])
+    corrupt_rec = repo.commit_tree(
+        repo.mktree([TreeEntry("040000", "tree", corrupt_proofs_tree, b"proofs")]),
+        [],
+        "unrelated corrupt digest",
+    )
+    repo.update_refs_atomic([(RECORDS_REF, corrupt_rec, multi_oid)])
+    assert set(read_digest_proofs(repo, h1)) == {pid1a, pid1b}
+    assert read_digest_proofs(repo, "a" * 64) == {}
+    with pytest.raises(VerificationError):
+        read_digest_proofs(repo, bad_m_hex)
+    with pytest.raises(VerificationError):
+        read_proofs_subtree_batch(repo, corrupt_proofs_tree)
+    with pytest.raises(VerificationError):
+        read_proofs_subtree_batch(
+            repo, corrupt_proofs_tree, only_keys=frozenset({(h2, pid2)})
+        )
+    repo.update_refs_atomic([(RECORDS_REF, multi_oid, corrupt_rec)])
 
     # Mismatched digest directory key (proof for h1 placed under h2) fails validate_proofs.
     swapped_proofs = build_proofs_subtree(repo, {h2: {pid1a: rmap.proofs[h1][pid1a]}})
