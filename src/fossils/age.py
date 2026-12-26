@@ -19,7 +19,7 @@ from fossils.git import (
     VerificationError,
     iter_blob_chunks,
     non_interactive_popen_kwargs,
-    rmtree_force,
+    temp_dir,
 )
 
 _IO_CHUNK = 65536
@@ -250,57 +250,66 @@ def encrypt_stream_to_tree(
         while chunk := src_stream.read(_IO_CHUNK):
             dst.write(chunk)
 
-    tmp_single = dest_dir / f".tmp-{name}"
-    tmp_dir = dest_dir / f".tmp-{name}-parts"
-    chunked = False
-    part_num = 1
-    written_in_cur = 0
-    out_file: BinaryIO | None = None
+    with temp_dir(prefix=f".tmp-{name}-", dir=dest_dir) as stage_dir:
+        tmp_single = stage_dir / "output"
+        tmp_parts = stage_dir / "parts"
+        chunked = False
+        part_num = 1
+        written_in_cur = 0
+        out_file: BinaryIO | None = None
 
-    try:
-        with _run_age_pipeline(
-            cmd,
-            age_bin=age_bin,
-            feed=_feed_stream,
-            error_cls=FossilsError,
-            error_prefix="age encryption failed",
-        ) as stdout:
-            out_file = tmp_single.open("wb")
-            while chunk := stdout.read(_IO_CHUNK):
-                view = memoryview(chunk)
-                while view:
-                    space = chunk_size_bytes - written_in_cur
-                    if space == 0:
-                        out_file.close()
-                        if not chunked:
-                            tmp_dir.mkdir()
-                            tmp_single.replace(tmp_dir / "000001.part")
-                            chunked = True
-                        part_num += 1
-                        out_file = (tmp_dir / f"{part_num:06d}.part").open("wb")
-                        written_in_cur = 0
-                        space = chunk_size_bytes
+        try:
+            with _run_age_pipeline(
+                cmd,
+                age_bin=age_bin,
+                feed=_feed_stream,
+                error_cls=FossilsError,
+                error_prefix="age encryption failed",
+            ) as stdout:
+                out_file = tmp_single.open("wb")
+                while chunk := stdout.read(_IO_CHUNK):
+                    view = memoryview(chunk)
+                    while view:
+                        space = chunk_size_bytes - written_in_cur
+                        if space == 0:
+                            out_file.close()
+                            out_file = None
+                            if not chunked:
+                                tmp_parts.mkdir()
+                                tmp_single.replace(tmp_parts / "000001.part")
+                                chunked = True
+                            part_num += 1
+                            out_file = (tmp_parts / f"{part_num:06d}.part").open("wb")
+                            written_in_cur = 0
+                            space = chunk_size_bytes
 
-                    take = min(len(view), space)
-                    out_file.write(view[:take])
-                    written_in_cur += take
-                    view = view[take:]
+                        take = min(len(view), space)
+                        out_file.write(view[:take])
+                        written_in_cur += take
+                        view = view[take:]
+        finally:
+            if out_file is not None:
+                out_file.close()
 
-            out_file.close()
-            out_file = None
-
+        staged = tmp_parts if chunked else tmp_single
         target = dest_dir / name
-        if target.is_dir() and not target.is_symlink():
-            rmtree_force(target)
-        elif target.exists() or target.is_symlink():
-            target.unlink()
-        (tmp_dir if chunked else tmp_single).replace(target)
-    except BaseException:
-        if out_file is not None:
-            out_file.close()
-        tmp_single.unlink(missing_ok=True)
-        rmtree_force(tmp_dir, ignore_errors=True)
-        raise
+        target_exists = target.exists() or target.is_symlink()
+        target_is_dir = target.is_dir() and not target.is_symlink()
+        if not target_exists or (not chunked and not target_is_dir):
+            staged.replace(target)
+        else:
+            backup = stage_dir / "prev_target"
+            target.replace(backup)
+            try:
+                staged.replace(target)
+            except BaseException:
+                if (
+                    (backup.exists() or backup.is_symlink())
+                    and not (target.exists() or target.is_symlink())
+                ):
+                    with contextlib.suppress(OSError):
+                        backup.replace(target)
+                raise
 
 
 def decrypt_git_blobs_to_file(
