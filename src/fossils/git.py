@@ -502,6 +502,33 @@ class Repo:
         )
 
     @classmethod
+    def open_existing_bare(
+        cls,
+        path: Path,
+        *,
+        object_format: str | None = None,
+    ) -> Repo | None:
+        """Probe an existing bare repo at `path` non-destructively, or return None."""
+        if not (path / "HEAD").is_file():
+            return None
+        probe = _run_git(
+            ["rev-parse", "--is-bare-repository", "--show-object-format"],
+            cwd=path,
+            check=False,
+        )
+        lines = probe.stdout.splitlines()
+        if probe.returncode != 0 or len(lines) != 2 or lines[0].strip() != b"true":
+            return None
+        actual_fmt = lines[1].decode("ascii", errors="replace").strip()
+        if object_format is not None and actual_fmt != object_format:
+            return None
+        return cls(
+            toplevel=path,
+            common_dir=path,
+            _object_format=actual_fmt or None,
+        )
+
+    @classmethod
     def open_bare(
         cls,
         path: Path,
@@ -511,21 +538,10 @@ class Repo:
         rebuild: bool = False,
     ) -> Repo:
         """Open a valid bare repo at `path`, or initialize/rebuild an isolated one."""
-        if not rebuild and (path / "HEAD").is_file():
-            probe = _run_git(
-                ["rev-parse", "--is-bare-repository", "--show-object-format"],
-                cwd=path,
-                check=False,
-            )
-            lines = probe.stdout.splitlines()
-            if probe.returncode == 0 and len(lines) == 2 and lines[0].strip() == b"true":
-                actual_fmt = lines[1].decode("ascii", errors="replace").strip()
-                if object_format is None or actual_fmt == object_format:
-                    return cls(
-                        toplevel=path,
-                        common_dir=path,
-                        _object_format=actual_fmt or None,
-                    )
+        if not rebuild:
+            existing = cls.open_existing_bare(path, object_format=object_format)
+            if existing is not None:
+                return existing
 
         rmtree_force(path, ignore_errors=True)
         path.mkdir(parents=True, exist_ok=True)

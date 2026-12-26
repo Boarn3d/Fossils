@@ -262,12 +262,22 @@ class _SyncSession:
             ),
         )
 
-    def outer_repo(self, *, object_format: str | None = None) -> Repo:
-        """Open (or reuse within this locked session) the bare `outer_cache.git` repository."""
+    def _open_existing_outer(self, *, object_format: str | None = None) -> Repo | None:
+        """Probe existing `outer_cache.git` non-destructively (reusing cached handle if matching)."""
         if self._outer is not None and (
             object_format is None or self._outer.object_format() == object_format
         ):
             return self._outer
+        outer = Repo.open_existing_bare(self.cache_path, object_format=object_format)
+        if outer is not None:
+            self._outer = outer
+        return outer
+
+    def outer_repo(self, *, object_format: str | None = None) -> Repo:
+        """Open (or reuse within this locked session) the bare `outer_cache.git` repository."""
+        existing = self._open_existing_outer(object_format=object_format)
+        if existing is not None:
+            return existing
         self._outer = Repo.open_bare(
             self.cache_path,
             object_format=object_format,
@@ -281,9 +291,9 @@ class _SyncSession:
         object_format: str | None = None,
     ) -> tuple[str | None, str | None]:
         """Read `(synced_head, synced_work_branch)` from `outer_cache.git` in one ref listing."""
-        if not (self.cache_path / "HEAD").is_file():
+        outer = self._open_existing_outer(object_format=object_format)
+        if outer is None:
             return None, None
-        outer = self.outer_repo(object_format=object_format)
         synced_refs = outer.list_refs("refs/fossils/synced/")
         synced_head = synced_refs.get(SYNCED_HEAD_REF)
         wb_oid = synced_refs.get(SYNCED_WORK_BRANCH_REF)
@@ -299,17 +309,18 @@ class _SyncSession:
     def fetch_outer_head(self, remote_url: str, outer_head: str) -> Repo:
         """Fetch outer tip into bare cache repo, self-healing non-destructively on failure."""
         fmt = _oid_object_format(outer_head)
-        outer = self.outer_repo(object_format=fmt)
-        if _has_readable_outer_head(outer, outer_head):
-            return outer
-
-        outer_ref = f"refs/fossils/outer/{self.remote_branch}"
-        refspec = f"+refs/heads/{self.remote_branch}:{outer_ref}"
-        if outer.fetch_ref(remote_url, refspec, depth=1, check=False):
-            if outer.resolve_ref(outer_ref) != outer_head:
-                raise ConflictError("remote encrypted branch moved during fetch; retry sync")
+        outer = self._open_existing_outer(object_format=fmt)
+        if outer is not None:
             if _has_readable_outer_head(outer, outer_head):
                 return outer
+
+            outer_ref = f"refs/fossils/outer/{self.remote_branch}"
+            refspec = f"+refs/heads/{self.remote_branch}:{outer_ref}"
+            if outer.fetch_ref(remote_url, refspec, depth=1, check=False):
+                if outer.resolve_ref(outer_ref) != outer_head:
+                    raise ConflictError("remote encrypted branch moved during fetch; retry sync")
+                if _has_readable_outer_head(outer, outer_head):
+                    return outer
 
         with self.temp_stage(".tmp-cache-") as tmp_root:
             staged_path = tmp_root / "outer_cache.git"

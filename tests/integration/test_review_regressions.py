@@ -898,7 +898,7 @@ def test_sync_crash_recovery_preserves_cache_and_retries_cleanly(
     assert recov2.work_status == "synced"
     assert repo_a.resolve_ref(REMOTE_RECORDS_REF) == repo_a.resolve_ref(RECORDS_REF)
 
-    # 3. Network/fetch failure during fetch_outer_head must NOT wipe existing healthy outer_cache.git!
+    # 3. Network/fetch failure or format mismatch during probes/fetch_outer_head must NOT wipe outer_cache.git!
     with _SyncSession.open(repo_a, cfg_a, work_branch="main", remote_branch="main") as session:
         saved_synced_head, saved_work_branch = session.read_synced_state()
         assert saved_synced_head is not None
@@ -907,6 +907,24 @@ def test_sync_crash_recovery_preserves_cache_and_retries_cleanly(
         with pytest.raises(FossilsError):
             session.fetch_outer_head(str(tmp_path / "offline-missing-remote.git"), fake_unfetched_oid)
         assert session.read_synced_state() == (saved_synced_head, "main")
+
+        # Format-mismatched read probe and failed fetch must leave existing sha1 cache intact.
+        assert session.read_synced_state(object_format="sha256") == (None, None)
+        assert session.read_synced_state(object_format="sha1") == (saved_synced_head, "main")
+        with pytest.raises(FossilsError):
+            session.fetch_outer_head(str(tmp_path / "offline-missing-remote.git"), "e" * 64)
+        assert session.read_synced_state(object_format="sha1") == (saved_synced_head, "main")
+
+        # Once a valid sha256 replacement fetch succeeds, fetch_outer_head swaps atomically.
+        sha256_remote = Repo.open_bare(tmp_path / "remote-sha256.git", object_format="sha256")
+        blob_oid = sha256_remote.hash_object_write(b"ciphertext")
+        tree_oid = sha256_remote.mktree([TreeEntry("100644", "blob", blob_oid, b"base.age")])
+        sha256_head = sha256_remote.commit_tree(tree_oid, [], "sha256 outer")
+        sha256_remote.update_refs_atomic([("refs/heads/main", sha256_head, "")])
+
+        swapped = session.fetch_outer_head(str(sha256_remote.toplevel), sha256_head)
+        assert swapped.object_format() == "sha256"
+        assert swapped.resolve_commit(sha256_head) == sha256_head
 
 
 def test_git_lfs_pointers_rejected_fail_closed_by_merkle_stamp_and_epush(

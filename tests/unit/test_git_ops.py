@@ -342,6 +342,39 @@ def test_repo_factories_open_bare_and_temporary_lifecycle(
     assert temp_path is not None and not temp_path.exists()
 
 
+def test_open_existing_bare_is_non_destructive(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """Repo.open_existing_bare returns None without deleting files on miss, error, or format mismatch."""
+    missing = tmp_path / "does-not-exist.git"
+    assert Repo.open_existing_bare(missing) is None
+    assert not missing.exists()
+
+    assert Repo.open_existing_bare(tmp_git_repo) is None
+    assert (tmp_git_repo / ".git").is_dir()
+
+    corrupt = tmp_path / "corrupt.git"
+    corrupt.mkdir()
+    (corrupt / "HEAD").write_text("not a valid head\n", encoding="utf-8")
+    marker = corrupt / "keep.txt"
+    marker.write_text("intact", encoding="utf-8")
+    assert Repo.open_existing_bare(corrupt) is None
+    assert marker.read_text(encoding="utf-8") == "intact"
+
+    bare_dir = tmp_path / "sha1.git"
+    Repo.open_bare(bare_dir, object_format="sha1")
+    sentinel = bare_dir / "sentinel.txt"
+    sentinel.write_text("preserve", encoding="utf-8")
+    assert Repo.open_existing_bare(bare_dir, object_format="sha256") is None
+    assert sentinel.read_text(encoding="utf-8") == "preserve"
+
+    opened = Repo.open_existing_bare(bare_dir, object_format="sha1")
+    assert opened is not None
+    assert opened.object_format() == "sha1"
+    assert Repo.open_existing_bare(bare_dir) is not None
+
+
 def test_remote_url_rejects_option_injection(tmp_git_repo: Path) -> None:
     """Leading `-` URLs like `--upload-pack=false:x` must be rejected with ConfigError."""
     repo = Repo.open(tmp_git_repo)
