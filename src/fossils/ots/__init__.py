@@ -27,7 +27,6 @@ from fossils.ots.wire import (
     parse_ots_fragment,
     parse_ots_proof,
     serialize_ots_proof,
-    validate_ots_receipt_prefix,
 )
 
 RPC_PASSWORD_ENV_VAR = "FOSSILS_BITCOIN_RPC_PASSWORD"
@@ -110,5 +109,4 @@ __all__ = [
     "parse_ots_proof",
     "parse_raw_block_header",
     "serialize_ots_proof",
-    "validate_ots_receipt_prefix",
 ]

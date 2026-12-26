@@ -463,13 +463,6 @@ def validate_ots_header(ots_bytes: bytes) -> bytes:
     return ots_bytes[prefix_len : prefix_len + 32]
 
 
-def validate_ots_receipt_prefix(signed_bytes: bytes, ots_bytes: bytes) -> None:
-    """Validate OTS v1 SHA-256 header and root digest against `signed_bytes` (pure offline)."""
-    embedded_root = validate_ots_header(ots_bytes)
-    if embedded_root != hashlib.sha256(signed_bytes).digest():
-        raise VerificationError("OTS root digest does not match SHA-256 of signed bytes")
-
-
 def parse_ots_proof(
     ots_bytes: bytes,
     *,

@@ -22,7 +22,8 @@ from fossils.cli import main
 from fossils.config import Config
 from fossils.fsck import format_fsck, run_fsck
 from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError, rmtree_force
-from fossils.ots import BlockHeader, parse_ots_proof
+from fossils.ots import BlockHeader, parse_ots_proof, serialize_ots_proof
+from fossils.ots.wire import OTS_V1_SHA256_PREFIX, Timestamp, UnknownAttestation
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF, read_proofs_subtree_batch
 from fossils.stamp import stamp
@@ -453,3 +454,48 @@ def test_fsck_shares_ots_backend_cache_across_scopes(
     assert explicit_report.remote is not None and explicit_report.remote.proof_count == 2
     assert explicit_report.publish is not None and explicit_report.publish.proof_count == 2
     assert explicit_backend.verify_strict_calls == 6
+
+
+def test_fsck_catches_corrupted_pending_ots_body(
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """`fsck --local` parses full pending `.ots` trees and rejects body/attestation corruption."""
+    dev = _init_repo(tmp_path / "dev")
+    write_config(dev, signing_key=ssh_ed25519_key, work_branch="main")
+    c1 = _commit(dev, "note.md", b"pending body check\n", "c1")
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+
+    rep = stamp(repo, cfg, target=c1, ots_backend=FakeOtsBackend(confirmed=False))
+    assert rep.created_request_id is not None
+    ots_file = repo.common_dir / "fossils" / "pending" / rep.created_request_id / "signed.ots"
+    valid_ots = ots_file.read_bytes()
+    prefix_len = len(OTS_V1_SHA256_PREFIX) + 32
+    root_digest = valid_ots[len(OTS_V1_SHA256_PREFIX) : prefix_len]
+
+    # 1. Valid header + matching root digest, but truncated body.
+    ots_file.write_bytes(valid_ots[:prefix_len])
+    with pytest.raises(VerificationError, match="corrupted local pending request"):
+        run_fsck(repo, cfg, check_local=True, offline=True)
+
+    # 2. Valid pending tree with trailing garbage bytes.
+    ots_file.write_bytes(valid_ots + b"\x00")
+    with pytest.raises(VerificationError, match="corrupted local pending request"):
+        run_fsck(repo, cfg, check_local=True, offline=True)
+
+    # 3. Syntactically valid OTS tree containing only an UnknownAttestation (never upgradable).
+    unknown_only = serialize_ots_proof(
+        Timestamp(
+            msg=root_digest,
+            attestations=[UnknownAttestation(tag=b"\x01\x02\x03\x04\x05\x06\x07\x08", payload=b"x")],
+        )
+    )
+    ots_file.write_bytes(unknown_only)
+    with pytest.raises(VerificationError, match="no pending or Bitcoin attestations"):
+        run_fsck(repo, cfg, check_local=True, offline=True)
+
+    # Restoring the intact pending receipt makes fsck pass again.
+    ots_file.write_bytes(valid_ots)
+    report = run_fsck(repo, cfg, check_local=True, offline=True)
+    assert report.local is not None and report.local.pending_healthy == 1

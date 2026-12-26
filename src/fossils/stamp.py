@@ -31,7 +31,7 @@ from fossils.ots import (
     OtsBackend,
     PendingOtsError,
     build_ots_backend,
-    validate_ots_receipt_prefix,
+    parse_ots_proof,
 )
 from fossils.records import (
     PROOF_MAX_SIZES,
@@ -201,7 +201,12 @@ def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:
             if materials.author_pub != normalize_public_key(materials.author_pub):
                 raise VerificationError("author.pub must be strictly normalized without comments")
             verify_signature(materials.digest_merkle_v1, materials.author_pub, materials.work_sig)
-            validate_ots_receipt_prefix(materials.signed_bytes, materials.signed_ots)
+            ots_tree = parse_ots_proof(
+                materials.signed_ots,
+                expected_signed_sha256=hashlib.sha256(materials.signed_bytes).digest(),
+            )
+            if not ots_tree.iter_pending_nodes() and not ots_tree.bitcoin_attestations():
+                raise VerificationError("OTS proof contains no pending or Bitcoin attestations")
             pending_ref = f"{PENDING_REF_PREFIX}{req_id}"
             if (
                 pending_ref not in pending_refs
