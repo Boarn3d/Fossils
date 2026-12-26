@@ -103,6 +103,33 @@ class RemoteReplaySummary:
 
 
 @dataclass(frozen=True)
+class _ReplayPlan:
+    """Immutable plan of encrypted bundle entries to replay and their starting OIDs."""
+
+    entries: tuple[tuple[str, TreeEntry], ...]
+    initial_work_oid: str | None = None
+    initial_records_oid: str | None = None
+
+
+@dataclass(frozen=True)
+class _BundleFetch:
+    """Verified OIDs and optional base recipient digest fetched from one bundle."""
+
+    work_oid: str | None
+    records_oid: str | None
+    sealed_targets_digest: str | None
+
+
+@dataclass(frozen=True)
+class _ReplayResult:
+    """Verified commit OIDs and optional base recipient digest from bundle replay."""
+
+    work_oid: str
+    records_oid: str
+    sealed_targets_digest: str | None
+
+
+@dataclass(frozen=True)
 class _OuterCommit:
     """Deeply immutable, validated outer encrypted commit (`base.age` + ordered `delta/`)."""
 
@@ -1012,7 +1039,7 @@ def _select_replay_entries(
     work_branch: str,
     cur_remote_work: str | None,
     cur_remote_records: str | None,
-) -> tuple[list[tuple[str, TreeEntry]], str | None, str | None]:
+) -> _ReplayPlan:
     """Choose incremental tail-delta replay when base/branch/prefix match, else full replay."""
     if (
         synced_oid is not None
@@ -1029,16 +1056,20 @@ def _select_replay_entries(
                 and n_old <= len(new_outer.deltas)
                 and new_outer.deltas[:n_old] == old_outer.deltas
             ):
-                tail = [
+                tail = tuple(
                     (f"delta/{e.path.decode('ascii')}", e) for e in new_outer.deltas[n_old:]
-                ]
-                return tail, cur_remote_work, cur_remote_records
+                )
+                return _ReplayPlan(
+                    entries=tail,
+                    initial_work_oid=cur_remote_work,
+                    initial_records_oid=cur_remote_records,
+                )
 
-    full_entries = [
+    full_entries = (
         ("base.age", new_outer.base),
         *((f"delta/{e.path.decode('ascii')}", e) for e in new_outer.deltas),
-    ]
-    return full_entries, None, None
+    )
+    return _ReplayPlan(entries=full_entries)
 
 
 def _apply_pulled_strict(
@@ -1137,7 +1168,7 @@ def epull(
         else:
             outer_repo = session.fetch_outer_head(remote_url, outer_head)
             new_outer = _OuterCommit.load(outer_repo, outer_head)
-            replay_entries, tmp_work, tmp_records = _select_replay_entries(
+            replay_plan = _select_replay_entries(
                 outer_repo,
                 new_outer,
                 synced_oid=synced_oid,
@@ -1149,22 +1180,21 @@ def epull(
 
             with session.temp_stage(".tmp-epull-") as tmp_root:
                 session.mark_tmp_refs_touched()
-                tmp_work, tmp_records, sealed_targets_digest = _replay_encrypted_bundles(
+                replayed = _replay_encrypted_bundles(
                     outer_repo,
                     repo,
-                    replay_entries,
+                    replay_plan,
                     tmp_root=tmp_root,
                     work_ref=session.work_ref,
                     stage_prefix=_TMP_REF_PREFIX,
                     identity_paths=session.identity_paths,
                     age_bin=config.age_bin,
-                    initial_work_oid=tmp_work,
-                    initial_records_oid=tmp_records,
                 )
+                sealed_targets_digest = replayed.sealed_targets_digest
 
                 atomic_updates: list[tuple[str, str | None, str | None]] = [
-                    (REMOTE_WORK_REF, tmp_work, cur_remote_work),
-                    (REMOTE_RECORDS_REF, tmp_records, cur_remote_records),
+                    (REMOTE_WORK_REF, replayed.work_oid, cur_remote_work),
+                    (REMOTE_RECORDS_REF, replayed.records_oid, cur_remote_records),
                 ]
                 # Initialize durable recipient baseline on a fresh device pull, or advance it
                 # when the remote switched to a brand-new `base.age`, using the authoritative
@@ -1194,8 +1224,8 @@ def epull(
                 repo.update_refs_atomic(atomic_updates)
 
             session.record_synced(outer_repo, outer_head)
-            cur_remote_work = tmp_work
-            cur_remote_records = tmp_records
+            cur_remote_work = replayed.work_oid
+            cur_remote_records = replayed.records_oid
 
         assert cur_remote_work is not None and cur_remote_records is not None
         if strict:
@@ -1249,86 +1279,120 @@ def epull(
         )
 
 
+def _fetch_verified_bundle(
+    target_repo: Repo,
+    bundle_path: Path,
+    label: str,
+    *,
+    work_ref: str,
+    stage_prefix: str,
+) -> _BundleFetch:
+    """Verify, allowlist-check, and fetch a single plaintext Git bundle into staging refs."""
+    stage_work_ref = f"{stage_prefix}/work"
+    stage_records_ref = f"{stage_prefix}/records"
+    stage_recipients_ref = f"{stage_prefix}/recipients"
+
+    target_repo.bundle_verify(bundle_path)
+    heads = target_repo.bundle_list_heads(bundle_path)
+    if not heads:
+        raise VerificationError(f"empty bundle head list in {label}")
+
+    is_base = label == "base.age"
+    allowed_refs = (
+        {work_ref, RECORDS_REF, BUNDLE_RECIPIENTS_REF}
+        if is_base
+        else {work_ref, RECORDS_REF}
+    )
+    seen_refs: set[str] = set()
+    refspecs: list[str] = []
+    work_oid: str | None = None
+    records_oid: str | None = None
+    sealed_rec_oid: str | None = None
+    for oid, refname in heads:
+        if refname not in allowed_refs or refname in seen_refs:
+            raise VerificationError(
+                f"unexpected or duplicate ref in bundle {label}: {refname!r}"
+            )
+        seen_refs.add(refname)
+        if refname == work_ref:
+            refspecs.append(f"+{work_ref}:{stage_work_ref}")
+            work_oid = oid
+        elif refname == RECORDS_REF:
+            refspecs.append(f"+{RECORDS_REF}:{stage_records_ref}")
+            records_oid = oid
+        else:
+            refspecs.append(f"+{BUNDLE_RECIPIENTS_REF}:{stage_recipients_ref}")
+            sealed_rec_oid = oid
+    if is_base and seen_refs != allowed_refs:
+        missing = sorted(allowed_refs - seen_refs)
+        raise VerificationError(f"base.age bundle missing required ref(s): {missing!r}")
+    target_repo.bundle_fetch(bundle_path, refspecs)
+
+    sealed_targets_digest: str | None = None
+    if is_base:
+        assert sealed_rec_oid is not None
+        if target_repo.resolve_commit(stage_recipients_ref) != sealed_rec_oid:
+            raise VerificationError(
+                f"replayed {BUNDLE_RECIPIENTS_REF} OID is not a direct commit object"
+            )
+        sealed_targets_digest = _read_sealed_recipients_digest(
+            target_repo, sealed_rec_oid, label
+        )
+
+    return _BundleFetch(
+        work_oid=work_oid,
+        records_oid=records_oid,
+        sealed_targets_digest=sealed_targets_digest,
+    )
+
+
 def _replay_encrypted_bundles(
     outer_repo: Repo,
     target_repo: Repo,
-    entries: Sequence[tuple[str, TreeEntry | Path]],
+    plan: _ReplayPlan,
     *,
     tmp_root: Path,
     work_ref: str,
     stage_prefix: str,
     identity_paths: Sequence[str],
     age_bin: str,
-    initial_work_oid: str | None = None,
-    initial_records_oid: str | None = None,
-) -> tuple[str, str, str | None]:
+) -> _ReplayResult:
     """Decrypt, verify, allowlist-check, and fetch encrypted bundles into staging refs."""
     stage_work_ref = f"{stage_prefix}/work"
     stage_records_ref = f"{stage_prefix}/records"
-    stage_recipients_ref = f"{stage_prefix}/recipients"
-    work_oid = initial_work_oid
-    records_oid = initial_records_oid
+    work_oid = plan.initial_work_oid
+    records_oid = plan.initial_records_oid
     sealed_targets_digest: str | None = None
     updated_work = False
     updated_records = False
 
-    for idx, (label, source) in enumerate(entries):
-        if isinstance(source, Path):
-            bundle_path = source
-        else:
-            bundle_path = tmp_root / f"pkg-{idx}.bundle"
+    for idx, (label, entry) in enumerate(plan.entries):
+        bundle_path = tmp_root / f"pkg-{idx}.bundle"
+        try:
             decrypt_git_blobs_to_file(
                 outer_repo,
-                _entry_blob_oids(outer_repo, source, label),
+                _entry_blob_oids(outer_repo, entry, label),
                 bundle_path,
                 identities=identity_paths,
                 age_bin=age_bin,
             )
-        target_repo.bundle_verify(bundle_path)
-        heads = target_repo.bundle_list_heads(bundle_path)
-        if not heads:
-            raise VerificationError(f"empty bundle head list in {label}")
-
-        is_base = label == "base.age"
-        allowed_refs = (
-            {work_ref, RECORDS_REF, BUNDLE_RECIPIENTS_REF}
-            if is_base
-            else {work_ref, RECORDS_REF}
-        )
-        seen_refs: set[str] = set()
-        refspecs: list[str] = []
-        sealed_rec_oid: str | None = None
-        for oid, refname in heads:
-            if refname not in allowed_refs or refname in seen_refs:
-                raise VerificationError(
-                    f"unexpected or duplicate ref in bundle {label}: {refname!r}"
-                )
-            seen_refs.add(refname)
-            if refname == work_ref:
-                refspecs.append(f"+{work_ref}:{stage_work_ref}")
-                work_oid = oid
-                updated_work = True
-            elif refname == RECORDS_REF:
-                refspecs.append(f"+{RECORDS_REF}:{stage_records_ref}")
-                records_oid = oid
-                updated_records = True
-            else:
-                refspecs.append(f"+{BUNDLE_RECIPIENTS_REF}:{stage_recipients_ref}")
-                sealed_rec_oid = oid
-        if is_base and seen_refs != allowed_refs:
-            missing = sorted(allowed_refs - seen_refs)
-            raise VerificationError(f"base.age bundle missing required ref(s): {missing!r}")
-        target_repo.bundle_fetch(bundle_path, refspecs)
-        bundle_path.unlink(missing_ok=True)
-        if is_base:
-            assert sealed_rec_oid is not None
-            if target_repo.resolve_commit(stage_recipients_ref) != sealed_rec_oid:
-                raise VerificationError(
-                    f"replayed {BUNDLE_RECIPIENTS_REF} OID is not a direct commit object"
-                )
-            sealed_targets_digest = _read_sealed_recipients_digest(
-                target_repo, sealed_rec_oid, label
+            fetched = _fetch_verified_bundle(
+                target_repo,
+                bundle_path,
+                label,
+                work_ref=work_ref,
+                stage_prefix=stage_prefix,
             )
+        finally:
+            bundle_path.unlink(missing_ok=True)
+        if fetched.work_oid is not None:
+            work_oid = fetched.work_oid
+            updated_work = True
+        if fetched.records_oid is not None:
+            records_oid = fetched.records_oid
+            updated_records = True
+        if fetched.sealed_targets_digest is not None:
+            sealed_targets_digest = fetched.sealed_targets_digest
 
     if work_oid is None or records_oid is None:
         raise VerificationError("replayed bundles did not yield both work and records")
@@ -1339,7 +1403,11 @@ def _replay_encrypted_bundles(
         or target_repo.resolve_commit(records_rev) != records_oid
     ):
         raise VerificationError("replayed OIDs are not direct commit objects")
-    return work_oid, records_oid, sealed_targets_digest
+    return _ReplayResult(
+        work_oid=work_oid,
+        records_oid=records_oid,
+        sealed_targets_digest=sealed_targets_digest,
+    )
 
 
 def _detect_bundle_object_format(bundle_path: Path) -> str:
@@ -1394,7 +1462,7 @@ def open_replayed_remote(
         )
         outer_commit = _OuterCommit.load(outer_repo, outer_head)
 
-        base_bundle = tmp_root / "pkg-0.bundle"
+        base_bundle = tmp_root / "base.bundle"
         decrypt_git_blobs_to_file(
             outer_repo,
             _entry_blob_oids(outer_repo, outer_commit.base, "base.age"),
@@ -1405,14 +1473,28 @@ def open_replayed_remote(
         inner_fmt = _detect_bundle_object_format(base_bundle)
 
         with Repo.temporary(object_format=inner_fmt) as restored_repo:
-            replay_entries: list[tuple[str, TreeEntry | Path]] = [
-                ("base.age", base_bundle),
-                *((f"delta/{e.path.decode('ascii')}", e) for e in outer_commit.deltas),
-            ]
-            work_oid, records_oid, _sealed_digest = _replay_encrypted_bundles(
+            try:
+                base_fetch = _fetch_verified_bundle(
+                    restored_repo,
+                    base_bundle,
+                    "base.age",
+                    work_ref=work_ref,
+                    stage_prefix="refs/fossils/drill",
+                )
+            finally:
+                base_bundle.unlink(missing_ok=True)
+
+            replay_plan = _ReplayPlan(
+                entries=tuple(
+                    (f"delta/{e.path.decode('ascii')}", e) for e in outer_commit.deltas
+                ),
+                initial_work_oid=base_fetch.work_oid,
+                initial_records_oid=base_fetch.records_oid,
+            )
+            replayed = _replay_encrypted_bundles(
                 outer_repo,
                 restored_repo,
-                replay_entries,
+                replay_plan,
                 tmp_root=tmp_root,
                 work_ref=work_ref,
                 stage_prefix="refs/fossils/drill",
@@ -1421,7 +1503,7 @@ def open_replayed_remote(
             )
 
             restored_repo.fsck_full()
-            reject_git_lfs_pointers(restored_repo, [work_oid])
+            reject_git_lfs_pointers(restored_repo, [replayed.work_oid])
 
             yield (
                 restored_repo,
@@ -1431,8 +1513,8 @@ def open_replayed_remote(
                     outer_commit=outer_commit.commit_oid,
                     delta_count=len(outer_commit.deltas),
                     inner_object_format=inner_fmt,
-                    work_oid=work_oid,
-                    records_oid=records_oid,
-                    work_commit_date=restored_repo.commit_committer_iso(work_oid),
+                    work_oid=replayed.work_oid,
+                    records_oid=replayed.records_oid,
+                    work_commit_date=restored_repo.commit_committer_iso(replayed.work_oid),
                 ),
             )

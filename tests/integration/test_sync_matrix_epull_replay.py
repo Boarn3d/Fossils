@@ -16,7 +16,7 @@ from conftest import (
     write_config,
 )
 
-from fossils.age import encrypt_stream_to_tree
+from fossils.age import decrypt_git_blobs_to_file, encrypt_stream_to_tree
 from fossils.config import Config
 from fossils.git import (
     ConfigError,
@@ -31,9 +31,11 @@ from fossils.sync import (
     REMOTE_RECIPIENTS_REF,
     REMOTE_RECORDS_REF,
     REMOTE_WORK_REF,
+    _fetch_verified_bundle,
     _read_recipient_baseline,
     epull,
     epush,
+    open_replayed_remote,
 )
 
 
@@ -532,3 +534,58 @@ def test_d17_d18_partial_deltas_and_explicit_remote_override(
     assert (dev_b / "doc.md").read_bytes() == b"v2\n"
     assert repo_b.resolve_ref(REMOTE_WORK_REF) == c2
     assert repo_b.resolve_ref(REMOTE_RECORDS_REF) is not None
+
+
+def test_fetch_verified_bundle_preserves_caller_owned_file_and_zero_delta_replay(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    _, identity = age_keypair
+    dev = init_repo(tmp_path / "dev")
+    write_config(
+        dev,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    c1 = commit_file(dev, "doc.md", b"v1\n", "v1")
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+    push_res = epush(repo, cfg)
+    assert push_res.outer_commit is not None
+
+    outer = Repo.open_bare(bare_git_repo)
+    base_blob_oid = git(bare_git_repo, "rev-parse", f"{push_res.outer_commit}:base.age")
+    caller_bundle = tmp_path / "caller-owned.bundle"
+    decrypt_git_blobs_to_file(
+        outer,
+        [base_blob_oid],
+        caller_bundle,
+        identities=[str(identity)],
+    )
+    assert caller_bundle.is_file()
+
+    target = Repo.open(init_repo(tmp_path / "target"))
+    fetched = _fetch_verified_bundle(
+        target,
+        caller_bundle,
+        "base.age",
+        work_ref="refs/heads/main",
+        stage_prefix="refs/fossils/tmp",
+    )
+    assert caller_bundle.is_file()
+    assert fetched.work_oid == c1
+    assert fetched.records_oid == push_res.records_oid
+    assert fetched.sealed_targets_digest is not None
+    assert target.resolve_commit("refs/fossils/tmp/work") == c1
+    assert target.resolve_commit("refs/fossils/tmp/records") == push_res.records_oid
+
+    # Zero-delta isolated replay still validates both work and records commit objects.
+    with open_replayed_remote(repo, cfg) as (restored_repo, summary):
+        assert summary.delta_count == 0
+        assert summary.work_oid == c1
+        assert summary.records_oid == push_res.records_oid
+        assert restored_repo.resolve_commit(summary.work_oid) == c1
+        assert restored_repo.resolve_commit(summary.records_oid) == push_res.records_oid
