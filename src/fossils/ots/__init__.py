@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
 
+from fossils.config import Config
 from fossils.git import ConfigError
 from fossils.ots.backend_cli import CliOtsBackend
 from fossils.ots.backend_native import DEFAULT_CALENDARS, NativeOtsBackend
@@ -29,9 +29,6 @@ from fossils.ots.wire import (
     serialize_ots_proof,
     validate_ots_receipt_prefix,
 )
-
-if TYPE_CHECKING:
-    from fossils.config import Config
 
 RPC_PASSWORD_ENV_VAR = "FOSSILS_BITCOIN_RPC_PASSWORD"
 

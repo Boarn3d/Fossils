@@ -66,9 +66,24 @@ def test_layer_isolation_boundaries() -> None:
                     found.add(node.module.split(".")[1])
         return found
 
+    def _transitive_imports(mod_name: str) -> set[str]:
+        seen: set[str] = set()
+        stack = list(_local_imports(mod_name))
+        while stack:
+            dep = stack.pop()
+            if dep in seen:
+                continue
+            seen.add(dep)
+            for mod in modules:
+                if mod == dep or mod.startswith(f"{dep}."):
+                    stack.extend(_local_imports(mod) - seen)
+        return seen
+
+    assert "ots" not in _transitive_imports("config")
     assert "ots" not in _local_imports("sync")
-    assert "stamp" not in _local_imports("sync")
-    assert "publish" not in _local_imports("sync")
+    sync_transitive = _transitive_imports("sync")
+    assert "stamp" not in sync_transitive
+    assert "publish" not in sync_transitive
     assert "sync" not in _local_imports("publish")
     assert "age" not in _local_imports("publish")
     assert "ots" not in _local_imports("age")

@@ -9,7 +9,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fossils.git import ConfigError, Repo, WorkRepo
-from fossils.ots.verifier import DEFAULT_PUBLIC_QUORUM, DEFAULT_PUBLIC_SOURCES
+
+DEFAULT_PUBLIC_SOURCES: tuple[str, ...] = (
+    "mempool.space",
+    "blockstream.info",
+    "mempool.emzy.de",
+    "blockcypher.com",
+)
+DEFAULT_PUBLIC_QUORUM = 3
 
 # Single schema mapping: section -> tuple of (Config attr, TOML key, field kind).
 _SCHEMA: dict[str, tuple[tuple[str, str, str], ...]] = {

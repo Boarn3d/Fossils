@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from fossils.config import DEFAULT_PUBLIC_QUORUM, DEFAULT_PUBLIC_SOURCES
 from fossils.git import ConfigError, FossilsError, VerificationError, redact_url
 from fossils.ots._http import (
     HTTP_TIMEOUT_SECONDS,
@@ -30,13 +31,6 @@ _HEX160_RE = re.compile(r"\A[0-9a-fA-F]{160}\Z")
 _BITCOIN_MAX_TARGET = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
 
 DEFAULT_BITCOIN_RPC_URL = "http://127.0.0.1:8332"
-DEFAULT_PUBLIC_SOURCES: tuple[str, ...] = (
-    "mempool.space",
-    "blockstream.info",
-    "mempool.emzy.de",
-    "blockcypher.com",
-)
-DEFAULT_PUBLIC_QUORUM = 3
 
 _BUILTIN_ESPLORA_BASES: dict[str, str] = {
     "mempool.space": "https://mempool.space/api",
