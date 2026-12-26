@@ -10,13 +10,12 @@ from pathlib import Path
 from fossils import __version__
 from fossils.config import Config
 from fossils.git import CommitSummary, ConfigError, FossilsError, Repo, redact_url
-from fossils.merkle import DIGEST_SCHEME
 from fossils.ots import describe_ots_verification
 from fossils.records import (
     RECORDS_REF,
     align_digests_to_commits,
+    count_record_proofs,
     format_aligned_commit,
-    load_snapshot_tree_oids,
 )
 from fossils.signing import derive_public_key, public_key_fingerprint, resolve_signing_key_path
 from fossils.stamp import list_pending_entries
@@ -136,55 +135,20 @@ def _probe_tools(config: Config | None = None) -> tuple[ToolStatus, ...]:
 
 def _collect_confirmed_items(repo: Repo) -> tuple[int, tuple[AlignedProofItem, ...]]:
     """Count formal proofs and align confirmed snapshots to local commits (newest first)."""
-    records_oid = repo.resolve_ref(RECORDS_REF)
-    if records_oid is None:
-        return 0, ()
-    proofs_oid = repo.resolve_ref(f"{records_oid}:proofs")
-    if proofs_oid is None:
+    counts_by_m = count_record_proofs(repo)
+    if not counts_by_m:
         return 0, ()
 
-    scheme_b = DIGEST_SCHEME.encode("ascii")
-    pids_by_m: dict[str, set[str]] = {}
-    for entry in repo.ls_tree_recursive(proofs_oid):
-        parts = entry.path.split(b"/")
-        if len(parts) >= 4 and parts[0] == scheme_b:
-            m_hex = parts[1].decode("ascii", errors="replace")
-            pid = parts[2].decode("ascii", errors="replace")
-            pids_by_m.setdefault(m_hex, set()).add(pid)
-    if not pids_by_m:
-        return 0, ()
-
-    total_proofs = sum(len(pids) for pids in pids_by_m.values())
-    snapshot_tree_oids = load_snapshot_tree_oids(repo, records_oid)
-
-    work_commits = repo.list_work_commits()
-    commit_rank = {commit.oid: idx for idx, commit in enumerate(work_commits)}
-    aligned = align_digests_to_commits(
-        repo,
-        set(pids_by_m),
-        snapshot_tree_oids=snapshot_tree_oids,
-        commits=work_commits,
-    )
-
-    ranked: list[tuple[int, str, AlignedProofItem]] = []
-    unmatched_rank = len(work_commits)
-    for m_hex, pids in pids_by_m.items():
-        commits = aligned.get(m_hex, ())
-        primary = commits[0] if commits else None
-        rank = commit_rank[primary.oid] if primary is not None else unmatched_rank
-        ranked.append(
-            (
-                rank,
-                m_hex,
-                AlignedProofItem(
-                    short_id=m_hex[:8],
-                    commit=primary,
-                    proof_count=len(pids),
-                ),
-            )
+    total_proofs = sum(counts_by_m.values())
+    aligned = align_digests_to_commits(repo, set(counts_by_m))
+    return total_proofs, tuple(
+        AlignedProofItem(
+            short_id=entry.digest_hex[:8],
+            commit=entry.commits[0] if entry.commits else None,
+            proof_count=counts_by_m[entry.digest_hex],
         )
-    ranked.sort(key=lambda row: (row[0], row[1]))
-    return total_proofs, tuple(item for _, _, item in ranked)
+        for entry in aligned
+    )
 
 
 def _collect_pending_items(repo: Repo) -> tuple[AlignedProofItem, ...]:

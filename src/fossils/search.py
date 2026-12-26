@@ -21,7 +21,6 @@ from fossils.records import (
     compute_proof_id,
     format_aligned_commit,
     list_record_digests,
-    load_snapshot_tree_oids,
     parse_version_selector,
     read_bounded_regular_file,
     read_digest_proofs,
@@ -252,35 +251,16 @@ def _build_entries(
     target_digests: Sequence[str],
     proofs_by_digest: dict[str, list[ProofInfo]],
 ) -> tuple[SearchEntry, ...]:
-    work_commits = repo.list_work_commits()
-    commit_rank = {commit.oid: idx for idx, commit in enumerate(work_commits)}
-    aligned = align_digests_to_commits(
-        repo,
-        set(target_digests),
-        snapshot_tree_oids=load_snapshot_tree_oids(repo),
-        commits=work_commits,
-    )
-
-    unmatched_rank = len(work_commits)
-    ranked: list[tuple[int, str, SearchEntry]] = []
-    for m_hex in dict.fromkeys(target_digests):
-        commits = aligned.get(m_hex, ())
-        rank = commit_rank[commits[0].oid] if commits else unmatched_rank
-        proofs = tuple(proofs_by_digest.get(m_hex, ()))
-        ranked.append(
-            (
-                rank,
-                m_hex,
-                SearchEntry(
-                    digest_hex=m_hex,
-                    digest_merkle_v1=_digest_wire_str(m_hex),
-                    commits=commits,
-                    proofs=proofs,
-                ),
-            )
+    aligned = align_digests_to_commits(repo, set(target_digests))
+    return tuple(
+        SearchEntry(
+            digest_hex=entry.digest_hex,
+            digest_merkle_v1=_digest_wire_str(entry.digest_hex),
+            commits=entry.commits,
+            proofs=tuple(proofs_by_digest.get(entry.digest_hex, ())),
         )
-    ranked.sort(key=lambda row: (row[0], row[1]))
-    return tuple(entry for _, _, entry in ranked)
+        for entry in aligned
+    )
 
 
 def search_repo(
