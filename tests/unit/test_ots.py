@@ -36,18 +36,27 @@ def test_cli_ots_backend_inspect_structure_via_ots_info(monkeypatch: pytest.Monk
     expected_sha256 = hashlib.sha256(signed).digest()
     fake_ots = make_fake_ots_proof(signed, block_height=850000)
 
-    # Multiple Bitcoin attestations -> picks minimum block height.
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **_k: subprocess.CompletedProcess(
+    # Multiple Bitcoin attestations -> picks minimum block height and isolates XDG_CACHE_HOME.
+    info_calls: list[tuple[dict[str, str] | None, Path | None]] = []
+
+    def _run_info_multi(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        env = kwargs.get("env")
+        cwd = kwargs.get("cwd")
+        assert isinstance(cwd, Path) and (cwd / "cache").is_dir()
+        info_calls.append((env if isinstance(env, dict) else None, cwd))
+        return subprocess.CompletedProcess(
             cmd, 0, _info_stdout(signed, 850010, 849999, 850020, include_pending=True), b""
-        ),
-    )
+        )
+
+    monkeypatch.setattr(subprocess, "run", _run_info_multi)
     backend = CliOtsBackend("ots")
     assert backend.inspect_structure(fake_ots, expected_signed_sha256=expected_sha256) == OtsResult(
         849999
     )
+    info_env, info_cwd = info_calls[0]
+    assert info_env is not None and info_cwd is not None
+    assert info_env["XDG_CACHE_HOME"] == str(info_cwd / "cache")
+    assert info_env.get("HOME") == os.environ.get("HOME")
 
     # Wrong root digest rejected.
     with pytest.raises(VerificationError, match="root digest"):
@@ -73,6 +82,8 @@ def test_cli_ots_backend_inspect_structure_via_ots_info(monkeypatch: pytest.Monk
         backend.inspect_structure(sha1_ots, expected_signed_sha256=expected_sha256)
     with pytest.raises(VerificationError, match="v1 SHA-256 header"):
         backend.verify_strict(signed, sha1_ots)
+    with pytest.raises(VerificationError, match="v1 SHA-256 header"):
+        backend.upgrade(sha1_ots)
 
     # Non-SHA256 file hash rejected.
     monkeypatch.setattr(
@@ -103,6 +114,8 @@ def test_cli_ots_backend_inspect_structure_via_ots_info(monkeypatch: pytest.Monk
         backend.inspect_structure(b"")
     with pytest.raises(VerificationError, match="empty OTS proof"):
         backend.verify_strict(signed, b"")
+    with pytest.raises(VerificationError, match="empty OTS proof"):
+        backend.upgrade(b"")
 
     truncated_ots = OTS_V1_SHA256_PREFIX + (b"\x00" * 31)
     assert len(truncated_ots) == 64
@@ -110,6 +123,10 @@ def test_cli_ots_backend_inspect_structure_via_ots_info(monkeypatch: pytest.Monk
         backend.inspect_structure(truncated_ots, expected_signed_sha256=expected_sha256)
     with pytest.raises(VerificationError, match="v1 SHA-256 header"):
         backend.verify_strict(signed, truncated_ots)
+    with pytest.raises(VerificationError, match="v1 SHA-256 header"):
+        backend.upgrade(truncated_ots)
+    with pytest.raises(VerificationError, match="v1 SHA-256 header"):
+        backend.upgrade(sha1_ots)
 
 
 def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -145,7 +162,7 @@ def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.Monk
     assert result == OtsResult(block_height=820000, verified_by="ots CLI (/usr/local/bin/ots)")
     assert len(calls) == 2
     verify_cmd, verify_env, verify_cwd = calls[0]
-    info_cmd, _info_env, info_cwd = calls[1]
+    info_cmd, info_env, info_cwd = calls[1]
     assert verify_cmd[0] == "/usr/local/bin/ots"
     assert "--no-cache" not in verify_cmd
     assert "--no-default-whitelist" in verify_cmd
@@ -155,6 +172,9 @@ def test_cli_ots_backend_verify_strict_args_and_parsing(monkeypatch: pytest.Monk
     assert verify_env.get("HOME") == os.environ.get("HOME")
     assert info_cmd == ["/usr/local/bin/ots", "info", verify_cmd[-1]]
     assert info_cwd == verify_cwd
+    assert info_env is not None
+    assert info_env["XDG_CACHE_HOME"] == str(info_cwd / "cache")
+    assert info_env.get("HOME") == os.environ.get("HOME")
 
     # Pending-only output from `ots verify` maps cleanly to PendingOtsError.
     monkeypatch.setattr(
@@ -246,8 +266,13 @@ def test_cli_ots_backend_stamp_and_upgrade(monkeypatch: pytest.MonkeyPatch) -> N
     signed = b"signed-for-cli"
     pending_bytes = make_pending_ots_proof(signed)
     upgraded_bytes = make_fake_ots_proof(signed, block_height=810000)
+    calls: list[tuple[list[str], dict[str, str] | None, Path | None]] = []
 
-    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        env = kwargs.get("env")
+        cwd = kwargs.get("cwd")
+        assert isinstance(cwd, Path) and (cwd / "cache").is_dir()
+        calls.append((cmd, env if isinstance(env, dict) else None, cwd))
         if cmd[1] == "stamp":
             Path(f"{cmd[2]}.ots").write_bytes(pending_bytes)
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
@@ -260,10 +285,16 @@ def test_cli_ots_backend_stamp_and_upgrade(monkeypatch: pytest.MonkeyPatch) -> N
     backend = CliOtsBackend("ots")
     assert backend.stamp(signed) == pending_bytes
     assert backend.upgrade(pending_bytes) == upgraded_bytes
+    assert len(calls) == 2
+    for _cmd, env, cwd in calls:
+        assert env is not None and cwd is not None
+        assert env["XDG_CACHE_HOME"] == str(cwd / "cache")
+        assert env.get("HOME") == os.environ.get("HOME")
 
-    # Exact MAX_OTS_BYTES (1048576) passes; MAX_OTS_BYTES + 1 raises VerificationError.
-    exact_payload = b"A" * MAX_OTS_BYTES
-    oversized_payload = b"A" * (MAX_OTS_BYTES + 1)
+    # Exact MAX_OTS_BYTES (1048576) with valid OTS v1 SHA-256 header passes;
+    # MAX_OTS_BYTES + 1 or invalid returned headers raise VerificationError.
+    exact_payload = pending_bytes.ljust(MAX_OTS_BYTES, b"A")
+    oversized_payload = exact_payload + b"A"
 
     def _run_payload(payload: bytes):
         def _inner(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
@@ -282,6 +313,17 @@ def test_cli_ots_backend_stamp_and_upgrade(monkeypatch: pytest.MonkeyPatch) -> N
         backend.stamp(signed)
     with pytest.raises(VerificationError, match="exceeds maximum allowed"):
         backend.upgrade(pending_bytes)
+
+    for bad_payload, pattern in (
+        (b"", "empty OTS proof"),
+        (b"not-an-ots-proof", "v1 SHA-256 header"),
+        (OTS_HEADER_MAGIC + b"\x01\x02" + (b"\x00" * 32), "v1 SHA-256 header"),
+    ):
+        monkeypatch.setattr(subprocess, "run", _run_payload(bad_payload))
+        with pytest.raises(VerificationError, match=pattern):
+            backend.stamp(signed)
+        with pytest.raises(VerificationError, match=pattern):
+            backend.upgrade(pending_bytes)
 
 
 def test_real_ots_binary_cli_contract() -> None:

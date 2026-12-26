@@ -28,7 +28,9 @@ def _read_bounded_ots(path: Path) -> bytes:
         raise VerificationError(
             f"OTS proof size {size} exceeds maximum allowed {MAX_OTS_BYTES} bytes"
         )
-    return path.read_bytes()
+    data = path.read_bytes()
+    validate_ots_header(data)
+    return data
 
 
 class CliOtsBackend:
@@ -42,8 +44,12 @@ class CliOtsBackend:
         args: list[str],
         *,
         cwd: Path,
-        env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
+        cache_dir = cwd / "cache"
+        cache_dir.mkdir(exist_ok=True)
+        # Isolate OTS cache via XDG_CACHE_HOME without altering HOME
+        # so `ots` can still locate `~/.bitcoin/bitcoin.conf` and `.cookie`.
+        env = {**os.environ, "XDG_CACHE_HOME": str(cache_dir)}
         try:
             return subprocess.run(
                 [self.ots_bin, *args],
@@ -60,6 +66,18 @@ class CliOtsBackend:
         except subprocess.TimeoutExpired as exc:
             raise FossilsError(f"ots {' '.join(args)} timed out") from exc
 
+    def _run_ots_info(self, ots_path: Path, *, cwd: Path) -> tuple[str | None, list[int]]:
+        proc = self._run_ots(["info", str(ots_path)], cwd=cwd)
+        stdout = proc.stdout.decode("utf-8", errors="replace")
+        stderr = proc.stderr.decode("utf-8", errors="replace")
+        if proc.returncode != 0:
+            detail = (stderr or stdout).strip()
+            raise VerificationError(f"ots info failed (exit {proc.returncode}): {detail}")
+        hash_match = _INFO_SHA256_RE.search(stdout)
+        file_sha256 = hash_match.group(1) if hash_match is not None else None
+        heights = [int(h) for h in _INFO_BTC_RE.findall(stdout)]
+        return file_sha256, heights
+
     def inspect_structure(
         self,
         ots_bytes: bytes,
@@ -73,25 +91,17 @@ class CliOtsBackend:
             tmp_path = Path(tmpdir)
             ots_path = tmp_path / "proof.ots"
             ots_path.write_bytes(ots_bytes)
-            proc = self._run_ots(["info", str(ots_path)], cwd=tmp_path)
+            file_sha256, heights = self._run_ots_info(ots_path, cwd=tmp_path)
 
-        stdout = proc.stdout.decode("utf-8", errors="replace")
-        stderr = proc.stderr.decode("utf-8", errors="replace")
-        if proc.returncode != 0:
-            detail = (stderr or stdout).strip()
-            raise VerificationError(f"ots info failed (exit {proc.returncode}): {detail}")
-
-        hash_match = _INFO_SHA256_RE.search(stdout)
-        if hash_match is None:
+        if file_sha256 is None:
             raise VerificationError("OTS proof does not use SHA-256 file hash")
 
         if (
             expected_signed_sha256 is not None
-            and hash_match.group(1) != expected_signed_sha256.hex()
+            and file_sha256 != expected_signed_sha256.hex()
         ):
             raise VerificationError("OTS root digest does not match SHA-256 of signed bytes")
 
-        heights = [int(h) for h in _INFO_BTC_RE.findall(stdout)]
         if not heights:
             raise PendingOtsError("OTS proof contains no complete Bitcoin block attestation")
 
@@ -115,6 +125,8 @@ class CliOtsBackend:
             return _read_bounded_ots(ots_path)
 
     def upgrade(self, ots_bytes: bytes) -> bytes:
+        validate_ots_header(ots_bytes)
+
         with tempfile.TemporaryDirectory(prefix="fossils-ots-upgrade-") as tmpdir:
             tmp_path = Path(tmpdir)
             copy_path = tmp_path / "copy.ots"
@@ -130,22 +142,14 @@ class CliOtsBackend:
 
         with tempfile.TemporaryDirectory(prefix="fossils-ots-verify-") as tmpdir:
             tmp_path = Path(tmpdir)
-            cache_dir = tmp_path / "cache"
-            cache_dir.mkdir()
             signed_path = tmp_path / "signed"
             ots_path = tmp_path / "signed.ots"
             signed_path.write_bytes(signed_bytes)
             ots_path.write_bytes(ots_bytes)
 
-            # Isolate OTS cache via XDG_CACHE_HOME without altering HOME
-            # so `ots` can still locate `~/.bitcoin/bitcoin.conf` and `.cookie`.
-            env = os.environ.copy()
-            env["XDG_CACHE_HOME"] = str(cache_dir)
-
             proc = self._run_ots(
                 ["--no-default-whitelist", "verify", "-f", str(signed_path), str(ots_path)],
                 cwd=tmp_path,
-                env=env,
             )
 
             combined = (
@@ -174,18 +178,11 @@ class CliOtsBackend:
                     f"invalid Bitcoin block height in OTS verify: {min_height}"
                 )
 
-            info_proc = self._run_ots(["info", str(ots_path)], cwd=tmp_path)
+            _, info_heights = self._run_ots_info(ots_path, cwd=tmp_path)
 
-        info_stdout = info_proc.stdout.decode("utf-8", errors="replace")
-        info_stderr = info_proc.stderr.decode("utf-8", errors="replace")
-        if info_proc.returncode != 0:
-            detail = (info_stderr or info_stdout).strip()
-            raise VerificationError(f"ots info failed (exit {info_proc.returncode}): {detail}")
-
-        info_heights = {int(height) for height in _INFO_BTC_RE.findall(info_stdout)}
         if not info_heights:
             raise VerificationError("ots info reported no Bitcoin block attestations")
-        lower_unverified = sorted(h for h in info_heights if h < min_height)
+        lower_unverified = sorted({h for h in info_heights if h < min_height})
         if lower_unverified:
             unverified_list = ", ".join(str(height) for height in lower_unverified)
             raise VerificationError(
