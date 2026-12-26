@@ -223,6 +223,110 @@ def test_missing_age_binary_and_failed_encrypt_cleanup(
     assert list(out_dir.iterdir()) == []
 
 
+def test_encrypt_staging_preserves_sibling_tmp_paths(
+    tmp_path: Path,
+    age_keypair: tuple[str, Path],
+) -> None:
+    recipient, _ = age_keypair
+    out_dir = tmp_path / "outer"
+    out_dir.mkdir()
+
+    sibling_single = out_dir / ".tmp-base.age"
+    sibling_single.write_bytes(b"other-process-single")
+    sibling_parts = out_dir / ".tmp-base.age-parts"
+    sibling_parts.mkdir()
+    (sibling_parts / "keep.txt").write_bytes(b"other-process-parts")
+
+    with pytest.raises(FossilsError, match="age encryption failed"):
+        encrypt_stream_to_tree(
+            io.BytesIO(b"hello"),
+            out_dir,
+            "base.age",
+            recipients=["not-a-valid-age-recipient"],
+            chunk_size_bytes=1024,
+        )
+    assert sibling_single.read_bytes() == b"other-process-single"
+    assert (sibling_parts / "keep.txt").read_bytes() == b"other-process-parts"
+    assert sorted(p.name for p in out_dir.iterdir()) == [".tmp-base.age", ".tmp-base.age-parts"]
+
+    encrypt_stream_to_tree(
+        io.BytesIO(os.urandom(150 * 1024)),
+        out_dir,
+        "base.age",
+        recipients=[recipient],
+        chunk_size_bytes=64 * 1024,
+    )
+    assert (out_dir / "base.age").is_dir()
+    assert sibling_single.read_bytes() == b"other-process-single"
+    assert (sibling_parts / "keep.txt").read_bytes() == b"other-process-parts"
+    assert sorted(p.name for p in out_dir.iterdir()) == [
+        ".tmp-base.age",
+        ".tmp-base.age-parts",
+        "base.age",
+    ]
+
+
+def test_encrypt_replace_failure_preserves_existing_target(
+    tmp_path: Path,
+    age_keypair: tuple[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recipient, _ = age_keypair
+    out_dir = tmp_path / "outer"
+    target = out_dir / "base.age"
+
+    orig_replace = Path.replace
+
+    def _fail_staged_replace(self: Path, dst: Path | str) -> Path:
+        if Path(dst) == target and self.name in ("output", "parts"):
+            raise OSError("simulated replace failure")
+        return orig_replace(self, dst)
+
+    # 1. Existing directory target survives a failed replacement.
+    target.mkdir(parents=True)
+    (target / "000001.part").write_bytes(b"existing-dir-part")
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "replace", _fail_staged_replace)
+        with pytest.raises(OSError, match="simulated replace failure"):
+            encrypt_stream_to_tree(
+                io.BytesIO(b"replacement payload"),
+                out_dir,
+                "base.age",
+                recipients=[recipient],
+                chunk_size_bytes=1024 * 1024,
+            )
+    assert target.is_dir()
+    assert (target / "000001.part").read_bytes() == b"existing-dir-part"
+    assert [p.name for p in out_dir.iterdir()] == ["base.age"]
+
+    # Successful directory -> file replacement replaces cleanly without leftover temp dirs.
+    encrypt_stream_to_tree(
+        io.BytesIO(b"replacement payload"),
+        out_dir,
+        "base.age",
+        recipients=[recipient],
+        chunk_size_bytes=1024 * 1024,
+    )
+    assert target.is_file()
+    assert [p.name for p in out_dir.iterdir()] == ["base.age"]
+
+    # 2. Existing file target survives a failed file -> directory replacement.
+    target.write_bytes(b"existing-file-bytes")
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "replace", _fail_staged_replace)
+        with pytest.raises(OSError, match="simulated replace failure"):
+            encrypt_stream_to_tree(
+                io.BytesIO(os.urandom(150 * 1024)),
+                out_dir,
+                "base.age",
+                recipients=[recipient],
+                chunk_size_bytes=64 * 1024,
+            )
+    assert target.is_file()
+    assert target.read_bytes() == b"existing-file-bytes"
+    assert [p.name for p in out_dir.iterdir()] == ["base.age"]
+
+
 def test_encrypt_with_identities_alone_and_union_with_recipients(
     tmp_path: Path,
     tmp_git_repo: Path,
