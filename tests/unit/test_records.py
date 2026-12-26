@@ -1431,3 +1431,132 @@ def test_align_digests_and_normalize_snapshot_tree_agree_on_canonical_rules(
     assert aligned == {m_hex: (commits[0],)}
 
 
+def test_records_commit_retains_immutable_proof_blobs_and_scans_proofs_once(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RecordsMap deeply freezes proof_blobs and RecordsCommit reuses them without rescanning proofs/."""
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"single-pass-proofs\n"})
+    repo = Repo.open(tmp_git_repo)
+    backend = FakeOtsBackend(block_height=840001)
+    fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    trusted = frozenset({fp})
+
+    m_hex, pid, _ = admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=840001),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    records_oid = repo.resolve_ref(RECORDS_REF)
+    assert records_oid is not None
+    proofs_tree_oid = repo.resolve_ref(f"{records_oid}:proofs")
+    assert proofs_tree_oid is not None
+
+    with_trees_calls: list[str] = []
+    recursive_calls: list[str] = []
+    orig_with_trees = Repo.ls_tree_recursive_with_trees
+    orig_recursive = Repo.ls_tree_recursive
+
+    def _spy_with_trees(self: Repo, treeish: str) -> list[TreeEntry]:
+        with_trees_calls.append(treeish)
+        return orig_with_trees(self, treeish)
+
+    def _spy_recursive(self: Repo, treeish: str) -> list[TreeEntry]:
+        recursive_calls.append(treeish)
+        return orig_recursive(self, treeish)
+
+    monkeypatch.setattr(Repo, "ls_tree_recursive_with_trees", _spy_with_trees)
+    monkeypatch.setattr(Repo, "ls_tree_recursive", _spy_recursive)
+
+    rec = RecordsCommit.load(repo, records_oid)
+    assert not hasattr(rec.tree, "_proofs_tree_oid")
+    assert (m_hex, pid) in rec.tree.proof_blobs
+    with pytest.raises(TypeError):
+        rec.tree.proof_blobs[(m_hex, "0" * 64)] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        rec.tree.proof_blobs[(m_hex, pid)][b"extra"] = "0" * 40  # type: ignore[index]
+
+    rec.validate_proofs(trusted_fps=trusted, ots_backend=backend)
+    assert rec.fingerprints() == (fp,)
+
+    assert with_trees_calls.count(proofs_tree_oid) == 1
+    assert proofs_tree_oid not in recursive_calls
+    assert recursive_calls == []
+
+    # Missing requested proof key in _verify_subset fails closed with VerificationError.
+    with pytest.raises(VerificationError, match="missing"):
+        rec._verify_subset(
+            snapshots=(),
+            proof_keys=[(m_hex, "0" * 64)],
+            trusted_fps=trusted,
+            ots_backend=backend,
+            config=None,
+            strict_ots=True,
+        )
+
+
+def test_validate_normalized_snapshot_single_pass_and_rejects_invalid_entries(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate_normalized_snapshot scans once with ls_tree_recursive_with_trees and enforces all rules."""
+    repo = Repo.open(tmp_git_repo)
+    blob_oid = repo.hash_object_write(b"hello\n")
+    sub_tree = repo.mktree([TreeEntry("100644", "blob", blob_oid, b"doc.md")])
+    canon_root = repo.mktree([TreeEntry("040000", "tree", sub_tree, b"docs")])
+    canon_hex = digest_hex(merkle_from_tree(repo, canon_root).root)
+
+    with_trees_calls: list[str] = []
+    recursive_calls: list[str] = []
+    orig_with_trees = Repo.ls_tree_recursive_with_trees
+    orig_recursive = Repo.ls_tree_recursive
+
+    def _spy_with_trees(self: Repo, treeish: str) -> list[TreeEntry]:
+        with_trees_calls.append(treeish)
+        return orig_with_trees(self, treeish)
+
+    def _spy_recursive(self: Repo, treeish: str) -> list[TreeEntry]:
+        recursive_calls.append(treeish)
+        return orig_recursive(self, treeish)
+
+    monkeypatch.setattr(Repo, "ls_tree_recursive_with_trees", _spy_with_trees)
+    monkeypatch.setattr(Repo, "ls_tree_recursive", _spy_recursive)
+
+    tree = validate_normalized_snapshot(repo, canon_root, canon_hex)
+    assert digest_hex(tree.root) == canon_hex
+    assert with_trees_calls == [canon_root]
+    assert recursive_calls == []
+
+    # Rejects digest mismatch, non-100644 blob, symlink, and submodule in one pass.
+    with pytest.raises(VerificationError, match="snapshot digest mismatch"):
+        validate_normalized_snapshot(repo, canon_root, "0" * 64)
+
+    exec_tree = repo.mktree([TreeEntry("100755", "blob", blob_oid, b"run.sh")])
+    with pytest.raises(VerificationError, match="unsupported Git tree entry"):
+        validate_normalized_snapshot(repo, exec_tree, canon_hex)
+
+    sym_tree = repo.mktree([TreeEntry("120000", "blob", blob_oid, b"link")])
+    with pytest.raises(VerificationError, match="symlink"):
+        validate_normalized_snapshot(repo, sym_tree, canon_hex)
+
+    c1 = commit_files(tmp_git_repo, {"f.txt": b"x"})
+    sub_mod_tree = repo.mktree([TreeEntry("160000", "commit", c1, b"sub")])
+    with pytest.raises(VerificationError, match="submodule"):
+        validate_normalized_snapshot(repo, sub_mod_tree, canon_hex)
+
+    # Rejects non-040000 tree mode cleanly.
+    monkeypatch.setattr(
+        Repo,
+        "ls_tree_recursive_with_trees",
+        lambda _self, _t: [TreeEntry("040755", "tree", sub_tree, b"docs")],
+    )
+    with pytest.raises(VerificationError, match="unsupported tree mode"):
+        validate_normalized_snapshot(repo, canon_root, canon_hex)
+
+    assert recursive_calls == []
+
+
+

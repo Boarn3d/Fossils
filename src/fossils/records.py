@@ -125,7 +125,9 @@ class RecordsMap:
 
     snapshots: Mapping[str, str]
     proofs: Mapping[str, Mapping[str, str]]
-    _proofs_tree_oid: str | None = field(default=None, repr=False, compare=False)
+    proof_blobs: Mapping[tuple[str, str], Mapping[bytes, str]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "snapshots", MappingProxyType(dict(self.snapshots)))
@@ -134,6 +136,13 @@ class RecordsMap:
             "proofs",
             MappingProxyType(
                 {m: MappingProxyType(dict(pm)) for m, pm in self.proofs.items()}
+            ),
+        )
+        object.__setattr__(
+            self,
+            "proof_blobs",
+            MappingProxyType(
+                {key: MappingProxyType(dict(blobs)) for key, blobs in self.proof_blobs.items()}
             ),
         )
 
@@ -617,18 +626,12 @@ def _scan_proofs_subtree(
     return proofs, blob_oids
 
 
-def load_proofs_subtree(repo: Repo, proofs_tree_oid: str) -> dict[str, dict[str, str]]:
-    """Parse a `proofs/` tree (`proofs/merkle-v1/<M>/<proof-id>`) into `{M: {proof_id: tree_oid}}`."""
-    proofs, _ = _scan_proofs_subtree(repo, proofs_tree_oid)
-    return proofs
-
-
 _K = TypeVar("_K")
 
 
 def _read_proof_materials_batch(
     repo: Repo,
-    blob_oids: dict[_K, dict[bytes, str]],
+    blob_oids: Mapping[_K, Mapping[bytes, str]],
     keys: Sequence[_K],
 ) -> dict[_K, ProofMaterials]:
     """Batch-read 4-file proof blobs for `keys` with per-file size caps."""
@@ -755,8 +758,7 @@ def load_records_map(repo: Repo, treeish: str) -> RecordsMap:
             f"records root must contain only proofs/ and snapshots/, got {sorted(by_name)!r}"
         )
 
-    proofs_tree_oid = by_name[b"proofs"].oid
-    proofs = load_proofs_subtree(repo, proofs_tree_oid)
+    proofs, proof_blobs = _scan_proofs_subtree(repo, by_name[b"proofs"].oid)
     snaps_scheme_oid = _expect_single_dir(
         repo.ls_tree(by_name[b"snapshots"].oid), _SCHEME_BYTES, "snapshots/"
     )
@@ -773,7 +775,7 @@ def load_records_map(repo: Repo, treeish: str) -> RecordsMap:
         raise VerificationError(
             f"mismatch between proofs/{DIGEST_SCHEME}/ and snapshots/{DIGEST_SCHEME}/ digest sets"
         )
-    return RecordsMap(snapshots=snapshots, proofs=proofs, _proofs_tree_oid=proofs_tree_oid)
+    return RecordsMap(snapshots=snapshots, proofs=proofs, proof_blobs=proof_blobs)
 
 
 def write_proof_tree(repo: Repo, materials: ProofMaterials) -> str:
@@ -895,21 +897,11 @@ def validate_normalized_snapshot(
     expected_hex: str,
 ) -> MerkleTree:
     """Validate that a snapshot tree contains only canonical `100644` blobs and non-empty `040000` subtrees matching `expected_hex`, returning its `MerkleTree`."""
-    empty_oid = repo.empty_tree_oid()
-    for entry in repo.ls_tree_recursive_with_trees(snap_tree_oid):
-        if entry.obj_type == "tree":
-            if entry.mode != "040000":
-                raise VerificationError(
-                    f"unsupported tree mode in snapshot ({entry.mode}): {entry.path!r}"
-                )
-            if entry.oid == empty_oid:
-                raise VerificationError(
-                    f"empty subtree not allowed in normalized snapshot: {entry.path!r}"
-                )
     tree = merkle_from_tree(
         repo,
         snap_tree_oid,
         allowed_modes=_CANONICAL_MODES,
+        reject_empty_subtrees=True,
     )
     actual_hex = digest_hex(tree.root)
     if actual_hex != expected_hex:
@@ -927,6 +919,15 @@ def _is_allowed_records_container_path(path: bytes) -> bool:
     return False
 
 
+def _fingerprints_from_pub_oids(repo: Repo, pub_oids: Sequence[str]) -> tuple[str, ...]:
+    """Batch-read `author.pub` blobs by OID and return deduplicated Ed25519 fingerprints."""
+    if not pub_oids:
+        return ()
+    cap = PROOF_MAX_SIZES["author.pub"]
+    blobs = repo.read_blobs_batch(pub_oids, max_sizes={oid: cap for oid in pub_oids})
+    return tuple(dict.fromkeys(public_key_fingerprint(blobs[oid]) for oid in pub_oids))
+
+
 def collect_tree_fingerprints(repo: Repo, tree_oid: str) -> tuple[str, ...]:
     """Collect deduplicated Ed25519 fingerprints of all `author.pub` blobs under `tree_oid`."""
     pub_oids = [
@@ -936,11 +937,7 @@ def collect_tree_fingerprints(repo: Repo, tree_oid: str) -> tuple[str, ...]:
         and entry.obj_type == "blob"
         and entry.path.endswith(b"/author.pub")
     ]
-    if not pub_oids:
-        return ()
-    cap = PROOF_MAX_SIZES["author.pub"]
-    blobs = repo.read_blobs_batch(pub_oids, max_sizes={oid: cap for oid in pub_oids})
-    return tuple(dict.fromkeys(public_key_fingerprint(blobs[oid]) for oid in pub_oids))
+    return _fingerprints_from_pub_oids(repo, pub_oids)
 
 
 @dataclass(frozen=True)
@@ -1008,13 +1005,17 @@ class RecordsCommit:
         if not proof_keys:
             return
 
-        proofs_tree = self.tree._proofs_tree_oid
-        if proofs_tree is None:
-            raise VerificationError("missing proofs/ subtree in records commit")
-        _, materials_by_key = read_proofs_subtree_batch(
+        missing = sorted(key for key in proof_keys if key not in self.tree.proof_blobs)
+        if missing:
+            m_hex, pid = missing[0]
+            raise VerificationError(
+                f"requested proof missing from records commit: "
+                f"proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
+            )
+        materials_by_key = _read_proof_materials_batch(
             self.repo,
-            proofs_tree,
-            only_keys=frozenset(proof_keys),
+            self.tree.proof_blobs,
+            proof_keys,
         )
         for m_hex, pid in proof_keys:
             verify_proof_materials(
@@ -1048,9 +1049,12 @@ class RecordsCommit:
 
     def fingerprints(self) -> tuple[str, ...]:
         """Collect deduplicated author public key fingerprints present in this commit (batched)."""
-        if self.tree._proofs_tree_oid is None:
-            return ()
-        return collect_tree_fingerprints(self.repo, self.tree._proofs_tree_oid)
+        pub_oids = [
+            blobs[b"author.pub"]
+            for _, blobs in sorted(self.tree.proof_blobs.items())
+            if b"author.pub" in blobs
+        ]
+        return _fingerprints_from_pub_oids(self.repo, pub_oids)
 
     def merge_from(
         self,

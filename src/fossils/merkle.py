@@ -413,9 +413,28 @@ def merkle_from_tree(
     treeish: str,
     *,
     allowed_modes: frozenset[str] = _ALLOWED_BLOB_MODES,
+    reject_empty_subtrees: bool = False,
 ) -> MerkleTree:
     """Compute the RFC 6962 Merkle Tree directly from a Git tree."""
-    validated = _validate_tree_entries(repo.ls_tree_recursive(treeish), allowed_modes)
+    if reject_empty_subtrees:
+        empty_oid = repo.empty_tree_oid()
+        leaf_entries: list[TreeEntry] = []
+        for entry in repo.ls_tree_recursive_with_trees(treeish):
+            if entry.obj_type == "tree":
+                if entry.mode != "040000":
+                    raise VerificationError(
+                        f"unsupported tree mode in Git tree ({entry.mode}): {entry.path!r}"
+                    )
+                if entry.oid == empty_oid:
+                    raise VerificationError(
+                        f"empty subtree not allowed in Git tree: {entry.path!r}"
+                    )
+                continue
+            leaf_entries.append(entry)
+        entries: Iterable[TreeEntry] = leaf_entries
+    else:
+        entries = repo.ls_tree_recursive(treeish)
+    validated = _validate_tree_entries(entries, allowed_modes)
     unique_oids = list(dict.fromkeys(oid for _, oid in validated))
     oid_to_path: dict[str, bytes] = {}
     for rel_bytes, oid in validated:
