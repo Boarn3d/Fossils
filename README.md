@@ -20,6 +20,8 @@ Fossils is a Git-native CLI for writers, researchers, artists, and engineers who
 
 It signs a committed snapshot and anchors the signed digest to Bitcoin via [OpenTimestamps](https://opentimestamps.org/). You can sync your work across devices in `age`-encrypted Git bundles, publish the proof alone, or disclose individual files from the original snapshot.
 
+[Try it.](https://boarn3d.github.io/Fossils/try/)
+
 ## Design Philosophy
 
 - **Keep your Git workflow untouched.** Stamping reads directly from Git's object database and leaves your working tree alone. Commit, branch, amend, and rebase as usual.
