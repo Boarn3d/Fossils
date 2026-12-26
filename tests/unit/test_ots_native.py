@@ -1278,6 +1278,192 @@ def test_frozen_ots_v1_wire_golden_vector_and_mainnet_block_358391() -> None:
     ]
 
 
+def test_upgrade_finishes_calendar_collection_before_bitcoin_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """upgrade() finishes all calendar HTTP requests before invoking Bitcoin verification."""
+    cal_fast = "https://fast.cal.example"
+    cal_slow = "https://slow.cal.example"
+    signed = b"sequential-upgrade-phases"
+    root_msg = hashlib.sha256(signed).digest()
+    op_fast = OtsOp(OP_APPEND, b"fast")
+    op_slow = OtsOp(OP_APPEND, b"slow")
+    msg_fast = op_fast.apply(root_msg)
+    msg_slow = op_slow.apply(root_msg)
+    pending_ots = serialize_ots_proof(
+        Timestamp(
+            msg=root_msg,
+            ops={
+                op_fast: Timestamp(msg=msg_fast, attestations=[PendingAttestation(cal_fast)]),
+                op_slow: Timestamp(msg=msg_slow, attestations=[PendingAttestation(cal_slow)]),
+            },
+        )
+    )
+
+    op_final = OtsOp(OP_SHA256)
+    expected_root = op_final.apply(msg_fast)
+    confirmed_frag = Timestamp(
+        msg=msg_fast,
+        ops={op_final: Timestamp(msg=expected_root, attestations=[BitcoinAttestation(1)])},
+    ).serialize()
+
+    lock = threading.Lock()
+    fast_done = threading.Event()
+    active_cals = 0
+    completed_cals: set[str] = set()
+    slow_response: dict[str, bytes | None] = {"body": None}
+
+    def _mock_cal_req(cal_url: str, *_a: object, **_k: object) -> bytes | None:
+        nonlocal active_cals
+        with lock:
+            active_cals += 1
+        try:
+            if cal_url == cal_fast:
+                return confirmed_frag
+            assert fast_done.wait(timeout=2.0)
+            return slow_response["body"]
+        finally:
+            with lock:
+                active_cals -= 1
+                completed_cals.add(cal_url)
+            if cal_url == cal_fast:
+                fast_done.set()
+
+    monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_cal_req)
+
+    observed_during_verify: list[tuple[int, set[str]]] = []
+
+    class _PhaseCheckingVerifier:
+        def __init__(self, *, fail: bool = False) -> None:
+            self._fail = fail
+
+        def get_block_header(self, height: int) -> BlockHeader:
+            with lock:
+                observed_during_verify.append((active_cals, set(completed_cals)))
+            if self._fail:
+                raise FossilsError(f"verifier unavailable for block {height}")
+            return BlockHeader(
+                height=height,
+                block_hash=_BLOCK1_HASH,
+                merkle_root=expected_root,
+                block_time=_BLOCK1_TIME,
+                source="stub verifier",
+            )
+
+    backend = NativeOtsBackend(
+        verifier=_PhaseCheckingVerifier(),
+        calendars=[cal_fast, cal_slow],
+        min_calendars=1,
+    )
+    upgraded = backend.upgrade(pending_ots)
+    assert observed_during_verify == [(0, {cal_fast, cal_slow})]
+    assert backend.verify_strict(signed, upgraded).block_height == 1
+
+    # Preserves reachable accounting: a 404 from cal_slow keeps upgrade non-fatal when verifier fails.
+    fast_done.clear()
+    completed_cals.clear()
+    failing_backend = NativeOtsBackend(
+        verifier=_PhaseCheckingVerifier(fail=True),
+        calendars=[cal_fast, cal_slow],
+        min_calendars=1,
+    )
+    assert failing_backend.upgrade(pending_ots) == pending_ots
+
+    # When no calendar was reachable with 404 and all confirmed fragments hit verifier errors, raise.
+    fast_done.clear()
+    completed_cals.clear()
+    slow_response["body"] = Timestamp(
+        msg=msg_slow,
+        ops={op_final: Timestamp(msg=op_final.apply(msg_slow), attestations=[BitcoinAttestation(1)])},
+    ).serialize()
+    with pytest.raises(FossilsError, match="could not verify Bitcoin attestations"):
+        failing_backend.upgrade(pending_ots)
+
+
+def test_two_step_header_fetchers_enforce_shared_monotonic_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Esplora and Bitcoin Core RPC two-step lookups share one monotonic timeout budget."""
+    now = [100.0]
+    monkeypatch.setattr("fossils.ots.verifier.time.monotonic", lambda: now[0])
+
+    # 1. Esplora two-step lookup via PublicQuorumVerifier.
+    esplora_calls: list[tuple[str, float]] = []
+    esplora_elapsed = [6.5]
+
+    def _fake_http_get(url: str, *, timeout: float = 15.0, allow_http: bool = False) -> bytes:
+        esplora_calls.append((url, timeout))
+        if url.endswith("/block-height/1"):
+            now[0] += esplora_elapsed[0]
+            return _BLOCK1_HASH.encode("ascii")
+        if url.endswith(f"/block/{_BLOCK1_HASH}/header"):
+            return _BLOCK1_HEADER_RAW.hex().encode("ascii")
+        raise AssertionError(f"unexpected URL: {url}")
+
+    monkeypatch.setattr("fossils.ots.verifier._http_get_bytes", _fake_http_get)
+
+    v_ok = PublicQuorumVerifier(sources=["https://esplora.example/api"], quorum=1, timeout=10.0)
+    assert v_ok.get_block_header(1).block_hash == _BLOCK1_HASH
+    assert len(esplora_calls) == 2
+    assert esplora_calls[0][1] == pytest.approx(10.0)
+    assert esplora_calls[1][1] == pytest.approx(3.5)
+
+    esplora_calls.clear()
+    esplora_elapsed[0] = 10.5
+    v_timeout = PublicQuorumVerifier(sources=["https://esplora.example/api"], quorum=1, timeout=10.0)
+    with pytest.raises(FossilsError, match="timed out"):
+        v_timeout.get_block_header(1)
+    assert len(esplora_calls) == 1
+    assert esplora_calls[0][0].endswith("/block-height/1")
+
+    # 2. Bitcoin Core RPC two-step lookup.
+    cookie_file = tmp_path / ".cookie"
+    cookie_file.write_text("__cookie__:secret\n", encoding="utf-8")
+    rpc_calls: list[tuple[str, float]] = []
+    rpc_elapsed = [7.0]
+
+    def _fake_rpc_http(
+        url: str,
+        *,
+        body: bytes | None = None,
+        timeout: float = 15.0,
+        **_kwargs: object,
+    ) -> bytes:
+        assert body is not None
+        req = json.loads(body.decode("utf-8"))
+        method = req["method"]
+        rpc_calls.append((method, timeout))
+        if method == "getblockhash":
+            now[0] += rpc_elapsed[0]
+            result = _BLOCK1_HASH
+        elif method == "getblockheader":
+            result = _BLOCK1_HEADER_RAW.hex()
+        else:
+            raise AssertionError(f"unexpected RPC method: {method}")
+        return json.dumps({"result": result, "error": None, "id": "fossils"}).encode("utf-8")
+
+    monkeypatch.setattr("fossils.ots.verifier.http_request", _fake_rpc_http)
+
+    rpc_ok = BitcoinCoreRpcVerifier(
+        rpc_url="http://127.0.0.1:8332", cookie_path=cookie_file, timeout=10.0
+    )
+    assert rpc_ok.get_block_header(1).block_hash == _BLOCK1_HASH
+    assert len(rpc_calls) == 2
+    assert rpc_calls[0] == ("getblockhash", pytest.approx(10.0))
+    assert rpc_calls[1] == ("getblockheader", pytest.approx(3.0))
+
+    rpc_calls.clear()
+    rpc_elapsed[0] = 10.0
+    rpc_timeout = BitcoinCoreRpcVerifier(
+        rpc_url="http://127.0.0.1:8332", cookie_path=cookie_file, timeout=10.0
+    )
+    with pytest.raises(FossilsError, match="timed out"):
+        rpc_timeout.get_block_header(1)
+    assert len(rpc_calls) == 1
+    assert rpc_calls[0][0] == "getblockhash"
+
+
 @pytest.mark.live_ots
 @pytest.mark.skipif(
     not os.environ.get("FOSSILS_LIVE_OTS"),
