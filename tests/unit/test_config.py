@@ -9,7 +9,14 @@ import pytest
 from conftest import write_config
 
 from fossils.cli import main
-from fossils.config import Config, annotate_blank_config
+from fossils.config import (
+    _SCHEMA,
+    Config,
+    annotate_blank_config,
+    edit_config,
+    format_config,
+    init_config,
+)
 from fossils.git import ConfigError, Repo
 
 
@@ -257,14 +264,117 @@ def test_config_edit_invalid_utf8_returns_config_error(
 def test_split_editor_command_preserves_windows_backslashes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import fossils.cli as cli_mod
+    import fossils.config as config_mod
 
-    monkeypatch.setattr(cli_mod.os, "name", "nt")
-    assert cli_mod._split_editor_command(r'"C:\Program Files\VS Code\code.exe" --wait') == [
+    monkeypatch.setattr(config_mod.os, "name", "nt")
+    assert config_mod._split_editor_command(r'"C:\Program Files\VS Code\code.exe" --wait') == [
         r"C:\Program Files\VS Code\code.exe",
         "--wait",
     ]
-    assert cli_mod._split_editor_command(r"C:\Windows\notepad.exe") == [r"C:\Windows\notepad.exe"]
+    assert config_mod._split_editor_command(r"C:\Windows\notepad.exe") == [
+        r"C:\Windows\notepad.exe"
+    ]
+
+
+def test_format_config_renders_all_schema_keys_and_redacts_urls(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg = Config(
+        signing_key="/keys/fossils_ed25519",
+        trusted_fingerprints=("SHA256:aaa", "SHA256:bbb"),
+        remote="https://alice:topsecret@example.com/vault.git",
+        publish_remote="https://bob:pubsecret@example.com/public.git",
+        ots_verify_mode="bitcoin_rpc",
+        bitcoin_rpc_url="https://rpcuser:rpcpass@127.0.0.1:8332",
+    )
+
+    rendered = format_config(cfg_path, cfg)
+    lines = rendered.splitlines()
+    assert lines[0] == f"Config: {cfg_path}"
+
+    expected_order: list[str] = []
+    for section, fields in _SCHEMA.items():
+        expected_order.append(f"[{section}]")
+        for _, key, _ in fields:
+            expected_order.append(f"  {key:<20} = ")
+
+    assert len(lines) == 1 + len(expected_order)
+    for actual, prefix in zip(lines[1:], expected_order, strict=True):
+        assert actual.startswith(prefix), f"expected {actual!r} to start with {prefix!r}"
+
+    assert "topsecret" not in rendered
+    assert "pubsecret" not in rendered
+    assert "rpcpass" not in rendered
+    assert "https://***@example.com/vault.git" in rendered
+    assert "https://***@example.com/public.git" in rendered
+    assert "https://***@127.0.0.1:8332" in rendered
+    assert "trusted_fingerprints = SHA256:aaa, SHA256:bbb" in rendered
+    assert "age_identities       = (none)" in rendered
+    assert "work_branch          = (not set)" in rendered
+
+
+def test_config_edit_write_error_leaves_no_tempfiles(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sys
+
+    monkeypatch.chdir(tmp_git_repo)
+    monkeypatch.setenv("VISUAL", f'"{sys.executable}"')
+    repo = Repo.open(tmp_git_repo)
+    cfg_path = Config.path_for(repo)
+    fossils_dir = cfg_path.parent
+
+    orig_write_text = Path.write_text
+
+    def fail_tmp_write(self: Path, *args: object, **kwargs: object) -> int:
+        if self.name.startswith(".tmp-config-"):
+            raise OSError("simulated disk full")
+        return orig_write_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "write_text", fail_tmp_write)
+
+    assert main(["config", "edit"]) == 1
+    assert "simulated disk full" in capsys.readouterr().err
+    assert list(fossils_dir.glob(".tmp-config-*.toml")) == []
+
+
+def test_config_init_and_edit_reject_directory_and_symlink(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
+    cfg_path = Config.path_for(repo)
+
+    # Directory at config.toml is rejected by both init and edit with ConfigError (exit 2).
+    cfg_path.mkdir(parents=True)
+    with pytest.raises(ConfigError, match="directory"):
+        init_config(repo)
+    with pytest.raises(ConfigError, match="directory"):
+        edit_config(repo)
+    assert main(["config", "init"]) == 2
+    assert "directory" in capsys.readouterr().err
+    assert main(["config", "edit"]) == 2
+    assert "directory" in capsys.readouterr().err
+
+    # Symlink at config.toml is rejected by both init and edit with ConfigError (exit 2).
+    cfg_path.rmdir()
+    target = tmp_git_repo / "target.toml"
+    try:
+        cfg_path.symlink_to(target)
+    except OSError:
+        return
+    with pytest.raises(ConfigError, match="symlink"):
+        init_config(repo)
+    with pytest.raises(ConfigError, match="symlink"):
+        edit_config(repo)
+    assert main(["config", "init"]) == 2
+    assert "symlink" in capsys.readouterr().err
+    assert main(["config", "edit"]) == 2
+    assert "symlink" in capsys.readouterr().err
+    assert not target.exists()
 
 
 def test_find_repo_outside_git_raises_config_error(tmp_path: Path) -> None:
@@ -276,8 +386,6 @@ def test_find_repo_outside_git_raises_config_error(tmp_path: Path) -> None:
 
 
 def test_docs_config_example_matches_generated_template_and_schema() -> None:
-    from fossils.config import _SCHEMA, annotate_blank_config
-
     example_path = Path(__file__).resolve().parents[2] / "docs" / "config.example.toml"
     raw = example_path.read_text(encoding="utf-8")
     expected = annotate_blank_config(Config.blank().to_toml())

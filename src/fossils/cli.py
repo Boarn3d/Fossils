@@ -7,15 +7,13 @@ import contextlib
 import datetime
 import io
 import os
-import shlex
-import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
 from fossils import __version__
-from fossils.config import Config, annotate_blank_config
+from fossils.config import Config, edit_config, format_config, init_config
 from fossils.export import export_proof, export_proof_from_dir, verify_proof_dir
 from fossils.fsck import format_fsck, run_fsck
 from fossils.git import ConfigError, FossilsError, Repo, redact_url
@@ -248,55 +246,6 @@ def _format_stamp_report(report: StampReport, *, signer_fp: str | None = None) -
     return "\n".join(lines) if lines else "no pending requests to update"
 
 
-def _format_config(cfg_path: Path, cfg: Config) -> str:
-    def _opt(val: str | None) -> str:
-        return val if val is not None else "(not set)"
-
-    def _opt_list(vals: tuple[str, ...]) -> str:
-        return ", ".join(vals) if vals else "(none)"
-
-    return "\n".join(
-        [
-            f"Config: {cfg_path}",
-            "[keys]",
-            f"  signing_key          = {_opt(cfg.signing_key)}",
-            f"  trusted_fingerprints = {_opt_list(cfg.trusted_fingerprints)}",
-            f"  age_identities       = {_opt_list(cfg.age_identities)}",
-            f"  age_recipients       = {_opt_list(cfg.age_recipients)}",
-            "[sync]",
-            f"  work_branch          = {_opt(cfg.work_branch)}",
-            f"  remote               = {redact_url(cfg.remote) if cfg.remote else '(not set)'}",
-            f"  remote_branch        = {_opt(cfg.remote_branch)}",
-            f"  chunk_size_mib       = {cfg.chunk_size_mib}",
-            "[publish]",
-            f"  remote               = {redact_url(cfg.publish_remote) if cfg.publish_remote else '(not set)'}",
-            f"  branch               = {_opt(cfg.publish_branch)}",
-            "[ots]",
-            f"  backend              = {cfg.ots_backend}",
-            f"  verify_mode          = {cfg.ots_verify_mode}",
-            f"  quorum               = {cfg.ots_quorum}",
-            f"  public_sources       = {_opt_list(cfg.ots_public_sources)}",
-            f"  calendars            = {_opt_list(cfg.ots_calendars)}",
-            f"  bitcoin_rpc_url      = {redact_url(cfg.bitcoin_rpc_url) if cfg.bitcoin_rpc_url else '(not set)'}",
-            f"  bitcoin_rpc_cookie   = {_opt(cfg.bitcoin_rpc_cookie)}",
-            f"  bitcoin_rpc_user     = {_opt(cfg.bitcoin_rpc_user)}",
-            "[tools]",
-            f"  ots_bin              = {cfg.ots_bin}",
-            f"  age_bin              = {cfg.age_bin}",
-        ]
-    )
-
-
-def _split_editor_command(raw_editor: str) -> list[str]:
-    if os.name == "nt":
-        tokens = shlex.split(raw_editor, posix=False)
-        return [
-            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
-            for tok in tokens
-        ]
-    return shlex.split(raw_editor)
-
-
 @contextlib.contextmanager
 def _atomic_text_stage(dest: Path, *, prefix: str, suffix: str) -> Iterator[Path]:
     """Create a sibling temp file, yield its path, atomically replace `dest` on exit."""
@@ -323,14 +272,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
         return 0
 
     if args.action == "init":
-        if cfg_path.is_symlink():
-            raise ConfigError(f"refusing to initialize symlink config: {cfg_path}")
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with cfg_path.open("x", encoding="utf-8", newline="\n") as handle:
-                handle.write(annotate_blank_config(Config.blank().to_toml()))
-        except FileExistsError as exc:
-            raise ConfigError(f"config already exists: {cfg_path}") from exc
+        cfg_path = init_config(repo)
         print(
             f"created {cfg_path}\n"
             "edit it to choose your keys and remotes, then run `fossils config` to verify."
@@ -338,34 +280,8 @@ def _cmd_config(args: argparse.Namespace) -> int:
         return 0
 
     if args.action == "edit":
-        if cfg_path.is_symlink():
-            raise ConfigError(f"refusing to edit symlink config: {cfg_path}")
-        default_editor = "notepad" if os.name == "nt" else "vi"
-        raw_editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or default_editor
-        try:
-            editor_cmd = _split_editor_command(raw_editor)
-        except ValueError as exc:
-            raise ConfigError(f"invalid VISUAL/EDITOR command: {exc}") from exc
-        if not editor_cmd:
-            raise ConfigError("VISUAL/EDITOR is empty")
-
-        if cfg_path.exists():
-            try:
-                initial_text = cfg_path.read_text(encoding="utf-8")
-            except UnicodeDecodeError as exc:
-                raise ConfigError(f"cannot read config {cfg_path}: {exc}") from exc
-        else:
-            initial_text = annotate_blank_config(Config.blank().to_toml())
-        with _atomic_text_stage(cfg_path, prefix=".tmp-config-", suffix=".toml") as tmp_path:
-            tmp_path.write_text(initial_text, encoding="utf-8", newline="\n")
-            try:
-                proc = subprocess.run([*editor_cmd, str(tmp_path)], check=False)
-            except FileNotFoundError as exc:
-                raise FossilsError(f"editor not found: {editor_cmd[0]}") from exc
-            if proc.returncode != 0:
-                raise FossilsError(f"editor exited with status {proc.returncode}")
-            cfg = Config.from_repo(repo, path=tmp_path)
-        print(_format_config(cfg_path, cfg))
+        cfg = edit_config(repo)
+        print(format_config(cfg_path, cfg))
         return 0
 
     if not cfg_path.exists():
@@ -376,7 +292,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
         return 0
 
     cfg = Config.from_repo(repo)
-    print(_format_config(cfg_path, cfg))
+    print(format_config(cfg_path, cfg))
     return 0
 
 

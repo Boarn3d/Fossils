@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import shlex
+import subprocess
+import tempfile
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from fossils.git import ConfigError, Repo, WorkRepo
+from fossils.git import ConfigError, FossilsError, Repo, WorkRepo, redact_url
 from fossils.ots.verifier import DEFAULT_PUBLIC_QUORUM, DEFAULT_PUBLIC_SOURCES
 
 # Single schema mapping: section -> tuple of (Config attr, TOML key, field kind).
@@ -48,6 +52,8 @@ _SCHEMA: dict[str, tuple[tuple[str, str, str], ...]] = {
 _SECTION_KEYS: dict[str, frozenset[str]] = {
     sec: frozenset(key for _, key, _ in fields) for sec, fields in _SCHEMA.items()
 }
+
+_REDACTED_ATTRS: frozenset[str] = frozenset({"remote", "publish_remote", "bitcoin_rpc_url"})
 
 
 def _toml_str(val: str) -> str:
@@ -319,6 +325,99 @@ def annotate_blank_config(raw_toml: str) -> str:
             if after_key := _AFTER_KEY.get(key):
                 out.append(after_key)
     return "\n".join(out).rstrip() + "\n"
+
+
+def format_config(cfg_path: Path, cfg: Config) -> str:
+    """Format a `Config` for display directly from `_SCHEMA`, redacting URL credentials."""
+    key_width = max(len(key) for fields in _SCHEMA.values() for _, key, _ in fields)
+    lines = [f"Config: {cfg_path}"]
+    for section, fields in _SCHEMA.items():
+        lines.append(f"[{section}]")
+        for attr, key, _kind in fields:
+            val = getattr(cfg, attr)
+            if isinstance(val, tuple):
+                rendered = ", ".join(val) if val else "(none)"
+            elif val is None or (attr in _REDACTED_ATTRS and not val):
+                rendered = "(not set)"
+            elif isinstance(val, str) and attr in _REDACTED_ATTRS:
+                rendered = redact_url(val)
+            else:
+                rendered = str(val)
+            lines.append(f"  {key:<{key_width}} = {rendered}")
+    return "\n".join(lines)
+
+
+def _guard_config_path(cfg_path: Path, action: str) -> None:
+    if cfg_path.is_symlink():
+        raise ConfigError(f"refusing to {action} symlink config: {cfg_path}")
+    if cfg_path.is_dir():
+        raise ConfigError(f"config path is a directory: {cfg_path}")
+
+
+def _split_editor_command(raw_editor: str) -> list[str]:
+    if os.name == "nt":
+        tokens = shlex.split(raw_editor, posix=False)
+        return [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in tokens
+        ]
+    return shlex.split(raw_editor)
+
+
+def init_config(repo: Repo) -> Path:
+    """Create an annotated blank `.git/fossils/config.toml` template if absent."""
+    cfg_path = Config.path_for(repo)
+    _guard_config_path(cfg_path, "initialize")
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with cfg_path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(annotate_blank_config(Config.blank().to_toml()))
+    except FileExistsError as exc:
+        raise ConfigError(f"config already exists: {cfg_path}") from exc
+    return cfg_path
+
+
+def edit_config(repo: WorkRepo) -> Config:
+    """Open `.git/fossils/config.toml` in `$VISUAL`/`$EDITOR`, validate, and atomically replace."""
+    cfg_path = Config.path_for(repo)
+    _guard_config_path(cfg_path, "edit")
+    default_editor = "notepad" if os.name == "nt" else "vi"
+    raw_editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or default_editor
+    try:
+        editor_cmd = _split_editor_command(raw_editor)
+    except ValueError as exc:
+        raise ConfigError(f"invalid VISUAL/EDITOR command: {exc}") from exc
+    if not editor_cmd:
+        raise ConfigError("VISUAL/EDITOR is empty")
+
+    if cfg_path.exists():
+        try:
+            initial_text = cfg_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"cannot read config {cfg_path}: {exc}") from exc
+    else:
+        initial_text = annotate_blank_config(Config.blank().to_toml())
+
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_name = tempfile.mkstemp(prefix=".tmp-config-", suffix=".toml", dir=cfg_path.parent)
+    os.close(fd)
+    tmp_path = Path(raw_name)
+    replaced = False
+    try:
+        tmp_path.write_text(initial_text, encoding="utf-8", newline="\n")
+        try:
+            proc = subprocess.run([*editor_cmd, str(tmp_path)], check=False)
+        except FileNotFoundError as exc:
+            raise FossilsError(f"editor not found: {editor_cmd[0]}") from exc
+        if proc.returncode != 0:
+            raise FossilsError(f"editor exited with status {proc.returncode}")
+        cfg = Config.from_repo(repo, path=tmp_path)
+        os.replace(tmp_path, cfg_path)
+        replaced = True
+        return cfg
+    finally:
+        if not replaced:
+            tmp_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
