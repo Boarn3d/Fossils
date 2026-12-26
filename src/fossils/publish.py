@@ -427,7 +427,18 @@ def audit_public_branch(
         if fetched_head is None:
             raise ConflictError(f"remote public branch {target_branch!r} vanished during fetch")
         pub_repo.fsck_full()
-        _, _, remote_proofs = _parse_public_tip(pub_repo, fetched_head)
+        root_tree, _, remote_proofs = _parse_public_tip(pub_repo, fetched_head)
+        gitattributes_oid = pub_repo.resolve_ref(f"{root_tree}:.gitattributes")
+        if gitattributes_oid is not None:
+            actual_attrs = pub_repo.read_blobs_batch(
+                [gitattributes_oid],
+                max_sizes={gitattributes_oid: 1024},
+            )[gitattributes_oid]
+            if actual_attrs != _PUBLISH_GITATTRIBUTES:
+                raise VerificationError(
+                    "unexpected .gitattributes content in public branch root "
+                    f"(expected {_PUBLISH_GITATTRIBUTES!r})"
+                )
         if remote_proofs:
             trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
             for (m_hex, pid), materials in sorted(remote_proofs.items()):

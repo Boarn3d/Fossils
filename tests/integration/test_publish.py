@@ -1053,3 +1053,53 @@ def test_publish_gitattributes_preserves_lf_on_autocrlf_clone_and_accepts_legacy
     res2 = publish_proofs(repo, cfg, version=c2[:8], ots_backend=backend)
     assert b".gitattributes" in {e.path for e in bare_repo.ls_tree(res2.commit_oid)}
 
+
+def test_audit_public_branch_rejects_tampered_gitattributes_and_publish_heals_it(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """`audit_public_branch` rejects altered `.gitattributes`, while `publish_proofs` restores it."""
+    from fossils.git import TreeEntry
+    from fossils.publish import audit_public_branch
+
+    dev = _init_repo(tmp_path / "dev")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        publish_remote=bare_git_repo,
+        publish_branch="proofs",
+    )
+    c1 = _commit_file(dev, "a.md", b"v1\n", "v1")
+    backend = FakeOtsBackend(confirmed=True)
+    _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=899200)
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+
+    res1 = publish_proofs(repo, cfg, version=c1[:8], ots_backend=backend)
+
+    # Tamper `.gitattributes` to force CRLF conversions on Windows clones.
+    bare_repo = Repo(toplevel=bare_git_repo, common_dir=bare_git_repo)
+    bad_blob = bare_repo.hash_object_write(b"* text eol=crlf\n")
+    tampered_entries = [
+        TreeEntry("100644", "blob", bad_blob, b".gitattributes")
+        if e.path == b".gitattributes"
+        else e
+        for e in bare_repo.ls_tree(res1.commit_oid)
+    ]
+    tampered_tree = bare_repo.mktree(tampered_entries)
+    tampered_commit = bare_repo.commit_tree(tampered_tree, [res1.commit_oid], "tamper gitattributes")
+    bare_repo.update_refs_atomic([("refs/heads/proofs", tampered_commit, res1.commit_oid)])
+
+    with pytest.raises(VerificationError, match=r"\.gitattributes"):
+        audit_public_branch(repo, cfg, strict_ots=False, ots_backend=backend)
+
+    # Re-publishing restores canonical `* -text\n` so subsequent audits pass.
+    res2 = publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
+    assert not res2.nothing_to_publish
+    healed_oid = bare_repo.resolve_ref(f"{res2.commit_oid}:.gitattributes")
+    assert healed_oid is not None
+    assert bare_repo.read_blobs_batch([healed_oid])[healed_oid] == b"* -text\n"
+    audit = audit_public_branch(repo, cfg, strict_ots=False, ots_backend=backend)
+    assert audit.proof_count == 1
+
