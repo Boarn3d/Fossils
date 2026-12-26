@@ -1023,20 +1023,29 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
     with pytest.raises(ConfigError, match="invalid character in URL"):
         NativeOtsBackend(calendars=["https://cal.example/foo bar"])
 
-    # Empty host / invalid port fail cleanly as FossilsError/ConfigError/VerificationError (never raw ValueError).
+    # Empty host / invalid port / malformed IPv6 fail cleanly as FossilsError/ConfigError/VerificationError.
     with pytest.raises(ConfigError, match="unsupported URL scheme or host"):
         BitcoinCoreRpcVerifier(rpc_url="https://:443")
-    with pytest.raises(ConfigError, match="invalid port"):
+    with pytest.raises(ConfigError, match="invalid URL"):
         BitcoinCoreRpcVerifier(rpc_url="http://127.0.0.1:99999")
-    with pytest.raises(ConfigError, match="invalid port"):
+    with pytest.raises(ConfigError, match="invalid URL"):
         PublicQuorumVerifier(sources=["https://example.com:abc"], quorum=1)
+    with pytest.raises(FossilsError, match="invalid URL"):
+        _http_request("https://[::1")
+    with pytest.raises(ConfigError, match="invalid URL"):
+        NativeOtsBackend(calendars=["https://[::1"])
+    with pytest.raises(ConfigError, match="invalid URL"):
+        PublicQuorumVerifier(sources=["https://[::1"], quorum=1)
+    with pytest.raises(ConfigError, match="invalid URL") as bad_ipv6_exc:
+        BitcoinCoreRpcVerifier(rpc_url="https://alice:s3cr3t@[::1")
+    assert "s3cr3t" not in str(bad_ipv6_exc.value)
     bad_port_ots = serialize_ots_proof(
         Timestamp(
             msg=hashlib.sha256(b"bad-port").digest(),
             attestations=[PendingAttestation("https://alice.btc.calendar.opentimestamps.org:99999")],
         )
     )
-    with pytest.raises(VerificationError, match="invalid port"):
+    with pytest.raises(VerificationError, match="invalid URL"):
         NativeOtsBackend().upgrade(bad_port_ots)
 
     # HTTPS-only default rejects plaintext HTTP and omits HTTPHandler entirely.

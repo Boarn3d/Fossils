@@ -71,13 +71,13 @@ def parse_and_validate_url(
             f"invalid character in URL (printable ASCII without whitespace/backslash required): "
             f"{sanitize_remote_text(url)!r}"
         )
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise error_cls(f"unsupported URL scheme or host: {sanitize_remote_text(url)!r}")
     try:
+        parsed = urllib.parse.urlsplit(url)
         _ = parsed.port
     except ValueError as exc:
-        raise error_cls(f"invalid port in URL {sanitize_remote_text(url)!r}: {exc}") from exc
+        raise error_cls(f"invalid URL {sanitize_remote_text(url)!r}: {exc}") from exc
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise error_cls(f"unsupported URL scheme or host: {sanitize_remote_text(url)!r}")
     if parsed.username is not None or parsed.password is not None:
         raise error_cls(
             credential_error or f"credentials not allowed in {context}: {redact_url(url)!r}"
