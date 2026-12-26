@@ -279,7 +279,7 @@ def test_a12_non_fossils_remote_branch_rejected(
     repo = Repo.open(dev)
     rec = ensure_records_root(repo)
     repo.update_refs_atomic([(REMOTE_WORK_REF, c1, None), (REMOTE_RECORDS_REF, rec, None)])
-    cache_repo = Repo.open_bare(_outer_cache(repo))
+    cache_repo = Repo.init_bare(_outer_cache(repo))
     git(cache_repo.toplevel, "fetch", "--depth=1", str(bare_git_repo), f"refs/heads/main:{SYNCED_HEAD_REF}")
 
     for full_flag in (False, True):

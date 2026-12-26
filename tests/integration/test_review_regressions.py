@@ -907,6 +907,39 @@ def test_sync_crash_recovery_preserves_cache_and_retries_cleanly(
         with pytest.raises(FossilsError):
             session.fetch_outer_head(str(tmp_path / "offline-missing-remote.git"), fake_unfetched_oid)
         assert session.read_synced_state() == (saved_synced_head, "main")
+        # Mismatched object_format probes must also stay non-destructive when remote is unreachable.
+        assert session.read_synced_state(object_format="sha256") == (None, None)
+        with pytest.raises(FossilsError):
+            session.fetch_outer_head(str(tmp_path / "offline-missing-remote.git"), "f" * 64)
+        assert session.read_synced_state() == (saved_synced_head, "main")
+
+    # 4. Empty-remote epush stages first and swaps outer_cache.git only after push succeeds.
+    empty_256 = tmp_path / "empty-256.git"
+    Repo.init_bare(empty_256, object_format="sha256")
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=empty_256,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    cfg_256 = Config.from_repo(repo_a)
+    monkeypatch.setattr(
+        Repo,
+        "push_ref",
+        lambda *_a, **_kw: (_ for _ in ()).throw(FossilsError("simulated push failure")),
+    )
+    with pytest.raises(FossilsError, match="simulated push failure"):
+        epush(repo_a, cfg_256)
+    monkeypatch.undo()
+    with _SyncSession.open(repo_a, cfg_256, work_branch="main", remote_branch="main") as session:
+        assert session.read_synced_state() == (saved_synced_head, "main")
+
+    pushed = epush(repo_a, cfg_256)
+    assert len(pushed.outer_commit) == 64
+    with _SyncSession.open(repo_a, cfg_256, work_branch="main", remote_branch="main") as session:
+        assert session.read_synced_state(object_format="sha256") == (pushed.outer_commit, "main")
 
 
 def test_git_lfs_pointers_rejected_fail_closed_by_merkle_stamp_and_epush(

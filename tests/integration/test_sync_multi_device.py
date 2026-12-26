@@ -428,7 +428,7 @@ def test_epush_full_refuses_to_overwrite_non_fossils_code_branch(
             (REMOTE_RECORDS_REF, rec_root, None),
         ],
     )
-    outer_cache = Repo.open_bare(_outer_cache_dir(repo_a))
+    outer_cache = Repo.init_bare(_outer_cache_dir(repo_a))
     _git(
         outer_cache.toplevel,
         "fetch",

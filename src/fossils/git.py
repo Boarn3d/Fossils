@@ -463,27 +463,41 @@ class Repo:
         path: Path,
         *,
         object_format: str | None = None,
-        git_config: Mapping[str, str] | None = None,
-        rebuild: bool = False,
     ) -> Repo:
-        """Open a valid bare repo at `path`, or initialize/rebuild an isolated one."""
-        if not rebuild and (path / "HEAD").is_file():
-            probe = _run_git(
-                ["rev-parse", "--is-bare-repository", "--show-object-format"],
-                cwd=path,
-                check=False,
+        """Open an existing bare Git repository at `path` non-destructively."""
+        if not (path / "HEAD").is_file():
+            raise ConfigError(f"not a valid bare Git repository: {path}")
+        probe = _run_git(
+            ["rev-parse", "--is-bare-repository", "--show-object-format"],
+            cwd=path,
+            check=False,
+        )
+        lines = probe.stdout.splitlines()
+        if probe.returncode != 0 or len(lines) != 2 or lines[0].strip() != b"true":
+            raise ConfigError(f"not a valid bare Git repository: {path}")
+        actual_fmt = lines[1].decode("ascii", errors="replace").strip()
+        if object_format is not None and actual_fmt != object_format:
+            raise ConfigError(
+                f"bare Git repository object format mismatch at {path}: "
+                f"expected {object_format}, found {actual_fmt}"
             )
-            lines = probe.stdout.splitlines()
-            if probe.returncode == 0 and len(lines) == 2 and lines[0].strip() == b"true":
-                actual_fmt = lines[1].decode("ascii", errors="replace").strip()
-                if object_format is None or actual_fmt == object_format:
-                    return cls(
-                        toplevel=path,
-                        common_dir=path,
-                        _object_format=actual_fmt or None,
-                    )
+        return cls(
+            toplevel=path,
+            common_dir=path,
+            _object_format=actual_fmt or None,
+        )
 
-        rmtree_force(path, ignore_errors=True)
+    @classmethod
+    def init_bare(
+        cls,
+        path: Path,
+        *,
+        object_format: str | None = None,
+        git_config: Mapping[str, str] | None = None,
+    ) -> Repo:
+        """Initialize a new isolated bare Git repository at `path` (fails if `path` exists)."""
+        if path.exists() or path.is_symlink():
+            raise ConfigError(f"refusing to initialize bare Git repository over existing path: {path}")
         path.mkdir(parents=True, exist_ok=True)
         cmd = ["init", "--template=", "--bare"]
         if object_format is not None:
@@ -503,11 +517,10 @@ class Repo:
     ) -> Iterator[Repo]:
         """Yield an ephemeral isolated bare `Repo` that is cleaned up automatically on exit."""
         with temp_dir(prefix="fossils-repo-") as tmpdir:
-            yield cls.open_bare(
+            yield cls.init_bare(
                 tmpdir / "repo.git",
                 object_format=object_format,
                 git_config={"gc.auto": "0", "maintenance.auto": "false"},
-                rebuild=True,
             )
 
     def _git(

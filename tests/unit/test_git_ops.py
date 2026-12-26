@@ -327,10 +327,11 @@ def test_repo_factories_open_bare_and_temporary_lifecycle(
     assert isinstance(work, WorkRepo)
 
     bare_dir = tmp_path / "cache.git"
-    bare = Repo.open_bare(bare_dir, git_config={"core.compression": "0"})
+    bare = Repo.init_bare(bare_dir, git_config={"core.compression": "0"})
     assert type(bare) is Repo
     assert not isinstance(bare, WorkRepo)
     assert git(bare_dir, "config", "--local", "core.compression") == "0"
+    assert Repo.open_bare(bare_dir) == bare
 
     temp_path: Path | None = None
     with Repo.temporary() as temp_repo:
@@ -788,11 +789,50 @@ def test_list_refs_and_repo_identity_invariants(tmp_git_repo: Path, tmp_path: Pa
     assert repo.list_refs("refs/fossils/absent/") == {}
     assert repo.list_refs("refs/fossils/remote/\nbad") == {}
 
-    bare256 = Repo.open_bare(tmp_path / "b256.git", object_format="sha256")
+    bare256 = Repo.init_bare(tmp_path / "b256.git", object_format="sha256")
     assert bare256.object_format() == "sha256"
     reopened = Repo.open_bare(tmp_path / "b256.git", object_format="sha256")
     assert reopened.object_format() == "sha256"
     assert reopened == bare256
+
+
+def test_open_bare_and_init_bare_are_non_destructive(tmp_path: Path) -> None:
+    """`open_bare` strictly opens existing bare repos and `init_bare` refuses existing paths."""
+    missing = tmp_path / "missing.git"
+    with pytest.raises(ConfigError, match="not a valid bare Git repository"):
+        Repo.open_bare(missing)
+    assert not missing.exists()
+
+    bare_dir = tmp_path / "b256.git"
+    Repo.init_bare(bare_dir, object_format="sha256")
+    sentinel = bare_dir / "sentinel.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    # Existing path refuses init_bare without deleting files.
+    with pytest.raises(ConfigError, match="existing path"):
+        Repo.init_bare(bare_dir, object_format="sha1")
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+    # Object-format mismatch and corrupt config fail closed in open_bare without deleting files.
+    with pytest.raises(ConfigError, match="object format mismatch"):
+        Repo.open_bare(bare_dir, object_format="sha1")
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+    (bare_dir / "config").write_text("<<<corrupted", encoding="utf-8")
+    with pytest.raises(ConfigError, match="not a valid bare Git repository"):
+        Repo.open_bare(bare_dir)
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+    # Existing non-bare directory without HEAD is preserved by both open_bare and init_bare.
+    partial_dir = tmp_path / "partial.git"
+    partial_dir.mkdir()
+    partial_file = partial_dir / "keep.txt"
+    partial_file.write_text("keep", encoding="utf-8")
+    with pytest.raises(ConfigError, match="not a valid bare Git repository"):
+        Repo.open_bare(partial_dir)
+    with pytest.raises(ConfigError, match="existing path"):
+        Repo.init_bare(partial_dir)
+    assert partial_file.read_text(encoding="utf-8") == "keep"
 
 
 def test_read_tree_dag_returns_tree_entries_and_hash_tree_entries_matches_mktree(
@@ -802,7 +842,7 @@ def test_read_tree_dag_returns_tree_entries_and_hash_tree_entries_matches_mktree
     """`read_tree_dag` returns `TreeEntry` lists and `hash_tree_entries` matches `mktree`."""
     for repo, oid_len in (
         (Repo.open(tmp_git_repo), 20),
-        (Repo.open_bare(tmp_path / "sha256.git", object_format="sha256"), 32),
+        (Repo.init_bare(tmp_path / "sha256.git", object_format="sha256"), 32),
     ):
         blob_oid = repo.hash_object_write(b"payload\n")
         sub_entries = [TreeEntry("100755", "blob", blob_oid, b"run.sh")]
