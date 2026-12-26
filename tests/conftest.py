@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -385,14 +386,27 @@ def tmp_git_repo(tmp_path: Path) -> Path:
     return init_repo(tmp_path / "repo")
 
 
-@pytest.fixture
-def ssh_ed25519_key(tmp_path: Path) -> Path:
-    """Generate a temporary unencrypted OpenSSH Ed25519 key pair."""
-    key_path = tmp_path / "id_ed25519"
+@pytest.fixture(scope="session")
+def _session_ssh_ed25519_key(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Generate one real Ed25519 key pair per pytest worker; copied per test for isolation."""
+    key_dir = tmp_path_factory.mktemp("ssh-key-template")
+    key_path = key_dir / "id_ed25519"
     subprocess.run(
         ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-C", "test@host", "-q"],
         check=True,
         capture_output=True,
+    )
+    return key_path
+
+
+@pytest.fixture
+def ssh_ed25519_key(tmp_path: Path, _session_ssh_ed25519_key: Path) -> Path:
+    """Provide an isolated per-test copy of a real unencrypted OpenSSH Ed25519 key pair."""
+    key_path = tmp_path / "id_ed25519"
+    shutil.copy2(_session_ssh_ed25519_key, key_path)
+    shutil.copy2(
+        _session_ssh_ed25519_key.with_name(f"{_session_ssh_ed25519_key.name}.pub"),
+        key_path.with_name(f"{key_path.name}.pub"),
     )
     return key_path
 
@@ -410,10 +424,22 @@ def make_age_keypair(target_dir: Path, name: str = "age.key") -> tuple[str, Path
     return recipient, id_path
 
 
+@pytest.fixture(scope="session")
+def _session_age_keypair(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, Path]:
+    """Generate one real `age` key pair per pytest worker; copied per test for isolation."""
+    return make_age_keypair(tmp_path_factory.mktemp("age-key-template"))
+
+
 @pytest.fixture
-def age_keypair(tmp_path: Path) -> tuple[str, Path]:
-    """Generate a temporary real `age` key pair."""
-    return make_age_keypair(tmp_path)
+def age_keypair(
+    tmp_path: Path,
+    _session_age_keypair: tuple[str, Path],
+) -> tuple[str, Path]:
+    """Provide an isolated per-test copy of a real `age` key pair."""
+    recipient, src_path = _session_age_keypair
+    dst_path = tmp_path / "age.key"
+    shutil.copy2(src_path, dst_path)
+    return recipient, dst_path
 
 
 @pytest.fixture

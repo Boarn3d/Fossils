@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,7 @@ from conftest import (
     commit_file,
     git,
     init_repo,
+    make_age_keypair,
     write_config,
 )
 
@@ -56,27 +59,37 @@ _ALL_60_CASES = [
 ]
 
 
-@pytest.mark.parametrize(("mode", "work_rel", "records_rel"), _ALL_60_CASES)
-def test_table_c_epush_60_topology_cells(
-    mode: str,
-    work_rel: str,
-    records_rel: str,
-    tmp_path: Path,
-    bare_git_repo: Path,
-    age_keypair: tuple[str, Path],
-) -> None:
-    """Verify all 4 x 5 x 3 = 60 Table C work x records x mode combinations."""
-    _, identity = age_keypair
-    dev = init_repo(tmp_path / "dev")
+@dataclass(frozen=True)
+class _TableCBaseline:
+    """Pre-built Table C baseline repo + bare remote copied per cell for isolation."""
+
+    dev_dir: Path
+    vault_dir: Path
+    identity_path: Path
+    w0: str
+    w1: str
+    r0: str
+    r1: str
+    outer_before: str
+
+
+@pytest.fixture(scope="module")
+def _table_c_baseline(tmp_path_factory: pytest.TempPathFactory) -> _TableCBaseline:
+    """Build the common `(w0 -> w1, r0 -> r1)` + initial `epush --full` baseline once per worker."""
+    root = tmp_path_factory.mktemp("table-c-baseline")
+    vault = root / "remote.git"
+    vault.mkdir()
+    git(vault, "init", "--bare")
+    _, identity = make_age_keypair(root)
+    dev = init_repo(root / "dev")
     write_config(
         dev,
         work_branch="main",
-        remote=bare_git_repo,
+        remote=vault,
         remote_branch="main",
         age_identities=[identity],
     )
 
-    # Establish common ancestor commits on both work and records, then push baseline.
     w0 = commit_file(dev, "doc.md", b"w0\n", "w0")
     w1 = commit_file(dev, "doc.md", b"w1\n", "w1")
     repo = Repo.open(dev)
@@ -85,9 +98,47 @@ def test_table_c_epush_60_topology_cells(
     repo.update_refs_atomic([(RECORDS_REF, r1, None)])
     epush(repo, Config.from_repo(repo), full=True)
 
-    outer_before = git(bare_git_repo, "rev-parse", "refs/heads/main")
+    outer_before = git(vault, "rev-parse", "refs/heads/main")
     assert repo.resolve_ref(REMOTE_WORK_REF) == w1
     assert repo.resolve_ref(REMOTE_RECORDS_REF) == r1
+    return _TableCBaseline(
+        dev_dir=dev,
+        vault_dir=vault,
+        identity_path=identity,
+        w0=w0,
+        w1=w1,
+        r0=r0,
+        r1=r1,
+        outer_before=outer_before,
+    )
+
+
+@pytest.mark.parametrize(("mode", "work_rel", "records_rel"), _ALL_60_CASES)
+def test_table_c_epush_60_topology_cells(
+    mode: str,
+    work_rel: str,
+    records_rel: str,
+    tmp_path: Path,
+    _table_c_baseline: _TableCBaseline,
+) -> None:
+    """Verify all 4 x 5 x 3 = 60 Table C work x records x mode combinations."""
+    base = _table_c_baseline
+    bare_git_repo = tmp_path / "remote.git"
+    dev = tmp_path / "dev"
+    identity = tmp_path / "age.key"
+    shutil.copytree(base.vault_dir, bare_git_repo)
+    shutil.copytree(base.dev_dir, dev)
+    shutil.copy2(base.identity_path, identity)
+    write_config(
+        dev,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+
+    repo = Repo.open(dev)
+    w0, w1, r0, r1, outer_before = base.w0, base.w1, base.r0, base.r1, base.outer_before
 
     # Shape local work_branch relative to remote/work (w1)
     if work_rel == "ahead":
