@@ -763,3 +763,31 @@ def test_is_local_path_distinguishes_windows_paths_from_urls() -> None:
         "[2001:db8::1]:repos/vault.git",
     ):
         assert is_local_path(remote) is False, remote
+
+
+def test_list_refs_and_repo_identity_invariants(tmp_git_repo: Path, tmp_path: Path) -> None:
+    """`list_refs` returns all object types under a prefix; `object_format` & `is_ancestor` behave consistently."""
+    c1 = commit_file(tmp_git_repo, "a.txt", b"1", "c1")
+    repo = Repo.open(tmp_git_repo)
+    assert repo.object_format() == "sha1"
+    assert repo.is_ancestor(c1, c1) is True
+
+    blob_oid = repo.hash_object_write(b"meta\n")
+    repo.update_refs_atomic(
+        [
+            ("refs/fossils/remote/work", c1, None),
+            ("refs/fossils/remote/recipients", blob_oid, None),
+        ]
+    )
+    assert repo.list_refs("refs/fossils/remote/") == {
+        "refs/fossils/remote/work": c1,
+        "refs/fossils/remote/recipients": blob_oid,
+    }
+    assert repo.list_refs("refs/fossils/absent/") == {}
+    assert repo.list_refs("refs/fossils/remote/\nbad") == {}
+
+    bare256 = Repo.open_bare(tmp_path / "b256.git", object_format="sha256")
+    assert bare256.object_format() == "sha256"
+    reopened = Repo.open_bare(tmp_path / "b256.git", object_format="sha256")
+    assert reopened.object_format() == "sha256"
+    assert reopened == bare256

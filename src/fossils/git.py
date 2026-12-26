@@ -12,7 +12,7 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
@@ -439,25 +439,34 @@ class Repo:
 
     toplevel: Path
     common_dir: Path
+    _object_format: str | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def open(cls, cwd: Path | None = None) -> WorkRepo:
         """Open the enclosing user working repository."""
-        top_proc = _run_git(["rev-parse", "--show-toplevel"], cwd=cwd, check=False)
-        if top_proc.returncode != 0:
-            raise ConfigError("not inside a Git repository")
-
-        common_proc = _run_git(
-            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        proc = _run_git(
+            [
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-common-dir",
+                "--show-object-format",
+            ],
             cwd=cwd,
             check=False,
         )
-        if common_proc.returncode != 0:
-            raise ConfigError("failed to resolve Git common directory")
+        if proc.returncode != 0:
+            raise ConfigError("not inside a Git repository")
 
+        lines = proc.stdout.splitlines()
+        if len(lines) != 3:
+            raise ConfigError("failed to resolve Git repository paths")
+
+        fmt = lines[2].decode("ascii", errors="replace").strip() or None
         return WorkRepo(
-            toplevel=Path(os.fsdecode(top_proc.stdout.rstrip(b"\r\n"))),
-            common_dir=Path(os.fsdecode(common_proc.stdout.rstrip(b"\r\n"))),
+            toplevel=Path(os.fsdecode(lines[0])),
+            common_dir=Path(os.fsdecode(lines[1])),
+            _object_format=fmt,
         )
 
     @classmethod
@@ -471,14 +480,20 @@ class Repo:
     ) -> Repo:
         """Open a valid bare repo at `path`, or initialize/rebuild an isolated one."""
         if not rebuild and (path / "HEAD").is_file():
-            probe = _run_git(["rev-parse", "--is-bare-repository"], cwd=path, check=False)
-            if probe.returncode == 0 and probe.stdout.strip() == b"true":
-                if object_format is None:
-                    return cls(toplevel=path, common_dir=path)
-                fmt_proc = _run_git(["rev-parse", "--show-object-format"], cwd=path, check=False)
-                actual_fmt = fmt_proc.stdout.decode("ascii", errors="replace").strip()
-                if fmt_proc.returncode == 0 and actual_fmt == object_format:
-                    return cls(toplevel=path, common_dir=path)
+            probe = _run_git(
+                ["rev-parse", "--is-bare-repository", "--show-object-format"],
+                cwd=path,
+                check=False,
+            )
+            lines = probe.stdout.splitlines()
+            if probe.returncode == 0 and len(lines) == 2 and lines[0].strip() == b"true":
+                actual_fmt = lines[1].decode("ascii", errors="replace").strip()
+                if object_format is None or actual_fmt == object_format:
+                    return cls(
+                        toplevel=path,
+                        common_dir=path,
+                        _object_format=actual_fmt or None,
+                    )
 
         rmtree_force(path, ignore_errors=True)
         path.mkdir(parents=True, exist_ok=True)
@@ -489,7 +504,7 @@ class Repo:
         if git_config:
             for key, val in git_config.items():
                 _run_git(["config", "--local", key, val], cwd=path)
-        return cls(toplevel=path, common_dir=path)
+        return cls(toplevel=path, common_dir=path, _object_format=object_format)
 
     @classmethod
     @contextlib.contextmanager
@@ -534,6 +549,31 @@ class Repo:
         if not rev or any(ch in rev for ch in ("\x00", "\n", "\r")):
             return None
         return self.resolve_ref(f"{rev}^{{commit}}")
+
+    def list_refs(self, prefix: str) -> dict[str, str]:
+        """List `{refname: object_oid}` under `prefix` (any object type) in one `for-each-ref`."""
+        if not prefix or any(ch in prefix for ch in ("\x00", "\n", "\r")):
+            return {}
+        proc = self._git(
+            ["for-each-ref", "--format=%(refname)%00%(objectname)", "--", prefix],
+            check=False,
+        )
+        if proc.returncode != 0:
+            return {}
+        refs: dict[str, str] = {}
+        for raw_line in proc.stdout.split(b"\n"):
+            if not raw_line:
+                continue
+            parts = raw_line.split(b"\x00")
+            if len(parts) != 2 or not parts[1]:
+                continue
+            try:
+                refname = parts[0].decode("utf-8")
+                oid = parts[1].decode("ascii")
+            except UnicodeDecodeError:
+                continue
+            refs[refname] = oid
+        return refs
 
     def list_commit_refs(self, prefix: str) -> dict[str, str]:
         """List `{refname: commit_oid}` under `prefix` in one `git for-each-ref` call."""
@@ -667,6 +707,8 @@ class Repo:
         for label, val in (("ancestor", ancestor), ("descendant", descendant)):
             if not val or val.startswith("-") or any(ch in val for ch in ("\x00", "\n", "\r")):
                 raise FossilsError(f"invalid {label} revision: {val!r}")
+        if ancestor == descendant and _OID_RE.fullmatch(ancestor):
+            return True
         proc = self._git(["merge-base", "--is-ancestor", ancestor, descendant], check=False)
         if proc.returncode == 0:
             return True
@@ -1083,7 +1125,10 @@ class Repo:
 
     def object_format(self) -> str:
         """Return this repository's Git object format (`sha1` or `sha256`)."""
-        return self._git(["rev-parse", "--show-object-format"]).stdout.decode("ascii").strip()
+        if self._object_format is None:
+            fmt = self._git(["rev-parse", "--show-object-format"]).stdout.decode("ascii").strip()
+            object.__setattr__(self, "_object_format", fmt)
+        return self._object_format
 
     def fsck_full(self) -> None:
         """Run `git fsck --full`, raising VerificationError on any missing or corrupt object."""
