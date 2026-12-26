@@ -1,11 +1,11 @@
 # Fossils Roadmap
 
-This document outlines the planned engineering priorities after `v0.4.1`. It focuses on **what we are working on next and what we deliberately choose NOT to expand**, rather than speculative release dates.
+This document outlines the completed milestones and remaining engineering priorities. It focuses on **what we are working on next and what we deliberately choose NOT to expand**, rather than speculative release dates.
 
-## Current Baseline (`v0.4.1`)
+## Current Baseline (Post-`v0.5.0`)
 
-- Complete core workflow: Git-native Bitcoin timestamping (`stamp`, `merkle-v1` / `fossils-v2` with built-in pure-Python OTS v1 client + `BitcoinVerifier` RPC/quorum backends), `age`-encrypted multi-device sync (`epush` / `epull`), append-only G-Set proof records (`refs/fossils/records`), zero-leakage proof publishing (`publish`), full & selective standalone evidence export/verification (`export` / `verify`), and disaster-recovery drills (`fsck`).
-- Zero third-party Python runtime dependencies, executable state-transition sync test matrix ([docs/SYNC_MATRIX.md](./SYNC_MATRIX.md)), dual-verifier conformance tests (`fossils verify` vs. standalone `VERIFY.md`), and frozen cross-version golden vectors.
+- Complete core workflow: Git-native Bitcoin timestamping (`stamp`, `merkle-v1` / `fossils-v2` with built-in pure-Python OTS v1 client + `BitcoinVerifier` RPC/quorum backends), `age`-encrypted multi-device sync (`epush` / `epull`), append-only G-Set proof records (`refs/fossils/records`), zero-leakage proof publishing (`publish` with `.gitattributes` LF protection), full & selective standalone evidence export/verification (`export` / `verify`), offline bidirectional lookup (`search`), and disaster-recovery drills (`fsck`).
+- Zero third-party Python runtime dependencies, native Linux & Windows support (verified on Linux + sharded `windows-latest` CI), executable state-transition sync test matrix ([docs/SYNC_MATRIX.md](./SYNC_MATRIX.md)), dual-verifier conformance tests (`fossils verify` vs. standalone `VERIFY.md`), frozen cross-version golden vectors, and practical troubleshooting docs ([docs/FAQ.md](./FAQ.md)).
 
 ## Scope Freeze & Anti-Bloat Principle
 
@@ -31,23 +31,20 @@ Fossils' core functional scope is **feature-complete**. Every additional subsyst
 - Pluggable `BitcoinVerifier` with `BitcoinCoreRpcVerifier` (local/SSH-tunnel/LAN/Tailscale Bitcoin Core node, zero third-party trust) and `PublicQuorumVerifier` (default 3-of-4 independent public APIs with 80-byte PoW header checks and fail-closed disagreement handling).
 - Explicit `--offline` mode and transparent verification-source reporting across `verify`, `fsck`, and `status`.
 
+### 3. Codebase Tightening & Maintenance Hygiene *(Completed)*
+
+- Reduced accidental complexity in the largest modules (`sync.py`, `records.py`, `cli.py`, `ots/verifier.py`, `git.py`) by flattening flows, unifying batched Git plumbing (`_cat_file_batch`, batched ref/tree lookups), and eliminating redundant paths without mechanical file-splitting or new abstractions.
+- Added offline bidirectional commit/proof lookup (`fossils search` with streaming atomic CSV export), strict unambiguous version selectors, and richer `status` output.
+
+### 4. Native Windows Support (`windows-latest` CI) *(Completed)*
+
+- Portable repo locking (`fcntl` / `msvcrt` with fail-closed `EACCES` handling), stdlib capability detection (zero `sys.platform` branches in `src/fossils/`), read-only `.git/objects/*` temp cleanup (`onexc`), `os.O_BINARY` file hashing, Windows drive-letter/`file://` URL normalization, `export` directory replacement, and safe non-UTF-8 (GBK/cp1252) stdio handling.
+- Cross-platform line-ending defense-in-depth: public `proofs` branches ship root `.gitattributes` (`* -text`), `fsck --publish` audits its content, both verifiers emit explicit CRLF diagnostics, and `docs/FAQ.md` documents Windows/CRLF pitfalls.
+- Sharded `windows-latest` CI coverage alongside Linux Python 3.12/3.13, Ruff lint, and wheel build checks.
+
 ---
 
-## Active Priorities (In Order)
-
-### 3. Codebase Tightening & Maintenance Hygiene
-
-Before expanding platform coverage, reduce accidental complexity in the largest existing modules (`sync.py`, `records.py`, `cli.py`, `ots/verifier.py`) by removing redundant paths and keeping flows flat—strictly deletion and simplification, without mechanical file-splitting or new abstractions.
-
-### 4. Native Windows Support (`windows-latest` CI)
-
-Extend Fossils beyond Linux with native Windows support and `windows-latest` CI coverage (directly simplified by Priority 2 removing the external `ots` CLI requirement, leaving only `git`, `age`, and Windows built-in OpenSSH `ssh-keygen`):
-
-- Replace POSIX-only `fcntl` repo locking (`git.py`) and guard POSIX-only `start_new_session=True` / `SSH_ASKPASS=/bin/false` / `pty` test helpers.
-- Handle read-only `.git/objects/pack/*` files during temporary directory cleanup (`onexc` permission clearing).
-- Make `export.py` directory replacement and permissions cross-platform (avoiding POSIX `umask`/`chmod` assumptions and Windows `os.replace` over existing directories).
-- Make `config edit` editor defaults/argument splitting and `file://` URL normalization platform-aware.
-- Verify `core.autocrlf=false` line-ending preservation and Windows reserved filename guards on native Windows CI.
+## Active Priorities
 
 ### 5. Lightweight Onboarding & Packaging Polish
 
@@ -62,4 +59,4 @@ Keep onboarding friction low without adding new subsystems:
 ## Explicitly Deferred
 
 - **Scale profiling & OS-level crash/fault injection**: Benchmarking 1,000+ deltas / 10,000+ proofs and testing hard `SIGKILL` / ENOSPC scenarios prior to `v1.0`.
-- **macOS native support**: Deferred until hardware/need arises; expected to follow naturally once Windows + Linux portability is in place.
+- **macOS native support**: Deferred until hardware/need arises; expected to work naturally given stdlib capability detection across `src/fossils/`.
