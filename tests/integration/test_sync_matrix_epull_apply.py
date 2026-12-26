@@ -16,7 +16,7 @@ from conftest import (
 )
 
 from fossils.config import Config
-from fossils.git import ConflictError, FossilsError, Repo, TreeEntry, VerificationError
+from fossils.git import ConfigError, ConflictError, FossilsError, Repo, TreeEntry, VerificationError
 from fossils.records import RECORDS_REF, load_records_map
 from fossils.signing import derive_public_key, public_key_fingerprint
 from fossils.sync import REMOTE_RECORDS_REF, REMOTE_WORK_REF, epull, epush
@@ -220,11 +220,28 @@ def test_e12_e13_e14_e15_e16_e17_e18_e19_records_degradation_strict_precedence_a
     r_wfp = epull(Repo.open(b_wrong_fp), Config.from_repo(Repo.open(b_wrong_fp)), strict=False, ots_backend=backend_ok)
     assert r_wfp.records_status == "deferred"
     assert (b_wrong_fp / "doc.md").read_bytes() == b"v1\n"
-    with pytest.raises(VerificationError, match="deferred") as exc_e14:
+    with pytest.raises(VerificationError, match="untrusted author public key fingerprint") as exc_e14:
         epull(Repo.open(b_wrong_fp), Config.from_repo(Repo.open(b_wrong_fp)), strict=True, ots_backend=backend_ok)
     assert exc_e14.value.exit_code == 3
 
-    # E15 + E18: OTS node unavailable + dirty worktree -> strict raises VerificationError(3) BEFORE dirty ConflictError(4)!
+    # Missing signing key config -> non-strict defers, strict preserves original ConfigError (exit 2).
+    b_bad_cfg = init_repo(tmp_path / "b_bad_cfg")
+    write_config(
+        b_bad_cfg,
+        signing_key=b_bad_cfg / "missing.key",
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    r_bcfg = epull(Repo.open(b_bad_cfg), Config.from_repo(Repo.open(b_bad_cfg)), strict=False, ots_backend=backend_ok)
+    assert r_bcfg.records_status == "deferred"
+    assert r_bcfg.deferred_reason is not None
+    with pytest.raises(ConfigError) as exc_bcfg:
+        epull(Repo.open(b_bad_cfg), Config.from_repo(Repo.open(b_bad_cfg)), strict=True, ots_backend=backend_ok)
+    assert exc_bcfg.value.exit_code == 2
+
+    # E15 + E18: OTS node unavailable + dirty worktree -> strict propagates original FossilsError(1) BEFORE dirty ConflictError(4)!
     b_ots = init_repo(tmp_path / "b_ots")
     (b_ots / "dirty.txt").write_bytes(b"unsaved\n")
     write_config(
@@ -238,9 +255,10 @@ def test_e12_e13_e14_e15_e16_e17_e18_e19_records_degradation_strict_precedence_a
     r_ots = epull(Repo.open(b_ots), Config.from_repo(Repo.open(b_ots)), strict=False, ots_backend=backend_down)
     assert r_ots.records_status == "deferred"
     assert r_ots.work_status == "dirty_skipped"
-    with pytest.raises(VerificationError, match="deferred") as exc_e18:
+    with pytest.raises(FossilsError, match="Bitcoin node unavailable") as exc_e18:
         epull(Repo.open(b_ots), Config.from_repo(Repo.open(b_ots)), strict=True, ots_backend=backend_down)
-    assert exc_e18.value.exit_code == 3
+    assert type(exc_e18.value) is FossilsError
+    assert exc_e18.value.exit_code == 1
 
     # Clean worktree & node online -> recovers cleanly!
     (b_ots / "dirty.txt").unlink()
@@ -290,7 +308,7 @@ def test_e12_e13_e14_e15_e16_e17_e18_e19_records_degradation_strict_precedence_a
     r_gset = epull(repo_b_ots, Config.from_repo(repo_b_ots), strict=False, ots_backend=backend_ok)
     assert r_gset.records_status == "deferred"
     assert h1 in load_records_map(repo_b_ots, repo_b_ots.resolve_ref(RECORDS_REF) or "").proofs
-    with pytest.raises(VerificationError, match="deferred") as exc_e17:
+    with pytest.raises(VerificationError, match="G-Set violation") as exc_e17:
         epull(repo_b_ots, Config.from_repo(repo_b_ots), strict=True, ots_backend=backend_ok)
     assert exc_e17.value.exit_code == 3
 
@@ -336,7 +354,7 @@ def test_e12_e13_e14_e15_e16_e17_e18_e19_records_degradation_strict_precedence_a
     assert r_c.work_status == "checked_out"
     assert (b_corrupt / "manuscript.md").read_bytes() == b"safe text\n"
     assert Repo.open(b_corrupt).resolve_ref(REMOTE_RECORDS_REF) == bad_rec
-    with pytest.raises(VerificationError, match="deferred") as exc_e16:
+    with pytest.raises(VerificationError, match="unexpected non-tree entry") as exc_e16:
         epull(Repo.open(b_corrupt), Config.from_repo(Repo.open(b_corrupt)), strict=True, ots_backend=backend_ok)
     assert exc_e16.value.exit_code == 3
     assert c1 is not None

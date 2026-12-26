@@ -17,6 +17,7 @@ from conftest import (
     write_config,
 )
 
+from fossils import records as records_mod
 from fossils.config import Config
 from fossils.merkle import MerkleTree, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.git import (
@@ -32,6 +33,7 @@ from fossils.records import (
     PROOF_MAX_SIZES,
     RECORDS_REF,
     ProofMaterials,
+    PulledRecordsPlan,
     RecordsCommit,
     align_digests_to_commits,
     build_proofs_subtree,
@@ -41,9 +43,9 @@ from fossils.records import (
     load_records_map,
     normalize_snapshot_tree,
     parse_version_selector,
+    prepare_pulled_records,
     read_proofs_subtree_batch,
     select_earliest_proof,
-    sync_pulled_records,
     validate_digest_merkle_v1,
     validate_normalized_snapshot,
     verify_proof_materials,
@@ -1071,7 +1073,7 @@ def test_select_earliest_proof_picks_earliest_and_fails_closed(
             )
 
 
-def test_sync_pulled_records_returns_synced_when_oids_match(
+def test_prepare_pulled_records_returns_synced_when_oids_match(
     tmp_git_repo: Path,
     ssh_ed25519_key: Path,
 ) -> None:
@@ -1091,8 +1093,69 @@ def test_sync_pulled_records_returns_synced_when_oids_match(
     records_oid = repo.resolve_ref(RECORDS_REF)
     assert records_oid is not None
 
-    assert sync_pulled_records(repo, cfg, records_oid, ots_backend=backend) == ("synced", (), None)
+    assert prepare_pulled_records(repo, cfg, records_oid, ots_backend=backend) == PulledRecordsPlan(
+        status="synced", expected_local_oid=records_oid
+    )
     assert repo.resolve_ref(RECORDS_REF) == records_oid
+
+
+def test_prepare_pulled_records_initial_pull_loads_remote_once_and_propagates_errors(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    c1 = commit_files(tmp_git_repo, {"doc.md": b"chapter 1\n"})
+    repo = Repo.open(tmp_git_repo)
+    backend = FakeOtsBackend(block_height=800011)
+    fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    trusted = frozenset({fp})
+
+    admit_proof_for_test(
+        repo,
+        commit_oid=c1,
+        materials=_make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=800011),
+        trusted_fps=trusted,
+        ots_backend=backend,
+    )
+    remote_oid = repo.resolve_ref(RECORDS_REF)
+    assert remote_oid is not None
+    git(repo.toplevel, "update-ref", "-d", RECORDS_REF)
+
+    write_config(tmp_git_repo, trusted_fingerprints=[fp])
+    cfg = Config.from_repo(repo)
+    orig_load = records_mod.load_records_map
+    load_calls: list[str] = []
+
+    def _counting_load(r: Repo, treeish: str) -> records_mod.RecordsMap:
+        load_calls.append(treeish)
+        return orig_load(r, treeish)
+
+    monkeypatch.setattr(records_mod, "load_records_map", _counting_load)
+    plan = prepare_pulled_records(repo, cfg, remote_oid, ots_backend=backend)
+    assert plan == PulledRecordsPlan(
+        status="initialized", expected_local_oid=None, target_oid=remote_oid
+    )
+    assert repo.resolve_ref(RECORDS_REF) is None
+    assert load_calls == [remote_oid]
+    monkeypatch.undo()
+
+    # Empty trust set yields untrusted_pending with fingerprints without mutating the ref.
+    write_config(tmp_git_repo)
+    untrusted_plan = prepare_pulled_records(
+        repo, Config.from_repo(repo), remote_oid, ots_backend=backend
+    )
+    assert untrusted_plan == PulledRecordsPlan(
+        status="untrusted_pending",
+        expected_local_oid=None,
+        target_oid=None,
+        untrusted_fingerprints=(fp,),
+    )
+    assert repo.resolve_ref(RECORDS_REF) is None
+
+    # ConfigError from missing signing key propagates directly instead of being deferred.
+    write_config(tmp_git_repo, signing_key=tmp_git_repo / "missing_key")
+    with pytest.raises(ConfigError):
+        prepare_pulled_records(repo, Config.from_repo(repo), remote_oid, ots_backend=backend)
 
 
 def test_validate_records_history_valid_paths_and_diverged_deltas(
@@ -1156,8 +1219,13 @@ def test_validate_records_history_valid_paths_and_diverged_deltas(
     git(repo.toplevel, "update-ref", RECORDS_REF, local_oid)
 
     RecordsCommit.load(repo, remote_oid).validate_history(since=local_oid)
-    status, _, err = sync_pulled_records(repo, cfg, remote_oid, ots_backend=backend)
-    assert (status, err) == ("merged", None)
+    plan = prepare_pulled_records(repo, cfg, remote_oid, ots_backend=backend)
+    assert plan.status == "merged"
+    assert plan.expected_local_oid == local_oid
+    assert plan.target_oid is not None
+    assert plan.untrusted_fingerprints == ()
+    assert repo.resolve_ref(RECORDS_REF) == local_oid
+    repo.update_refs_atomic([(RECORDS_REF, plan.target_oid, plan.expected_local_oid)])
 
     merged_oid = repo.resolve_ref(RECORDS_REF)
     assert merged_oid is not None
@@ -1166,7 +1234,9 @@ def test_validate_records_history_valid_paths_and_diverged_deltas(
     # Empty ranges (tip == since and tip ancestor of since) validate tip cleanly.
     merged_rec.validate_history(since=merged_oid)
     RecordsCommit.load(repo, local_oid).validate_history(since=merged_oid)
-    assert sync_pulled_records(repo, cfg, local_oid, ots_backend=backend) == ("ahead", (), None)
+    assert prepare_pulled_records(repo, cfg, local_oid, ots_backend=backend) == PulledRecordsPlan(
+        status="ahead", expected_local_oid=merged_oid
+    )
 
 
 def test_validate_records_history_rejects_gset_violations(
@@ -1288,11 +1358,10 @@ def test_validate_records_history_rejects_gset_violations(
         with pytest.raises(VerificationError, match="G-Set violation"):
             RecordsCommit.load(repo, bad_leaf_commit).validate_history()
 
-    # 5. Diverged remote branch containing a dropped proof is rejected by sync_pulled_records.
+    # 5. Diverged remote branch containing a dropped proof is rejected by prepare_pulled_records.
     diverged_drop = repo.commit_tree(only_h2_tree, [c1_rec], "diverged drop h1")
-    status, _, err = sync_pulled_records(repo, cfg, diverged_drop, ots_backend=backend)
-    assert status == "deferred"
-    assert err is not None and "G-Set violation" in err
+    with pytest.raises(VerificationError, match="G-Set violation"):
+        prepare_pulled_records(repo, cfg, diverged_drop, ots_backend=backend)
 
 
 def test_align_digests_and_normalize_snapshot_tree_agree_on_canonical_rules(

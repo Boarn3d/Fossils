@@ -1184,9 +1184,10 @@ def test_epull_strict_raises_explicit_errors_and_recovers_after_fixing_condition
         age_identities=[identity],
         trusted_fingerprints=[author_fp],
     )
-    with pytest.raises(VerificationError, match="verification deferred") as exc_def:
+    with pytest.raises(FossilsError, match="Bitcoin node unavailable") as exc_def:
         epull(repo_b, Config.from_repo(repo_b), strict=True, ots_backend=backend_offline)
-    assert exc_def.value.exit_code == 3
+    assert type(exc_def.value) is FossilsError
+    assert exc_def.value.exit_code == 1
     assert repo_b.resolve_ref("refs/heads/main") is None
     assert repo_b.resolve_ref(RECORDS_REF) is None
     assert not (dev_b / "doc.md").exists()
