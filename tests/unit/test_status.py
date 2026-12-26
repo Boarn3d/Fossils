@@ -554,3 +554,130 @@ def test_cli_status_succeeds_on_gbk_and_cp1252_stdout_with_unicode_subject(
         assert c1[:8] in decoded
         if enc == "gbk":
             assert "中文记录" in decoded
+
+
+def test_pending_rejects_symlinks_and_oversized_meta_json(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """`list_pending_entries` and `audit_pending_items` reject symlinks and oversized `meta.json`."""
+    import json
+
+    from fossils.stamp import PendingSummary, audit_pending_items, list_pending_entries
+
+    repo = Repo.open(tmp_git_repo)
+    pending_root = repo.common_dir / "fossils" / "pending"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    # Healthy pending entry to verify fault isolation in list_pending_entries.
+    good_dir = pending_root / "req-good"
+    good_dir.mkdir(parents=True)
+    (good_dir / "meta.json").write_text(
+        json.dumps({"digest_hex": "a" * 64}),
+        encoding="utf-8",
+    )
+
+    # Oversized meta.json (> 16 KiB).
+    oversized_dir = pending_root / "req-oversized"
+    oversized_dir.mkdir(parents=True)
+    (oversized_dir / "meta.json").write_text(
+        json.dumps({"digest_hex": "b" * 64, "pad": "x" * (16 * 1024)}),
+        encoding="utf-8",
+    )
+
+    # Symlinked meta.json (with wrong-type digest_hex to prove symlink is rejected before JSON parse)
+    # and symlinked pending request directory.
+    ext_meta = outside / "bad_type_meta.json"
+    ext_meta.write_text(json.dumps({"digest_hex": 12345}), encoding="utf-8")
+    ext_req = outside / "ext_req"
+    ext_req.mkdir()
+    (ext_req / "meta.json").write_text(
+        json.dumps({"digest_hex": "cafebabe" * 8}),
+        encoding="utf-8",
+    )
+
+    file_link_dir = pending_root / "req-file-link"
+    file_link_dir.mkdir(parents=True)
+    symlinks_created = True
+    try:
+        (file_link_dir / "meta.json").symlink_to(ext_meta)
+        (pending_root / "req-dir-link").symlink_to(ext_req, target_is_directory=True)
+    except OSError:
+        symlinks_created = False
+        file_link_dir.rmdir()
+
+    entries = {e.request_id: e for e in list_pending_entries(repo)}
+    assert entries["req-good"] == PendingSummary(
+        request_id="req-good",
+        digest_hex="a" * 64,
+        commit_oid=None,
+        unreadable=False,
+    )
+    assert entries["req-oversized"] == PendingSummary(
+        request_id="req-oversized",
+        digest_hex=None,
+        commit_oid=None,
+        unreadable=True,
+    )
+    if symlinks_created:
+        assert entries["req-file-link"] == PendingSummary(
+            request_id="req-file-link",
+            digest_hex=None,
+            commit_oid=None,
+            unreadable=True,
+        )
+        assert entries["req-dir-link"] == PendingSummary(
+            request_id="req-dir-link",
+            digest_hex=None,
+            commit_oid=None,
+            unreadable=True,
+        )
+
+    _, audit_errors = audit_pending_items(repo)
+    err_map = dict(audit_errors)
+    assert "exceeds maximum allowed" in err_map["req-oversized"]
+    if symlinks_created:
+        assert "symlink" in err_map["req-file-link"]
+        assert "invalid meta.json field" not in err_map["req-file-link"]
+        assert "symlink" in err_map["req-dir-link"]
+
+
+def test_symlinked_pending_root_fails_closed_for_audit_and_stamp_but_not_status(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+) -> None:
+    """A symlinked `.git/fossils/pending` root fails closed in audit/stamp while status stays safe."""
+    import json
+
+    from conftest import FakeOtsBackend
+
+    from fossils.config import Config
+    from fossils.git import VerificationError
+    from fossils.stamp import audit_pending_items, list_pending_entries, stamp
+
+    repo = Repo.open(tmp_git_repo)
+    ext_pending = tmp_path / "ext_pending"
+    (ext_pending / "req-ext").mkdir(parents=True)
+    (ext_pending / "req-ext" / "meta.json").write_text(
+        json.dumps({"digest_hex": "deadbeef" * 8}),
+        encoding="utf-8",
+    )
+
+    pending_root = repo.common_dir / "fossils" / "pending"
+    pending_root.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        pending_root.symlink_to(ext_pending, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks not supported in this environment")
+
+    assert list_pending_entries(repo) == ()
+    status_report = collect_status(tmp_git_repo)
+    assert status_report.pending_items == ()
+    assert "deadbeef" not in format_status(status_report)
+
+    with pytest.raises(VerificationError, match="symlink"):
+        audit_pending_items(repo)
+
+    with pytest.raises(VerificationError, match="symlink"):
+        stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=FakeOtsBackend())

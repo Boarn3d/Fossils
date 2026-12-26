@@ -56,6 +56,7 @@ from fossils.signing import (
 
 PENDING_REF_PREFIX = "refs/fossils/pending/"
 PENDING_EXIT_CODE = 5
+_PENDING_META_MAX_BYTES = 16 * 1024
 
 
 @dataclass(frozen=True)
@@ -130,10 +131,14 @@ def _read_pending_signer_fingerprint(req_dir: Path) -> str | None:
 
 def _iter_pending_dirs(repo: Repo) -> list[Path]:
     root = _pending_root(repo)
+    if root.is_symlink():
+        raise VerificationError(f"pending directory must not be a symlink: {root}")
     if not root.is_dir():
         return []
     return sorted(
-        child for child in root.iterdir() if child.is_dir() and not child.name.startswith(".")
+        child
+        for child in root.iterdir()
+        if not child.name.startswith(".") and (child.is_symlink() or child.is_dir())
     )
 
 
@@ -144,7 +149,10 @@ def list_pending_ids(repo: Repo) -> tuple[str, ...]:
 
 def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
     """Return read-only summaries for local pending directories without failing on bad items."""
-    pending_dirs = _iter_pending_dirs(repo)
+    try:
+        pending_dirs = _iter_pending_dirs(repo)
+    except VerificationError:
+        return ()
     if not pending_dirs:
         return ()
     pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
@@ -153,7 +161,12 @@ def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
         req_id = req_dir.name
         ref_commit = pending_refs.get(f"{PENDING_REF_PREFIX}{req_id}")
         try:
-            meta = json.loads((req_dir / "meta.json").read_text(encoding="utf-8"))
+            if req_dir.is_symlink():
+                raise VerificationError(f"pending directory must not be a symlink: {req_id}")
+            raw_meta = read_bounded_regular_file(
+                req_dir / "meta.json", _PENDING_META_MAX_BYTES
+            ).decode("utf-8")
+            meta = json.loads(raw_meta)
             if not isinstance(meta, dict):
                 raise ValueError("not a JSON object")
             raw_digest = meta.get("digest_hex")
@@ -168,7 +181,7 @@ def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
                     signer_fingerprint=_read_pending_signer_fingerprint(req_dir),
                 )
             )
-        except (OSError, UnicodeDecodeError, ValueError):
+        except (FossilsError, OSError, UnicodeDecodeError, ValueError):
             entries.append(
                 PendingSummary(
                     request_id=req_id,
@@ -220,12 +233,15 @@ def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:
 
 
 def _read_pending_dir(req_dir: Path) -> tuple[dict[str, str], ProofMaterials]:
+    if req_dir.is_symlink():
+        raise VerificationError(f"pending directory must not be a symlink: {req_dir.name}")
+    if not req_dir.is_dir():
+        raise VerificationError(f"pending directory does not exist: {req_dir.name}")
     meta_path = req_dir / "meta.json"
-    if not meta_path.is_file():
-        raise VerificationError(f"missing meta.json in pending directory: {req_dir.name}")
+    raw_meta = read_bounded_regular_file(meta_path, _PENDING_META_MAX_BYTES)
     try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        meta = json.loads(raw_meta.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise VerificationError(f"invalid meta.json in pending directory: {req_dir.name}") from exc
 
     if not isinstance(meta, dict):
@@ -411,6 +427,8 @@ def stamp(
             signed_ots = backend.stamp(digest_bytes + work_sig)
 
             pending_root = _pending_root(repo)
+            if pending_root.is_symlink():
+                raise VerificationError(f"pending directory must not be a symlink: {pending_root}")
             pending_root.mkdir(parents=True, exist_ok=True)
             stage_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=pending_root))
             meta_obj = {"request_id": request_id, "commit_oid": commit_oid, "digest_hex": m_hex}
