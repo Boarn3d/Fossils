@@ -10,7 +10,7 @@ import urllib.parse
 from collections.abc import Sequence
 
 from fossils.git import ConfigError, FossilsError, VerificationError, redact_url
-from fossils.ots._http import http_request, parse_and_validate_url
+from fossils.ots._http import HttpStatusError, http_request, parse_and_validate_url
 from fossils.ots.verifier import (
     BitcoinVerifier,
     BlockHeader,
@@ -72,9 +72,8 @@ def _calendar_request(
     method: str,
     timeout: float,
     body: bytes | None = None,
-    allow_404: bool = False,
     allow_http: bool = False,
-) -> bytes | None:
+) -> bytes:
     """Perform a hardened, bounded HTTP request against an OTS calendar server."""
     headers = {"Accept": _OTS_ACCEPT}
     if body is not None:
@@ -86,13 +85,10 @@ def _calendar_request(
         body=body,
         timeout=timeout,
         max_bytes=MAX_OTS_BYTES,
-        allow_404=allow_404,
-        allow_http=allow_http,
+        allow_http="localhost" if allow_http else "none",
         bypass_proxy=False,
         error_context=f"calendar {redact_url(calendar_url)}",
     )
-    if data is None:
-        return None
     if not data:
         raise VerificationError(f"empty response from calendar {redact_url(calendar_url)}")
     return data
@@ -218,7 +214,6 @@ class NativeOtsBackend:
                 cal = futures[future]
                 try:
                     fragment_bytes = future.result()
-                    assert fragment_bytes is not None
                     fragment_ts = parse_ots_fragment(fragment_bytes, commitment)
                     if fragment_ts.bitcoin_attestations():
                         raise VerificationError(
@@ -311,7 +306,6 @@ class NativeOtsBackend:
                     f"/timestamp/{commit_hex}",
                     method="GET",
                     timeout=self._timeout,
-                    allow_404=True,
                     allow_http=self._allow_localhost_http,
                 ): (commit_msg, node_paths, cal_url)
                 for (cal_url, commit_hex), (commit_msg, node_paths) in grouped_tasks.items()
@@ -320,13 +314,16 @@ class NativeOtsBackend:
                 commit_msg, node_paths, cal_url = futures[future]
                 try:
                     fragment_bytes = future.result()
-                    if fragment_bytes is None:
-                        reachable += 1
-                        continue
                     fragment_ts = parse_ots_fragment(fragment_bytes, commit_msg)
                     for _, pending in fragment_ts.iter_pending_nodes():
                         self._validate_whitelisted_pending_uri(pending.uri)
                     btc_atts = fragment_ts.bitcoin_attestations()
+                except HttpStatusError as exc:
+                    if exc.status == 404:
+                        reachable += 1
+                        continue
+                    errors.append(f"{redact_url(cal_url)}: {exc}")
+                    continue
                 except FossilsError as exc:
                     errors.append(f"{redact_url(cal_url)}: {exc}")
                     continue

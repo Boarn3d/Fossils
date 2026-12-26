@@ -35,6 +35,7 @@ from fossils.ots import (
 )
 from fossils.ots.backend_native import _MAX_PENDING_ATTESTATIONS, _MAX_UPGRADE_WORKERS
 from fossils.ots._http import (
+    HttpStatusError,
     _build_hardened_opener,
     http_request as _http_request,
     sanitize_remote_text as _sanitize_remote_text,
@@ -239,7 +240,10 @@ def test_public_quorum_verifier_consensus_degradation_disagreement_and_cache(
     call_counts = {"total": 0}
     mode = {"scenario": "all_ok"}
 
-    def _fake_http_get(url: str, *, timeout: float = 15.0, allow_http: bool = False) -> bytes:
+    def _fake_http_get(
+        url: str, *, timeout: float = 15.0, allow_http: str = "none"
+    ) -> bytes:
+        del timeout, allow_http
         call_counts["total"] += 1
         scen = mode["scenario"]
         if scen == "one_down" and "blockcypher.com" in url:
@@ -268,7 +272,7 @@ def test_public_quorum_verifier_consensus_degradation_disagreement_and_cache(
             return header_hex
         raise AssertionError(f"unexpected URL: {url}")
 
-    monkeypatch.setattr("fossils.ots.verifier._http_get_bytes", _fake_http_get)
+    monkeypatch.setattr("fossils.ots.verifier.http_request", _fake_http_get)
 
     # 1. 4/4 healthy + cached on second call.
     v_all = PublicQuorumVerifier()
@@ -370,7 +374,7 @@ def test_bitcoin_core_rpc_verifier_rejects_non_utf8_cookie(tmp_path: Path) -> No
 
 def test_native_ots_backend_end_to_end_stamp_upgrade_verify_and_security_guards() -> None:
     """Full stamp -> pending -> upgrade -> strict verify cycle against local HTTP calendars."""
-    state: dict[str, object] = {"confirmed": False, "commits": {}}
+    state: dict[str, object] = {"confirmed": False, "fail_500": False, "commits": {}}
 
     class _CalendarHandler(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -394,6 +398,10 @@ def test_native_ots_backend_end_to_end_stamp_upgrade_verify_and_security_guards(
 
         def do_GET(self) -> None:
             assert self.path.startswith("/timestamp/")
+            if state["fail_500"]:
+                self.send_response(500)
+                self.end_headers()
+                return
             commit_hex = self.path.split("/timestamp/", 1)[1]
             if not state["confirmed"] or commit_hex not in state["commits"]:  # type: ignore[operator]
                 self.send_response(404)
@@ -436,11 +444,22 @@ def test_native_ots_backend_end_to_end_stamp_upgrade_verify_and_security_guards(
             allow_localhost_http=True,
         )
 
-        # 1. Stamp produces valid pending .ots receipt.
+        # 1. Stamp produces valid pending .ots receipt; HTTP 404 is pending, HTTP 500 is a calendar error.
         pending_ots = backend.stamp(signed_bytes)
         with pytest.raises(PendingOtsError):
             backend.inspect_structure(pending_ots)
         assert backend.upgrade(pending_ots) == pending_ots
+        with pytest.raises(HttpStatusError) as exc_404:
+            _http_request(f"{cals[0]}/timestamp/00", timeout=5.0, allow_http="localhost")
+        assert exc_404.value.status == 404
+
+        state["fail_500"] = True
+        with pytest.raises(HttpStatusError) as exc_500:
+            _http_request(f"{cals[0]}/timestamp/00", timeout=5.0, allow_http="localhost")
+        assert exc_500.value.status == 500
+        with pytest.raises(FossilsError, match="HTTP 500"):
+            backend.upgrade(pending_ots)
+        state["fail_500"] = False
 
         # 2. Confirm on calendars -> upgrade attaches BitcoinAttestation(1) -> verify_strict succeeds.
         leaf_msg = next(iter(state["commits"].values()))  # type: ignore[union-attr]
@@ -1048,9 +1067,17 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
     with pytest.raises(VerificationError, match="invalid URL"):
         NativeOtsBackend().upgrade(bad_port_ots)
 
-    # HTTPS-only default rejects plaintext HTTP and omits HTTPHandler entirely.
+    # HTTPS-only default rejects plaintext HTTP, and localhost/private policies reject wider hosts.
     with pytest.raises(FossilsError, match="plaintext HTTP not allowed"):
         _http_request("http://127.0.0.1:80/block-height/1")
+    with pytest.raises(FossilsError, match="plaintext HTTP not allowed"):
+        _http_request("http://192.168.1.50:80/block-height/1", allow_http="localhost")
+    with pytest.raises(FossilsError, match="plaintext HTTP not allowed"):
+        _http_request("http://example.com/block-height/1", allow_http="localhost")
+    with pytest.raises(FossilsError, match="plaintext HTTP not allowed"):
+        _http_request("http://example.com/rpc", allow_http="private")
+    with pytest.raises(FossilsError, match="plaintext HTTP not allowed"):
+        _http_request("http://8.8.8.8:8332", allow_http="private")
     https_only_opener = _build_hardened_opener(allow_http=False, bypass_proxy=False)
     assert not any(isinstance(h, urllib.request.HTTPHandler) for h in https_only_opener.handlers)
     with pytest.raises(urllib.error.URLError, match="unknown url type"):
@@ -1134,7 +1161,9 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
     try:
         rport = redir_srv.server_address[1]
         with pytest.raises(FossilsError, match="unexpected HTTP 302 redirect"):
-            _http_request(f"http://127.0.0.1:{rport}/block-height/1", timeout=5.0, allow_http=True)
+            _http_request(
+                f"http://127.0.0.1:{rport}/block-height/1", timeout=5.0, allow_http="localhost"
+            )
         assert redirect_target_hit["hit"] is False
     finally:
         redir_srv.shutdown()
@@ -1165,7 +1194,7 @@ def test_http_hardening_blocks_redirects_non_http_schemes_crlf_slowloris_and_rpc
     slow_thread.start()
     try:
         with pytest.raises(FossilsError, match="timed out"):
-            _http_request(f"http://127.0.0.1:{sport}/slow", timeout=0.25, allow_http=True)
+            _http_request(f"http://127.0.0.1:{sport}/slow", timeout=0.25, allow_http="localhost")
     finally:
         stop_slow.set()
         slow_thread.join(timeout=5)
