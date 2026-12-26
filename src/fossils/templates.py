@@ -12,6 +12,7 @@ no private work snapshots, filenames, commit histories, or encryption keys.
 ## Directory Layout
 
 ```text
+.gitattributes                            Disables Git line-ending conversion (* -text)
 README.md                                 This guide
 VERIFY.md                                 Independent verification instructions
 proofs/merkle-v1/<M>/<proof-id>/
