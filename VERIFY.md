@@ -68,6 +68,8 @@ from pathlib import Path
 d = Path("proof/digest.merkle-v1").read_bytes()
 k = Path("proof/author.pub").read_bytes()
 if not re.fullmatch(rb"merkle-v1:[A-Za-z0-9+/]{43}=\n", d):
+    if b"\r\n" in d:
+        raise ValueError("invalid digest format: CRLF line endings detected (re-clone with git clone -c core.autocrlf=false)")
     raise ValueError("invalid digest format")
 raw = base64.b64decode(d[10:-1], validate=True)
 if len(raw) != 32 or base64.b64encode(raw) != d[10:-1]:
@@ -240,6 +242,8 @@ while pending:
 
 expected_digest = read_regular_bounded(Path("proof/digest.merkle-v1"), 128)
 if not DIGEST_RE.fullmatch(expected_digest):
+    if b"\r\n" in expected_digest:
+        raise ValueError("invalid digest.merkle-v1 format: CRLF line endings detected (re-clone with git clone -c core.autocrlf=false)")
     raise ValueError("invalid digest.merkle-v1 format")
 expected_root = base64.b64decode(expected_digest[10:-1], validate=True)
 if len(expected_root) != 32 or base64.b64encode(expected_root) != expected_digest[10:-1]:
