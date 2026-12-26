@@ -286,7 +286,7 @@ See [docs/SECURITY.md](./SECURITY.md) for the full threat model, network/HTTP cl
 
 - **Protected**: Proof forgery or backdating (Ed25519 + Bitcoin PoW), proof stripping across devices (G-Set monotonicity), ciphertext eavesdropping or tampering on the sync remote (`age` AEAD), work content and private history exposure on the public proof branch (isolated tree), and host Git config/hook/ignore interference.
 - **Key protocol boundaries**:
-  - **Existence & signature ≠ legal authorship**: Proofs establish snapshot existence and signing-key possession no later than a Bitcoin block time; real-world identity and legal ownership require external evidence.
+  - **Existence & signature ≠ legal authorship**: Proofs anchor exact snapshot bytes and signing-key possession to a Bitcoin block height (with miner-declared header time subject to Bitcoin's timestamp consensus bounds); real-world identity and legal ownership require external evidence.
   - **Remote & network metadata**: The encrypted sync host observes ciphertext sizes, chunk counts, push timing, and outer commit history; published proofs expose digests, public keys, signatures, and timestamps.
   - **Sync scope, freshness & availability**: Encrypted sync covers only `work_branch` and `refs/fossils/records` (Git LFS v1 pointer blobs are refused fail-closed in `stamp`, `verify`, and `epush`). A single untrusted remote cannot prove rollback freshness if all local devices are lost.
   - **Atomicity scope vs. power-loss durability**: Fossils verifies before modifying authoritative state and uses staged directory renames, per-ref Git CAS updates, and non-destructive cache swaps, rather than cross-object ACID transactions across the working tree and multiple refs or explicit `fsync` barriers.

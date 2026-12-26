@@ -589,7 +589,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         iso_time = datetime.datetime.fromtimestamp(
             result.block_time, tz=datetime.timezone.utc
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
-        btc_meta.append(iso_time)
+        btc_meta.append(f"header time {iso_time}")
     if result.verified_by is not None:
         btc_meta.append(f"verified via {result.verified_by}")
     btc_line = (

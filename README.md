@@ -78,7 +78,7 @@ See [docs/SCENARIOS.md](./docs/SCENARIOS.md) for copy-paste deployment topologie
 
 ## Boundaries at a Glance
 
-- **Existence ≠ legal authorship**: A verified proof shows that exact work bytes and an Ed25519 signature existed no later than a Bitcoin block time; real-world identity and copyright require external evidence.
+- **Existence ≠ legal authorship**: A verified proof anchors exact work bytes and an Ed25519 signature to a Bitcoin block height (whose declared block header timestamp is subject to Bitcoin's ~2-hour consensus window, not an exact wall clock); real-world identity and copyright require external evidence.
 - **Inclusion ≠ completeness**: Selective disclosure (`--only`) proves each disclosed file belonged to the snapshot, not that no other files or context were omitted.
 - **Bitcoin verification trust model**: Defaults to a built-in 3-of-4 public Bitcoin API quorum; point `[ots].verify_mode = "bitcoin_rpc"` at your own Bitcoin Core node for zero third-party trust.
 - **Sync scope**: `epush` / `epull` sync only `[sync].work_branch` and `refs/fossils/records`—never uncommitted edits, untracked files, `.git/fossils/pending/`, `config.toml`, private keys, or Git LFS pointers (rejected fail-closed).

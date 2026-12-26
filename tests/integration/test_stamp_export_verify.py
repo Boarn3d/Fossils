@@ -29,6 +29,7 @@ from fossils.export import (
     verify_proof_dir,
 )
 from fossils.git import ConfigError, FossilsError, Repo, VerificationError
+from fossils.ots import OtsResult
 from fossils.records import RECORDS_REF, ProofMaterials, RecordsCommit
 from fossils.signing import (
     derive_public_key,
@@ -363,6 +364,22 @@ def test_cli_stamp_export_verify_and_arg_validation(
     out = capsys.readouterr().out
     assert "block 840000" in out
     assert "work:        verified (full snapshot, 2 files)" in out
+
+    # When the backend reports a block header timestamp, CLI labels it explicitly as `header time`.
+    orig_verify = backend.verify_strict
+    monkeypatch.setattr(
+        backend,
+        "verify_strict",
+        lambda signed, ots: OtsResult(
+            block_height=orig_verify(signed, ots).block_height,
+            block_time=1713571767,
+            verified_by="stub",
+        ),
+    )
+    assert main(["verify", str(out_dir / "proof")]) == 0
+    out_ts = capsys.readouterr().out
+    assert "bitcoin:     block 840000 (header time 2024-04-20T00:09:27Z, verified via stub)" in out_ts
+    monkeypatch.setattr(backend, "verify_strict", orig_verify)
 
     # verify INSIDE a repo with a broken config.toml must fail loudly (exit 2), not silently ignore!
     monkeypatch.chdir(tmp_git_repo)

@@ -23,8 +23,8 @@ For wire/storage formats and manual disaster recovery, see [docs/PROTOCOL.md](./
 
 These are properties users often assume a timestamping or encrypted-backup tool provides, which cannot be guaranteed by cryptography alone:
 
-1. **Existence and signature ≠ legal authorship**
-   A verified proof proves that exact bytes (at exact paths) and a signature from a specific Ed25519 key existed no later than the Bitcoin block time. Proving real-world identity, independent creation, originality, or legal copyright ownership requires external evidence linking you to the public key.
+1. **Existence and signature ≠ legal authorship (and Bitcoin header time precision)**
+   A verified proof anchors those exact work bytes (at exact paths) and a signature from a specific Ed25519 key to a Bitcoin block height `H`. A Bitcoin block header's declared timestamp `T` is chosen by the miner within consensus rules (strictly greater than the median timestamp of the previous 11 blocks, and at most ~2 hours ahead of network-adjusted time), so `T` is a consensus-bounded header time rather than an exact wall clock, and freshly mined blocks remain subject to short-range reorganization until buried under deeper confirmations. Proving real-world identity, independent creation, originality, or legal copyright ownership requires external evidence linking you to the public key.
 
 2. **Selective disclosure proves *inclusion*, not *completeness***
    `fossils export --only` proves that each disclosed file existed with those exact bytes and path inside the timestamped snapshot, while hiding undisclosed filenames and contents. It still reveals `tree_size`, sorted leaf indices, and Merkle audit-path sibling hashes, and it **cannot** prove that you disclosed every file in a directory or omitted no context. Proving complete context requires verifying the full snapshot.
