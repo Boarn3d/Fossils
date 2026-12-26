@@ -833,7 +833,7 @@ def test_sync_crash_recovery_preserves_cache_and_retries_cleanly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Interruptions after push, between main/cache ref updates, or on fetch failure stay recoverable."""
-    from fossils.sync import SYNCED_HEAD_REF, _OuterCache
+    from fossils.sync import SYNCED_HEAD_REF, _SyncSession
 
     _, identity = age_keypair
     backend = FakeOtsBackend(confirmed=True)
@@ -902,15 +902,15 @@ def test_sync_crash_recovery_preserves_cache_and_retries_cleanly(
     assert recov2.work_status == "synced"
     assert repo_a.resolve_ref(REMOTE_RECORDS_REF) == repo_a.resolve_ref(RECORDS_REF)
 
-    # 3. Network/fetch failure during fetch_head must NOT wipe existing healthy outer_cache.git!
-    cache = _OuterCache(repo_a)
-    saved_synced_head = cache.synced_head()
-    assert saved_synced_head is not None
-    fake_unfetched_oid = "f" * 40
-    with pytest.raises(FossilsError):
-        cache.fetch_head(str(tmp_path / "offline-missing-remote.git"), "main", fake_unfetched_oid)
-    assert cache.synced_head() == saved_synced_head
-    assert cache.synced_work_branch() == "main"
+    # 3. Network/fetch failure during fetch_outer_head must NOT wipe existing healthy outer_cache.git!
+    with _SyncSession.open(repo_a, cfg_a, work_branch="main", remote_branch="main") as session:
+        saved_synced_head, saved_work_branch = session.read_synced_state()
+        assert saved_synced_head is not None
+        assert saved_work_branch == "main"
+        fake_unfetched_oid = "f" * 40
+        with pytest.raises(FossilsError):
+            session.fetch_outer_head(str(tmp_path / "offline-missing-remote.git"), fake_unfetched_oid)
+        assert session.read_synced_state() == (saved_synced_head, "main")
 
 
 def test_git_lfs_pointers_rejected_fail_closed_by_merkle_stamp_and_epush(
