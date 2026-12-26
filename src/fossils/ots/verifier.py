@@ -235,6 +235,25 @@ def _validate_public_source_entry(entry: str) -> tuple[str, Callable[[int, float
     )
 
 
+class _BlockHeaderCache:
+    """Thread-safe height-validated cache shared by `BitcoinVerifier` implementations."""
+
+    def __init__(self) -> None:
+        self._cache: dict[int, BlockHeader] = {}
+        self._lock = threading.Lock()
+
+    def get_or_fetch(self, height: int, fetch: Callable[[int], BlockHeader]) -> BlockHeader:
+        if height <= 0:
+            raise VerificationError(f"invalid Bitcoin block height: {height}")
+        with self._lock:
+            if (cached := self._cache.get(height)) is not None:
+                return cached
+        result = fetch(height)
+        with self._lock:
+            self._cache[height] = result
+        return result
+
+
 class PublicQuorumVerifier:
     """Verify Bitcoin block headers via concurrent independent public APIs with strict quorum."""
 
@@ -264,17 +283,12 @@ class PublicQuorumVerifier:
         self._sources = tuple(resolved)
         self._quorum = quorum
         self._timeout = timeout
-        self._cache: dict[int, BlockHeader] = {}
-        self._lock = threading.Lock()
+        self._cache = _BlockHeaderCache()
 
     def get_block_header(self, height: int) -> BlockHeader:
-        if height <= 0:
-            raise VerificationError(f"invalid Bitcoin block height: {height}")
-        with self._lock:
-            cached = self._cache.get(height)
-            if cached is not None:
-                return cached
+        return self._cache.get_or_fetch(height, self._fetch_header)
 
+    def _fetch_header(self, height: int) -> BlockHeader:
         headers: list[BlockHeader] = []
         errors: list[str] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(self._sources)) as pool:
@@ -308,16 +322,13 @@ class PublicQuorumVerifier:
             )
 
         agreed_labels = ", ".join(sorted(h.source for h in headers))
-        result = BlockHeader(
+        return BlockHeader(
             height=height,
             block_hash=headers[0].block_hash,
             merkle_root=headers[0].merkle_root,
             block_time=headers[0].block_time,
             source=f"{len(headers)}/{len(self._sources)} public APIs ({agreed_labels})",
         )
-        with self._lock:
-            self._cache[height] = result
-        return result
 
 
 class BitcoinCoreRpcVerifier:
@@ -354,8 +365,7 @@ class BitcoinCoreRpcVerifier:
         self._rpc_user = rpc_user
         self._rpc_password = rpc_password
         self._timeout = timeout
-        self._cache: dict[int, BlockHeader] = {}
-        self._lock = threading.Lock()
+        self._cache = _BlockHeaderCache()
 
     def _auth_header(self) -> str:
         if self._rpc_user is not None:
@@ -419,13 +429,9 @@ class BitcoinCoreRpcVerifier:
         return payload.get("result")
 
     def get_block_header(self, height: int) -> BlockHeader:
-        if height <= 0:
-            raise VerificationError(f"invalid Bitcoin block height: {height}")
-        with self._lock:
-            cached = self._cache.get(height)
-            if cached is not None:
-                return cached
+        return self._cache.get_or_fetch(height, self._fetch_header)
 
+    def _fetch_header(self, height: int) -> BlockHeader:
         block_hash = self._rpc_call("getblockhash", [height])
         if not isinstance(block_hash, str) or _HEX64_RE.fullmatch(block_hash) is None:
             raise VerificationError(f"invalid getblockhash result from Bitcoin Core RPC: {block_hash!r}")
@@ -433,12 +439,9 @@ class BitcoinCoreRpcVerifier:
         if not isinstance(header_hex, str) or _HEX160_RE.fullmatch(header_hex) is None:
             raise VerificationError("invalid 80-byte getblockheader hex from Bitcoin Core RPC")
 
-        result = parse_raw_block_header(
+        return parse_raw_block_header(
             height,
             bytes.fromhex(header_hex),
             expected_block_hash=block_hash,
             source="local Bitcoin Core RPC",
         )
-        with self._lock:
-            self._cache[height] = result
-        return result

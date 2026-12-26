@@ -11,6 +11,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 from fossils import __version__
@@ -296,6 +297,23 @@ def _split_editor_command(raw_editor: str) -> list[str]:
     return shlex.split(raw_editor)
 
 
+@contextlib.contextmanager
+def _atomic_text_stage(dest: Path, *, prefix: str, suffix: str) -> Iterator[Path]:
+    """Create a sibling temp file, yield its path, atomically replace `dest` on exit."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=dest.parent)
+    os.close(fd)
+    tmp_path = Path(raw_name)
+    replaced = False
+    try:
+        yield tmp_path
+        os.replace(tmp_path, dest)
+        replaced = True
+    finally:
+        if not replaced:
+            tmp_path.unlink(missing_ok=True)
+
+
 def _cmd_config(args: argparse.Namespace) -> int:
     repo = Repo.open()
     cfg_path = Config.path_for(repo)
@@ -338,20 +356,8 @@ def _cmd_config(args: argparse.Namespace) -> int:
                 raise ConfigError(f"cannot read config {cfg_path}: {exc}") from exc
         else:
             initial_text = annotate_blank_config(Config.blank().to_toml())
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                "w",
-                encoding="utf-8",
-                newline="\n",
-                prefix=".tmp-config-",
-                suffix=".toml",
-                dir=cfg_path.parent,
-                delete=False,
-            ) as tmp:
-                tmp.write(initial_text)
-                tmp_path = Path(tmp.name)
+        with _atomic_text_stage(cfg_path, prefix=".tmp-config-", suffix=".toml") as tmp_path:
+            tmp_path.write_text(initial_text, encoding="utf-8", newline="\n")
             try:
                 proc = subprocess.run([*editor_cmd, str(tmp_path)], check=False)
             except FileNotFoundError as exc:
@@ -359,11 +365,6 @@ def _cmd_config(args: argparse.Namespace) -> int:
             if proc.returncode != 0:
                 raise FossilsError(f"editor exited with status {proc.returncode}")
             cfg = Config.from_repo(repo, path=tmp_path)
-            os.replace(tmp_path, cfg_path)
-            tmp_path = None
-        finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
         print(_format_config(cfg_path, cfg))
         return 0
 
@@ -668,25 +669,9 @@ def _cmd_search(args: argparse.Namespace) -> int:
                 raise ConfigError(f"refusing to overwrite symlink CSV path: {out_path}")
             if out_path.is_dir():
                 raise ConfigError(f"CSV output path is a directory: {out_path}")
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path: Path | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    "w",
-                    encoding="utf-8",
-                    newline="\n",
-                    prefix=".tmp-search-",
-                    suffix=".csv",
-                    dir=out_path.parent,
-                    delete=False,
-                ) as tmp:
-                    tmp_path = Path(tmp.name)
+            with _atomic_text_stage(out_path, prefix=".tmp-search-", suffix=".csv") as tmp_path:
+                with tmp_path.open("w", encoding="utf-8", newline="\n") as tmp:
                     write_search_csv(report, tmp)
-                os.replace(tmp_path, out_path)
-                tmp_path = None
-            finally:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
             print(f"wrote CSV ({len(report.entries)} digest(s)) -> {out_path}")
         return 0
     print(format_search_report(report))
