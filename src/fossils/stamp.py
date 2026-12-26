@@ -68,6 +68,7 @@ class StampReport:
     reused_proof_hash: str | None = None
     reused_pending_id: str | None = None
     target_digest_hex: str | None = None
+    target_commit_oid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -352,6 +353,7 @@ def stamp(
                 upgrade_errors=tuple(upgrade_errors),
                 reused_proof_hash=m_hex,
                 target_digest_hex=m_hex,
+                target_commit_oid=commit_oid,
             )
 
         if (m_hex, current_fp) in pending_keys:
@@ -361,6 +363,7 @@ def stamp(
                 upgrade_errors=tuple(upgrade_errors),
                 reused_pending_id=pending_keys[(m_hex, current_fp)],
                 target_digest_hex=m_hex,
+                target_commit_oid=commit_oid,
             )
 
         request_id = f"{m_hex[:16]}-{secrets.token_hex(6)}"
@@ -402,4 +405,5 @@ def stamp(
             upgrade_errors=tuple(upgrade_errors),
             created_request_id=request_id,
             target_digest_hex=m_hex,
+            target_commit_oid=commit_oid,
         )

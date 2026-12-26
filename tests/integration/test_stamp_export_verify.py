@@ -322,12 +322,23 @@ def test_cli_stamp_export_verify_and_arg_validation(
     assert main(["stamp", "HEAD", "--update"]) == 2
     capsys.readouterr()
 
-    # stamp -> creates pending and prints signer fingerprint.
+    # stamp -> creates pending and prints commit prefix, signer fingerprint, and next-step hint.
     expected_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    head_oid = _git(tmp_git_repo, "rev-parse", "HEAD")
     assert main(["stamp"]) == 0
     stamp_out = capsys.readouterr().out
     assert "pending created:" in stamp_out
+    assert f"commit {head_oid[:8]}" in stamp_out
     assert f"signer: {expected_fp}" in stamp_out
+    assert "not uploaded by epush" in stamp_out
+    assert "fossils stamp --update" in stamp_out
+
+    # re-stamping while pending reuses the pending receipt with the same commit/next-step context.
+    assert main(["stamp"]) == 0
+    reused_out = capsys.readouterr().out
+    assert "already pending:" in reused_out
+    assert f"commit {head_oid[:8]}" in reused_out
+    assert "fossils stamp --update" in reused_out
 
     # confirm + stamp --update -> admits.
     backend.confirmed = True
@@ -336,7 +347,6 @@ def test_cli_stamp_export_verify_and_arg_validation(
 
     # export via CLI (using 8-char commit hash).
     out_dir = tmp_path / "cli_export"
-    head_oid = _git(tmp_git_repo, "rev-parse", "HEAD")
     assert main(["export", head_oid[:8], str(out_dir)]) == 0
     assert "exported merkle-v1/" in capsys.readouterr().out
 

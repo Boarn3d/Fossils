@@ -224,18 +224,26 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _format_stamp_report(report: StampReport, *, signer_fp: str | None = None) -> str:
     lines: list[str] = []
+    commit_short = report.target_commit_oid[:8] if report.target_commit_oid else None
     for m_hex, proof_id, height in report.admitted:
         lines.append(f"admitted: merkle-v1/{m_hex} proof={proof_id} (Bitcoin block {height})")
     if report.created_request_id is not None:
-        lines.append(
-            f"pending created: {report.created_request_id} (merkle-v1/{report.target_digest_hex})"
+        detail = (
+            f"commit {commit_short}, merkle-v1/{report.target_digest_hex}"
+            if commit_short
+            else f"merkle-v1/{report.target_digest_hex}"
         )
+        lines.append(f"pending created: {report.created_request_id} ({detail})")
     elif report.reused_proof_hash is not None:
-        lines.append(f"already stamped: merkle-v1/{report.reused_proof_hash}")
+        suffix = f" (commit {commit_short})" if commit_short else ""
+        lines.append(f"already stamped: merkle-v1/{report.reused_proof_hash}{suffix}")
     elif report.reused_pending_id is not None:
-        lines.append(
-            f"already pending: {report.reused_pending_id} (merkle-v1/{report.target_digest_hex})"
+        detail = (
+            f"commit {commit_short}, merkle-v1/{report.target_digest_hex}"
+            if commit_short
+            else f"merkle-v1/{report.target_digest_hex}"
         )
+        lines.append(f"already pending: {report.reused_pending_id} ({detail})")
     if signer_fp is not None:
         lines.append(f"signer: {signer_fp}")
     for req_id, err in report.upgrade_errors:
@@ -245,6 +253,11 @@ def _format_stamp_report(report: StampReport, *, signer_fp: str | None = None) -
             f"pending remaining ({len(report.pending_remaining)}): "
             + ", ".join(report.pending_remaining)
         )
+    if report.created_request_id is not None or report.reused_pending_id is not None:
+        lines.append(
+            "note: local pending receipt waiting for Bitcoin confirmation (not uploaded by epush)."
+        )
+        lines.append("next: keep this repo and run `fossils stamp --update` on this device later.")
     return "\n".join(lines) if lines else "no pending requests to update"
 
 
