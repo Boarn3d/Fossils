@@ -6,12 +6,12 @@ import base64
 import hashlib
 import os
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TypeVar
+from typing import TypeAlias, TypeVar
 
 from fossils.config import Config
 from fossils.merkle import (
@@ -28,7 +28,6 @@ from fossils.git import (
     CommitSummary,
     ConfigError,
     ConflictError,
-    FossilsError,
     Repo,
     TreeEntry,
     VerificationError,
@@ -41,6 +40,8 @@ from fossils.signing import (
     trusted_fingerprint_set,
     verify_signature,
 )
+
+ProofVerifier: TypeAlias = OtsBackend
 
 RECORDS_REF = "refs/fossils/records"
 PROOF_FILENAMES = (DIGEST_FILENAME, "author.pub", "work.sig", "signed.ots")
@@ -1043,33 +1044,38 @@ def commit_admitted_proof(
     repo.update_refs_atomic([(RECORDS_REF, new_commit, old_oid)])
 
 
-def sync_pulled_records(
+@dataclass(frozen=True)
+class PulledRecordsPlan:
+    """Validated update plan for local `refs/fossils/records` from a pulled remote commit."""
+
+    status: str
+    expected_local_oid: str | None = None
+    target_oid: str | None = None
+    untrusted_fingerprints: tuple[str, ...] = ()
+
+
+def prepare_pulled_records(
     repo: Repo,
     config: Config,
     remote_records: str,
     *,
     ots_backend: OtsBackend | None = None,
-    before_apply: Callable[[], None] | None = None,
-) -> tuple[str, tuple[str, ...], str | None]:
-    """Verify and merge pulled `remote_records` into local `refs/fossils/records`."""
+) -> PulledRecordsPlan:
+    """Verify and prepare a `refs/fossils/records` update plan without mutating the ref."""
     local_records = repo.resolve_ref(RECORDS_REF)
     if local_records is not None and local_records == remote_records:
-        if before_apply is not None:
-            before_apply()
-        return "synced", (), None
+        return PulledRecordsPlan(status="synced", expected_local_oid=local_records)
 
-    try:
-        remote = RecordsCommit.load(repo, remote_records)
-        local = RecordsCommit.load(repo, local_records) if local_records is not None else None
-        remote.validate_history(since=local.oid if local is not None else None)
-    except FossilsError as exc:
-        return "deferred", (), str(exc)
+    remote = RecordsCommit.load(repo, remote_records)
+    local = RecordsCommit.load(repo, local_records) if local_records is not None else None
+    remote.validate_history(since=local.oid if local is not None else None)
 
     if local is None and not remote.proofs:
-        if before_apply is not None:
-            before_apply()
-        repo.update_refs_atomic([(RECORDS_REF, remote.oid, None)])
-        return "initialized", (), None
+        return PulledRecordsPlan(
+            status="initialized",
+            expected_local_oid=None,
+            target_oid=remote.oid,
+        )
 
     has_new_proofs = any(
         pid not in (local.proofs.get(h, {}) if local is not None else {})
@@ -1079,43 +1085,37 @@ def sync_pulled_records(
 
     trusted_fps: frozenset[str] = frozenset()
     if has_new_proofs:
-        try:
-            trusted_fps = trusted_fingerprint_set(repo, config)
-        except FossilsError as exc:
-            return "deferred", (), str(exc)
+        trusted_fps = trusted_fingerprint_set(repo, config)
         if not trusted_fps:
-            try:
-                return "untrusted_pending", remote.fingerprints(), None
-            except FossilsError as exc:
-                return "deferred", (), str(exc)
+            return PulledRecordsPlan(
+                status="untrusted_pending",
+                expected_local_oid=local.oid if local is not None else None,
+                untrusted_fingerprints=remote.fingerprints(),
+            )
 
-    try:
-        if local is None:
-            remote.validate_proofs(
-                trusted_fps=trusted_fps,
-                ots_backend=ots_backend,
-                config=config,
-            )
-            target_oid, status = remote.oid, "initialized"
-        else:
-            target_oid = local.merge_from(
-                remote,
-                trusted_fps=trusted_fps,
-                ots_backend=ots_backend,
-                config=config,
-            )
-            status = (
-                "ahead"
-                if target_oid == local.oid
-                else ("fast_forwarded" if target_oid == remote.oid else "merged")
-            )
-    except ConflictError:
-        raise
-    except FossilsError as exc:
-        return "deferred", (), str(exc)
+    if local is None:
+        remote.validate_proofs(
+            trusted_fps=trusted_fps,
+            ots_backend=ots_backend,
+            config=config,
+        )
+        return PulledRecordsPlan(
+            status="initialized",
+            expected_local_oid=None,
+            target_oid=remote.oid,
+        )
 
-    if before_apply is not None:
-        before_apply()
-    if status != "ahead":
-        repo.update_refs_atomic([(RECORDS_REF, target_oid, local.oid if local is not None else None)])
-    return status, (), None
+    target_oid = local.merge_from(
+        remote,
+        trusted_fps=trusted_fps,
+        ots_backend=ots_backend,
+        config=config,
+    )
+    if target_oid == local.oid:
+        return PulledRecordsPlan(status="ahead", expected_local_oid=local.oid)
+    status = "fast_forwarded" if target_oid == remote.oid else "merged"
+    return PulledRecordsPlan(
+        status=status,
+        expected_local_oid=local.oid,
+        target_oid=target_oid,
+    )

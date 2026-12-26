@@ -35,9 +35,10 @@ from fossils.git import (
 )
 from fossils.records import (
     RECORDS_REF,
+    ProofVerifier,
     RecordsCommit,
     ensure_records_root,
-    sync_pulled_records,
+    prepare_pulled_records,
 )
 
 REMOTE_WORK_REF = "refs/fossils/remote/work"
@@ -1032,48 +1033,32 @@ def _apply_pulled_strict(
     work_branch: str,
     remote_work: str,
     remote_records: str,
-    ots_backend: object | None,
+    ots_backend: ProofVerifier | None,
 ) -> tuple[str, str]:
     """Apply pulled records + work under `--strict` verify-before-apply semantics."""
-    strict_work_status: str | None = None
-
-    def _strict_apply_work() -> None:
-        nonlocal strict_work_status
-        strict_work_status = _update_pulled_work(repo, work_branch, remote_work, strict=True)
-
-    try:
-        records_status, untrusted_fps, deferred_reason = sync_pulled_records(
-            repo,
-            config,
-            remote_records,
-            ots_backend=ots_backend,  # type: ignore[arg-type]
-            before_apply=_strict_apply_work,
+    plan = prepare_pulled_records(repo, config, remote_records, ots_backend=ots_backend)
+    if plan.status == "untrusted_pending":
+        fps = ", ".join(plan.untrusted_fingerprints)
+        raise VerificationError(
+            f"strict epull failed: remote records contain untrusted signing key(s) ({fps})"
         )
-    except ConflictError as exc:
-        if strict_work_status is not None:
+
+    work_status = _update_pulled_work(repo, work_branch, remote_work, strict=True)
+    if plan.target_oid is not None:
+        try:
+            repo.update_refs_atomic([(RECORDS_REF, plan.target_oid, plan.expected_local_oid)])
+        except ConflictError as exc:
             work_desc = (
-                f"was updated ({strict_work_status})"
-                if strict_work_status in ("checked_out", "fast_forwarded")
-                else f"remained {strict_work_status}"
+                f"was updated ({work_status})"
+                if work_status in ("checked_out", "fast_forwarded")
+                else f"remained {work_status}"
             )
             raise ConflictError(
                 f"strict epull did not finish updating {RECORDS_REF} due to a concurrent "
                 f"ref conflict/lock ({exc}); work branch {work_branch!r} {work_desc} — "
                 "re-run `fossils epull --strict` to safely complete"
             ) from exc
-        raise
-    if records_status == "untrusted_pending":
-        fps = ", ".join(untrusted_fps)
-        raise VerificationError(
-            f"strict epull failed: remote records contain untrusted signing key(s) ({fps})"
-        )
-    if records_status == "deferred":
-        reason = deferred_reason or "unknown reason"
-        raise VerificationError(
-            f"strict epull failed: remote records verification deferred ({reason})"
-        )
-    assert strict_work_status is not None
-    return records_status, strict_work_status
+    return plan.status, work_status
 
 
 def epull(
@@ -1082,7 +1067,7 @@ def epull(
     *,
     remote: str | None = None,
     strict: bool = False,
-    ots_backend: object | None = None,
+    ots_backend: ProofVerifier | None = None,
 ) -> PullResult:
     """Download, decrypt, verify, and merge encrypted work + formal records from remote."""
     work_branch, target_remote, remote_branch = _resolve_sync_branches(
@@ -1210,9 +1195,23 @@ def epull(
             untrusted_fps: tuple[str, ...] = ()
             deferred_reason: str | None = None
         else:
-            records_status, untrusted_fps, deferred_reason = sync_pulled_records(
-                repo, config, cur_remote_records, ots_backend=ots_backend  # type: ignore[arg-type]
-            )
+            untrusted_fps = ()
+            deferred_reason = None
+            try:
+                plan = prepare_pulled_records(
+                    repo, config, cur_remote_records, ots_backend=ots_backend
+                )
+                if plan.target_oid is not None:
+                    repo.update_refs_atomic(
+                        [(RECORDS_REF, plan.target_oid, plan.expected_local_oid)]
+                    )
+                records_status = plan.status
+                untrusted_fps = plan.untrusted_fingerprints
+            except ConflictError:
+                raise
+            except FossilsError as exc:
+                records_status = "deferred"
+                deferred_reason = str(exc)
             work_status = _update_pulled_work(repo, work_branch, cur_remote_work)
 
         authoritative_digest = (
