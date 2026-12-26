@@ -34,8 +34,8 @@ from fossils.publish import publish_proofs
 from fossils.records import (
     RECORDS_REF,
     ensure_records_root,
+    RecordsCommit,
     load_records_map,
-    merge_records_commits,
 )
 from fossils.signing import derive_public_key, public_key_fingerprint
 from fossils.stamp import list_pending_ids, stamp
@@ -238,10 +238,8 @@ def test_05_gset_fast_forward_blocks_proof_deletion(
     # Create a child commit of rec1 with an empty tree (fast-forward descendant dropping h1!).
     empty_child = _git(dev_a, "commit-tree", repo_a.empty_tree_oid(), "-p", rec1, "-m", "drop")
     with pytest.raises(VerificationError, match="G-Set violation"):
-        merge_records_commits(
-            repo_a,
-            rec1,
-            empty_child,
+        RecordsCommit.load(repo_a, rec1).merge_from(
+            RecordsCommit.load(repo_a, empty_child),
             trusted_fps=frozenset({author_fp}),
             ots_backend=backend,
         )
@@ -770,18 +768,16 @@ def test_epull_local_records_cas_conflict_raises_conflict_error(
     epush(repo_a, Config.from_repo(repo_a))
 
     # Simulate a concurrent local `stamp --update` advancing B's `refs/fossils/records`
-    # right after `merge_records_commits` returns, before `update_refs_atomic` runs.
-    from fossils import records as records_mod
+    # right after `RecordsCommit.merge_from` returns, before `update_refs_atomic` runs.
+    orig_merge = RecordsCommit.merge_from
 
-    orig_merge = records_mod.merge_records_commits
-
-    def _racy_merge(repo, local_oid, remote_oid, **kwargs):
-        merged = orig_merge(repo, local_oid, remote_oid, **kwargs)
+    def _racy_merge(self, remote, **kwargs):
+        merged = orig_merge(self, remote, **kwargs)
         c_local = _commit(dev_b, "local_other.md", b"local\n", "local")
         _admit(dev_b, c_local, ssh_ed25519_key, backend, 815020)
         return merged
 
-    monkeypatch.setattr(records_mod, "merge_records_commits", _racy_merge)
+    monkeypatch.setattr(RecordsCommit, "merge_from", _racy_merge)
     with pytest.raises(ConflictError) as exc_info:
         epull(repo_b, Config.from_repo(repo_b), ots_backend=backend)
     assert exc_info.value.exit_code == 4

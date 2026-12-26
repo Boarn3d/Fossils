@@ -35,9 +35,9 @@ from fossils.git import (
 )
 from fossils.records import (
     RECORDS_REF,
+    RecordsCommit,
     ensure_records_root,
     sync_pulled_records,
-    validate_records_history,
 )
 
 REMOTE_WORK_REF = "refs/fossils/remote/work"
@@ -615,7 +615,7 @@ def _epush_full(
             if local_records is None:
                 local_records = ensure_records_root(repo)
                 created_records_root = local_records
-            validate_records_history(repo, local_records)
+            RecordsCommit.load(repo, local_records).validate_history()
 
             staged_bundle_rec = _create_recipients_commit(repo, targets_digest)
             with session.stage_ref(BUNDLE_RECIPIENTS_REF, staged_bundle_rec):
@@ -770,7 +770,9 @@ def _epush_delta(
             bundle_args.extend([work_ref, f"^{remote_work}"])
             expected_heads.add((local_work, work_ref))
         if new_records_to_push is not None:
-            validate_records_history(repo, new_records_to_push, since_commit=remote_records)
+            RecordsCommit.load(repo, new_records_to_push).validate_history(
+                since=remote_records
+            )
             bundle_args.extend([RECORDS_REF, f"^{remote_records}"])
             expected_heads.add((new_records_to_push, RECORDS_REF))
 

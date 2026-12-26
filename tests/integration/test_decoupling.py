@@ -26,9 +26,9 @@ from fossils.git import Repo, VerificationError, rmtree_force
 from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
+    RecordsCommit,
     load_records_map,
     read_proofs_subtree_batch,
-    validate_records_tree,
 )
 from fossils.signing import derive_public_key, normalize_public_key, public_key_fingerprint
 from fossils.stamp import stamp
@@ -186,7 +186,7 @@ def test_open_protocol_manual_proof_accepted_and_stranger_rejected(
     assert height == 892000
     rec_oid = repo.resolve_ref(RECORDS_REF)
     assert rec_oid is not None
-    validate_records_tree(repo, rec_oid, trusted_fps=trusted, ots_backend=ots)
+    RecordsCommit.load(repo, rec_oid).validate_proofs(trusted_fps=trusted, ots_backend=ots)
 
     # Stranger key produces a cryptographically valid proof, yet MUST be rejected (exit 3).
     stranger = tmp_path / "stranger"

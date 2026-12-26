@@ -24,12 +24,12 @@ from fossils.records import (
     PROOF_MAX_SIZES,
     RECORDS_REF,
     ProofMaterials,
+    RecordsCommit,
     build_proofs_subtree,
     commit_admitted_proof,
     compute_proof_id,
     ensure_records_root,
     load_records_map,
-    merge_records_commits,
     normalize_snapshot_tree,
     parse_version_selector,
     read_proofs_subtree_batch,
@@ -37,8 +37,6 @@ from fossils.records import (
     sync_pulled_records,
     validate_digest_merkle_v1,
     validate_normalized_snapshot,
-    validate_records_history,
-    validate_records_tree,
     verify_proof_materials,
     write_proof_tree,
 )
@@ -255,7 +253,12 @@ def test_admission_four_rules_and_trust_enforcement(
     assert height == 800001
     records_oid = repo.resolve_ref(RECORDS_REF)
     assert records_oid is not None
-    validate_records_tree(repo, records_oid, trusted_fps=trusted_set, ots_backend=backend)
+    records = RecordsCommit.load(repo, records_oid)
+    records.validate_proofs(trusted_fps=trusted_set, ots_backend=backend)
+    with pytest.raises(TypeError):
+        records.snapshots["mutated"] = "0" * 40  # type: ignore[index]
+    with pytest.raises(TypeError):
+        records.proofs[h_hex]["mutated"] = "0" * 40  # type: ignore[index]
 
     # 2. Valid proof signed by an UNTRUSTED stranger key is rejected.
     stranger_key = tmp_path / "stranger_ed25519"
@@ -283,9 +286,13 @@ def test_admission_four_rules_and_trust_enforcement(
     h_proof_tree = repo.mktree([TreeEntry("040000", "tree", proof_dir_oid, pid.encode("ascii"))])
     proofs_m1 = repo.mktree([TreeEntry("040000", "tree", h_proof_tree, h_hex.encode("ascii"))])
     proofs_only = repo.mktree([TreeEntry("040000", "tree", proofs_m1, b"merkle-v1")])
-    broken_no_snap = repo.mktree([TreeEntry("040000", "tree", proofs_only, b"proofs")])
+    broken_no_snap = repo.commit_tree(
+        repo.mktree([TreeEntry("040000", "tree", proofs_only, b"proofs")]),
+        [],
+        "broken no snap",
+    )
     with pytest.raises(VerificationError):
-        validate_records_tree(repo, broken_no_snap, trusted_fps=trusted_set, ots_backend=backend)
+        RecordsCommit.load(repo, broken_no_snap)
 
     # Wrong proof-id directory name.
     wrong_pid = "0" * 64
@@ -298,28 +305,40 @@ def test_admission_four_rules_and_trust_enforcement(
     bad_proofs = repo.mktree([TreeEntry("040000", "tree", bad_proofs_m1, b"merkle-v1")])
     snaps_m1 = repo.mktree([TreeEntry("040000", "tree", snap_oid, h_hex.encode("ascii"))])
     snaps_tree = repo.mktree([TreeEntry("040000", "tree", snaps_m1, b"merkle-v1")])
-    broken_pid_root = repo.mktree(
-        [
-            TreeEntry("040000", "tree", bad_proofs, b"proofs"),
-            TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
-        ],
+    broken_pid_root = repo.commit_tree(
+        repo.mktree(
+            [
+                TreeEntry("040000", "tree", bad_proofs, b"proofs"),
+                TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
+            ]
+        ),
+        [],
+        "broken pid",
     )
     with pytest.raises(VerificationError, match="proof-id"):
-        validate_records_tree(repo, broken_pid_root, trusted_fps=trusted_set, ots_backend=backend)
+        RecordsCommit.load(repo, broken_pid_root).validate_proofs(
+            trusted_fps=trusted_set, ots_backend=backend
+        )
 
     # Snapshot content does not match M.
     c2 = commit_files(tmp_git_repo, {"a.md": b"CHANGED\n"})
     wrong_snap = normalize_snapshot_tree(repo, c2)
     bad_snaps_m1 = repo.mktree([TreeEntry("040000", "tree", wrong_snap, h_hex.encode("ascii"))])
     bad_snaps = repo.mktree([TreeEntry("040000", "tree", bad_snaps_m1, b"merkle-v1")])
-    broken_snap_root = repo.mktree(
-        [
-            TreeEntry("040000", "tree", proofs_only, b"proofs"),
-            TreeEntry("040000", "tree", bad_snaps, b"snapshots"),
-        ],
+    broken_snap_root = repo.commit_tree(
+        repo.mktree(
+            [
+                TreeEntry("040000", "tree", proofs_only, b"proofs"),
+                TreeEntry("040000", "tree", bad_snaps, b"snapshots"),
+            ]
+        ),
+        [],
+        "broken snap",
     )
     with pytest.raises(VerificationError, match="snapshot digest mismatch"):
-        validate_records_tree(repo, broken_snap_root, trusted_fps=trusted_set, ots_backend=backend)
+        RecordsCommit.load(repo, broken_snap_root).validate_proofs(
+            trusted_fps=trusted_set, ots_backend=backend
+        )
 
 
 def test_commit_admitted_proof_returns_none_and_is_idempotent(
@@ -375,8 +394,8 @@ def test_gset_merge_reuses_snapshot_and_creates_two_parent_commit_when_trees_equ
     assert remote_oid is not None
     assert pid_a != pid_b
 
-    merged_oid = merge_records_commits(
-        repo, local_oid, remote_oid, trusted_fps=trusted, ots_backend=backend
+    merged_oid = RecordsCommit.load(repo, local_oid).merge_from(
+        RecordsCommit.load(repo, remote_oid), trusted_fps=trusted, ots_backend=backend
     )
     rmap = load_records_map(repo, merged_oid)
     assert set(rmap.snapshots.keys()) == {h_hex}
@@ -392,8 +411,8 @@ def test_gset_merge_reuses_snapshot_and_creates_two_parent_commit_when_trees_equ
     side2 = repo.commit_tree(same_tree, [base_oid], "device B admitted same proof")
     assert side1 != side2
 
-    merged_same_tree = merge_records_commits(
-        repo, side1, side2, trusted_fps=trusted, ots_backend=backend
+    merged_same_tree = RecordsCommit.load(repo, side1).merge_from(
+        RecordsCommit.load(repo, side2), trusted_fps=trusted, ots_backend=backend
     )
     parents_same = git(
         repo.toplevel, "rev-list", "--parents", "-n", "1", merged_same_tree
@@ -804,10 +823,11 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     backend = FakeOtsBackend(confirmed=True)
     trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
 
-    # Empty records tree passes validate_records_tree.
+    # Empty records commit passes validate_proofs.
     base_oid = ensure_records_root(repo)
-    empty_map = validate_records_tree(repo, base_oid, trusted_fps=trusted, ots_backend=backend)
-    assert empty_map.proofs == {} and empty_map.snapshots == {}
+    empty_rec = RecordsCommit.load(repo, base_oid)
+    empty_rec.validate_proofs(trusted_fps=trusted, ots_backend=backend)
+    assert empty_rec.proofs == {} and empty_rec.snapshots == {}
 
     # Admit 3 proofs across 2 commits (two proofs for c1, one for c2) and validate.
     c1 = commit_files(tmp_git_repo, {"a.md": b"v1\n"}, msg="c1")
@@ -838,7 +858,8 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     )
     multi_oid = repo.resolve_ref(RECORDS_REF)
     assert multi_oid is not None
-    rmap = validate_records_tree(repo, multi_oid, trusted_fps=trusted, ots_backend=backend)
+    rmap = RecordsCommit.load(repo, multi_oid)
+    rmap.validate_proofs(trusted_fps=trusted, ots_backend=backend)
     assert set(rmap.proofs[h1]) == {pid1a, pid1b}
     assert set(rmap.proofs[h2]) == {pid2}
 
@@ -853,20 +874,26 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     with pytest.raises(VerificationError, match="missing"):
         read_proofs_subtree_batch(repo, proofs_tree, only_keys=frozenset({(h1, "0" * 64)}))
 
-    # Mismatched digest directory key (proof for h1 placed under h2) fails validate_records_tree.
+    # Mismatched digest directory key (proof for h1 placed under h2) fails validate_proofs.
     swapped_proofs = build_proofs_subtree(repo, {h2: {pid1a: rmap.proofs[h1][pid1a]}})
     snaps_m1 = repo.mktree([TreeEntry("040000", "tree", rmap.snapshots[h2], h2.encode("ascii"))])
     snaps_tree = repo.mktree([TreeEntry("040000", "tree", snaps_m1, b"merkle-v1")])
-    swapped_root = repo.mktree(
-        [
-            TreeEntry("040000", "tree", swapped_proofs, b"proofs"),
-            TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
-        ]
+    swapped_root = repo.commit_tree(
+        repo.mktree(
+            [
+                TreeEntry("040000", "tree", swapped_proofs, b"proofs"),
+                TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
+            ]
+        ),
+        [],
+        "swapped",
     )
     with pytest.raises(VerificationError, match="does not match directory key"):
-        validate_records_tree(repo, swapped_root, trusted_fps=trusted, ots_backend=backend)
+        RecordsCommit.load(repo, swapped_root).validate_proofs(
+            trusted_fps=trusted, ots_backend=backend
+        )
 
-    # Oversized proof blob fails validate_records_tree.
+    # Oversized proof blob fails validate_proofs.
     oversized_mat = ProofMaterials(
         digest_merkle_v1=subset[(h2, pid2)].digest_merkle_v1,
         author_pub=subset[(h2, pid2)].author_pub,
@@ -886,22 +913,27 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
         ]
     )
     oversized_proofs = build_proofs_subtree(repo, {h2: {oversized_pid: oversized_leaf}})
-    oversized_root = repo.mktree(
-        [
-            TreeEntry("040000", "tree", oversized_proofs, b"proofs"),
-            TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
-        ]
+    oversized_root = repo.commit_tree(
+        repo.mktree(
+            [
+                TreeEntry("040000", "tree", oversized_proofs, b"proofs"),
+                TreeEntry("040000", "tree", snaps_tree, b"snapshots"),
+            ]
+        ),
+        [],
+        "oversized",
     )
     with pytest.raises(VerificationError, match="exceeds maximum allowed"):
-        validate_records_tree(repo, oversized_root, trusted_fps=trusted, ots_backend=backend)
+        RecordsCommit.load(repo, oversized_root).validate_proofs(
+            trusted_fps=trusted, ots_backend=backend
+        )
 
-    # merge_records_commits merges valid multi-proof delta cleanly (local_oid -> multi_oid).
-    merged_oid = merge_records_commits(
-        repo, local_oid, multi_oid, trusted_fps=trusted, ots_backend=backend
-    )
+    # merge_from merges valid multi-proof delta cleanly (local_oid -> multi_oid).
+    local_rec = RecordsCommit.load(repo, local_oid)
+    merged_oid = local_rec.merge_from(rmap, trusted_fps=trusted, ots_backend=backend)
     assert merged_oid == multi_oid
 
-    # merge_records_commits rejects a remote delta containing an untrusted new proof.
+    # merge_from rejects a remote delta containing an untrusted new proof.
     stranger_key = tmp_path / "stranger_merge_ed25519"
     subprocess.run(
         ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(stranger_key), "-q"],
@@ -931,7 +963,9 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     )
     bad_remote = repo.commit_tree(bad_root, [local_oid], "untrusted remote proof")
     with pytest.raises(VerificationError, match="untrusted"):
-        merge_records_commits(repo, local_oid, bad_remote, trusted_fps=trusted, ots_backend=backend)
+        local_rec.merge_from(
+            RecordsCommit.load(repo, bad_remote), trusted_fps=trusted, ots_backend=backend
+        )
 
 
 def test_select_earliest_proof_picks_earliest_and_fails_closed(
@@ -1064,7 +1098,7 @@ def test_validate_records_history_valid_paths_and_diverged_deltas(
     trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
 
     root_oid = ensure_records_root(repo)
-    validate_records_history(repo, root_oid)
+    RecordsCommit.load(repo, root_oid).validate_history()
 
     c1 = commit_files(tmp_git_repo, {"a.md": b"v1\n"}, msg="c1")
     c2 = commit_files(tmp_git_repo, {"a.md": b"v2\n"}, msg="c2")
@@ -1087,7 +1121,7 @@ def test_validate_records_history_valid_paths_and_diverged_deltas(
     )
     shared_oid = repo.resolve_ref(RECORDS_REF)
     assert shared_oid is not None
-    validate_records_history(repo, shared_oid)
+    RecordsCommit.load(repo, shared_oid).validate_history()
 
     # Local branch adds c2; diverged remote branch from shared_oid adds c3.
     admit_proof_for_test(
@@ -1112,16 +1146,17 @@ def test_validate_records_history_valid_paths_and_diverged_deltas(
     assert remote_oid is not None
     git(repo.toplevel, "update-ref", RECORDS_REF, local_oid)
 
-    validate_records_history(repo, remote_oid, since_commit=local_oid)
+    RecordsCommit.load(repo, remote_oid).validate_history(since=local_oid)
     status, _, err = sync_pulled_records(repo, cfg, remote_oid, ots_backend=backend)
     assert (status, err) == ("merged", None)
 
     merged_oid = repo.resolve_ref(RECORDS_REF)
     assert merged_oid is not None
-    validate_records_history(repo, merged_oid)
+    merged_rec = RecordsCommit.load(repo, merged_oid)
+    merged_rec.validate_history()
     # Empty ranges (tip == since and tip ancestor of since) validate tip cleanly.
-    validate_records_history(repo, merged_oid, since_commit=merged_oid)
-    validate_records_history(repo, local_oid, since_commit=merged_oid)
+    merged_rec.validate_history(since=merged_oid)
+    RecordsCommit.load(repo, local_oid).validate_history(since=merged_oid)
     assert sync_pulled_records(repo, cfg, local_oid, ots_backend=backend) == ("ahead", (), None)
 
 
@@ -1182,20 +1217,20 @@ def test_validate_records_history_rejects_gset_violations(
     # 1. Linear drop of h2.
     linear_drop = repo.commit_tree(only_h1_tree, [both_rec], "drop h2")
     with pytest.raises(VerificationError, match="G-Set violation"):
-        validate_records_history(repo, linear_drop)
+        RecordsCommit.load(repo, linear_drop).validate_history()
 
     # 2. Merge dropping parent 1 (keeps only h2) or parent 2 (keeps only h1).
     merge_drop_p1 = repo.commit_tree(only_h2_tree, [c1_rec, side_h2], "merge drop p1")
     merge_drop_p2 = repo.commit_tree(only_h1_tree, [c1_rec, side_h2], "merge drop p2")
     for bad_merge in (merge_drop_p1, merge_drop_p2):
         with pytest.raises(VerificationError, match="G-Set violation"):
-            validate_records_history(repo, bad_merge)
+            RecordsCommit.load(repo, bad_merge).validate_history()
 
     # Host log.diffMerges config must not hide parent-2 drops in merge commits.
     for diff_merges in ("first-parent", "off", "combined"):
         git(repo.toplevel, "config", "log.diffMerges", diff_merges)
         with pytest.raises(VerificationError, match="G-Set violation"):
-            validate_records_history(repo, merge_drop_p2)
+            RecordsCommit.load(repo, merge_drop_p2).validate_history()
     git(repo.toplevel, "config", "--unset", "log.diffMerges")
 
     # 3. Added or mutated file inside an existing snapshot subtree.
@@ -1207,7 +1242,7 @@ def test_validate_records_history_rejects_gset_violations(
         bad_tree = _root_tree(rmap.proofs, {**rmap.snapshots, h1: bad_snap})
         bad_commit = repo.commit_tree(bad_tree, [both_rec], "tamper snapshot")
         with pytest.raises(VerificationError, match="G-Set violation"):
-            validate_records_history(repo, bad_commit)
+            RecordsCommit.load(repo, bad_commit).validate_history()
 
     # 4. Added or mutated file inside an existing proof leaf subtree.
     leaf_entries = repo.ls_tree(rmap.proofs[h1][pid1])
@@ -1216,7 +1251,7 @@ def test_validate_records_history_rejects_gset_violations(
         {h1: {pid1: leaf_added}, h2: dict(rmap.proofs[h2])}, rmap.snapshots
     )
     with pytest.raises(VerificationError):
-        validate_records_history(
+        RecordsCommit.load(
             repo, repo.commit_tree(leaf_added_tree, [both_rec], "extra proof file")
         )
 
@@ -1242,7 +1277,7 @@ def test_validate_records_history_rejects_gset_violations(
     )
     for bad_leaf_commit in (added_into_leaf, mutated_leaf):
         with pytest.raises(VerificationError, match="G-Set violation"):
-            validate_records_history(repo, bad_leaf_commit)
+            RecordsCommit.load(repo, bad_leaf_commit).validate_history()
 
     # 5. Diverged remote branch containing a dropped proof is rejected by sync_pulled_records.
     diverged_drop = repo.commit_tree(only_h2_tree, [c1_rec], "diverged drop h1")

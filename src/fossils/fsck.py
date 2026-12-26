@@ -9,12 +9,7 @@ from fossils.merkle import reject_git_lfs_pointers
 from fossils.git import Repo, VerificationError, WorkRepo
 from fossils.ots import OtsBackend, build_ots_backend, describe_ots_verification
 from fossils.publish import PublicAuditResult, audit_public_branch
-from fossils.records import (
-    RECORDS_REF,
-    load_records_map,
-    validate_records_history,
-    validate_records_tree,
-)
+from fossils.records import RECORDS_REF, RecordsCommit
 from fossils.signing import trusted_fingerprint_set
 from fossils.stamp import audit_pending_items
 from fossils.sync import RemoteReplaySummary, open_replayed_remote
@@ -79,21 +74,18 @@ def _audit_records(
     strict_ots: bool,
     ots_backend: OtsBackend | None,
 ) -> tuple[int, int]:
-    rmap = load_records_map(records_repo, records_oid)
-    validate_records_history(records_repo, records_oid, records_map=rmap)
-    if not rmap.proofs:
+    records = RecordsCommit.load(records_repo, records_oid)
+    records.validate_history()
+    if not records.proofs:
         return 0, 0
     trusted_fps = trusted_fingerprint_set(trust_repo, config, require_non_empty=True)
-    validate_records_tree(
-        records_repo,
-        records_oid,
+    records.validate_proofs(
         trusted_fps=trusted_fps,
         ots_backend=ots_backend,
         config=config,
         strict_ots=strict_ots,
-        records_map=rmap,
     )
-    return len(rmap.snapshots), sum(len(pm) for pm in rmap.proofs.values())
+    return len(records.snapshots), sum(len(pm) for pm in records.proofs.values())
 
 
 def _check_local(
