@@ -74,9 +74,19 @@ jobs:
           fossils status
 
   test-windows:
-    name: Offline Test Suite (Windows, Py 3.12, git/ssh/age)
+    name: Offline Test Suite (Windows, Py 3.12, ${{ matrix.shard }})
     runs-on: windows-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: unit
+            pytest_args: '--ignore=tests/integration'
+          - shard: integration-core
+            pytest_args: 'tests/integration -k "not test_sync_matrix"'
+          - shard: integration-sync-matrix
+            pytest_args: 'tests/integration -k "test_sync_matrix"'
 
     steps:
       - name: Checkout repository
@@ -91,6 +101,18 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      - name: Add best-effort Windows Defender exclusions
+        shell: pwsh
+        run: |
+          try {
+            $paths = @("${{ github.workspace }}", $env:RUNNER_TEMP, $env:TEMP) | Where-Object { $_ }
+            if ($paths) {
+              Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+            }
+          } catch {
+            Write-Warning "Failed to add Windows Defender exclusions: $_"
+          }
+
       - name: Install age (git and OpenSSH ssh-keygen are preinstalled)
         shell: pwsh
         run: |
@@ -103,8 +125,9 @@ jobs:
       - name: Install Fossils, pytest, and pytest-xdist
         run: pip install -e ".[dev]" pytest-xdist
 
-      - name: Run unit, guardrail, and integration tests (offline)
-        run: pytest -n auto -v
+      - name: Run ${{ matrix.shard }} tests (offline)
+        shell: pwsh
+        run: pytest -n auto -v ${{ matrix.pytest_args }}
 
       - name: Run CLI smoke check
         shell: pwsh
