@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,7 +19,7 @@ from fossils.git import ConfigError, Repo, TreeEntry
 from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF
-from fossils.search import format_search_csv, format_search_report, search_repo
+from fossils.search import format_search_report, search_repo, write_search_csv
 from fossils.stamp import stamp
 
 
@@ -87,7 +89,9 @@ def test_search_bidirectional_local_confirmed_pending_and_csv(
     csv_file = tmp_path / "out" / "single.csv"
     assert main(["search", "v0.1.0", "--csv", str(csv_file)]) == 0
     capsys.readouterr()
-    assert csv_file.read_text(encoding="utf-8") == format_search_csv(r_tag)
+    expected_buf = io.StringIO()
+    write_search_csv(r_tag, expected_buf)
+    assert csv_file.read_text(encoding="utf-8") == expected_buf.getvalue()
     assert b"\r\n" not in csv_file.read_bytes()
 
     sym_csv = tmp_path / "link.csv"
@@ -103,6 +107,38 @@ def test_search_bidirectional_local_confirmed_pending_and_csv(
     for bad in ("HEAD", "HEAD~1", "main", c1[:7], m1[:7], f"merkle-v1:{'A' * 43}="):
         with pytest.raises(ConfigError):
             search_repo(repo, bad)
+
+
+def test_search_csv_atomic_tempfile_and_utf8_stdout_under_non_utf8_stream(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`--csv <file>` replaces atomically without truncating on failure; `--csv -` streams UTF-8 LF even on GBK/cp1252 stdout."""
+    c1 = commit_file(tmp_git_repo, "doc.md", b"v1\n", "中文标题 + 🚀 + café")
+    monkeypatch.chdir(tmp_git_repo)
+
+    # 1. Atomic replace failure preserves existing CSV and cleans up staged `.tmp-search-*`.
+    csv_file = tmp_path / "existing.csv"
+    csv_file.write_text("keep,me\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", lambda _s, _d: (_ for _ in ()).throw(OSError("replace denied")))
+        assert main(["search", c1[:8], "--csv", str(csv_file)]) == 1
+    assert "replace denied" in capsys.readouterr().err
+    assert csv_file.read_text(encoding="utf-8") == "keep,me\n"
+    assert list(tmp_path.glob(".tmp-search-*")) == []
+
+    # 2. `--csv -` streams UTF-8 + LF bytes even when sys.stdout is a strict GBK / cp1252 wrapper.
+    for enc in ("gbk", "cp1252"):
+        raw_buf = io.BytesIO()
+        strict_stream = io.TextIOWrapper(raw_buf, encoding=enc, errors="strict", newline="\r\n")
+        with monkeypatch.context() as mp:
+            mp.setattr(sys, "stdout", strict_stream)
+            assert main(["search", c1[:8], "--csv", "-"]) == 0
+        payload = raw_buf.getvalue()
+        assert b"\r\n" not in payload
+        assert "中文标题 + 🚀 + café" in payload.decode("utf-8")
 
 
 def test_search_external_proofs_batch_plain_repo_and_csv(

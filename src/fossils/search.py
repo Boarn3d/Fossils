@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import csv
-import io
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 from fossils.git import CommitSummary, ConfigError, FossilsError, Repo, VerificationError
 from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, format_merkle_v1
@@ -423,10 +423,9 @@ def format_search_report(report: SearchReport) -> str:
     return "\n".join(lines)
 
 
-def format_search_csv(report: SearchReport) -> str:
-    """Serialize a SearchReport to UTF-8 CSV (one row per digest/commit/proof match)."""
-    buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\n")
+def write_search_csv(report: SearchReport, out: TextIO) -> None:
+    """Stream a SearchReport as UTF-8 LF CSV rows into `out`."""
+    writer = csv.writer(out, lineterminator="\n")
     writer.writerow(_CSV_COLUMNS)
     for entry in report.entries:
         commits: Sequence[CommitSummary | None] = entry.commits or (None,)
@@ -451,4 +450,3 @@ def format_search_csv(report: SearchReport) -> str:
                         proof.source if proof is not None else "",
                     ]
                 )
-    return buf.getvalue()

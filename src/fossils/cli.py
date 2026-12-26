@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import io
 import os
 import shlex
 import subprocess
@@ -19,7 +20,7 @@ from fossils.fsck import format_fsck, run_fsck
 from fossils.git import ConfigError, FossilsError, Repo, redact_url
 from fossils.ots import build_ots_backend
 from fossils.publish import publish_proofs
-from fossils.search import format_search_csv, format_search_report, search_repo
+from fossils.search import format_search_report, search_repo, write_search_csv
 from fossils.signing import (
     derive_public_key,
     public_key_fingerprint,
@@ -648,9 +649,19 @@ def _cmd_search(args: argparse.Namespace) -> int:
     proofs_dir = Path(args.proofs) if args.proofs is not None else None
     report = search_repo(repo, args.target, proofs_dir=proofs_dir)
     if args.csv is not None:
-        csv_text = format_search_csv(report)
         if args.csv == "-":
-            sys.stdout.write(csv_text)
+            raw_stdout = getattr(sys.stdout, "buffer", None)
+            if raw_stdout is not None:
+                sys.stdout.flush()
+                wrapper = io.TextIOWrapper(raw_stdout, encoding="utf-8", newline="\n")
+                try:
+                    write_search_csv(report, wrapper)
+                    wrapper.flush()
+                finally:
+                    with contextlib.suppress(Exception):
+                        wrapper.detach()
+            else:
+                write_search_csv(report, sys.stdout)
         else:
             out_path = Path(args.csv)
             if out_path.is_symlink():
@@ -658,7 +669,24 @@ def _cmd_search(args: argparse.Namespace) -> int:
             if out_path.is_dir():
                 raise ConfigError(f"CSV output path is a directory: {out_path}")
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(csv_text, encoding="utf-8", newline="\n")
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    "w",
+                    encoding="utf-8",
+                    newline="\n",
+                    prefix=".tmp-search-",
+                    suffix=".csv",
+                    dir=out_path.parent,
+                    delete=False,
+                ) as tmp:
+                    tmp_path = Path(tmp.name)
+                    write_search_csv(report, tmp)
+                os.replace(tmp_path, out_path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
             print(f"wrote CSV ({len(report.entries)} digest(s)) -> {out_path}")
         return 0
     print(format_search_report(report))
