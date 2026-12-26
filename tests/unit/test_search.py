@@ -190,8 +190,6 @@ def test_search_external_proofs_batch_plain_repo_and_csv(
         tmp_path,
         "clone",
         "-c",
-        "core.autocrlf=false",
-        "-c",
         "core.longpaths=true",
         "--branch",
         "proofs",

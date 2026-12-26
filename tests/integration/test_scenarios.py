@@ -287,7 +287,7 @@ def test_scenario_11_dual_device_offline_stamps_gset_merge_and_publish(
     assert len(pub_res.published_paths) == 2
     pub_repo = Repo(public_bare, public_bare)
     root_names = {entry.path for entry in pub_repo.ls_tree(pub_res.commit_oid)}
-    assert root_names == {b"README.md", b"VERIFY.md", b"proofs"}
+    assert root_names == {b".gitattributes", b"README.md", b"VERIFY.md", b"proofs"}
 
 
 def test_scenario_12_force_rewrite_full_baseline_and_old_device_recovery(
@@ -681,7 +681,7 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
                 pub_repo = Repo(public_bare, public_bare)
                 root_names = {e.path for e in pub_repo.ls_tree(pub_res.commit_oid)}
                 assert b"snapshots" not in root_names
-                assert root_names == {b"README.md", b"VERIFY.md", b"proofs"}
+                assert root_names == {b".gitattributes", b"README.md", b"VERIFY.md", b"proofs"}
                 proofs_oid = pub_repo.resolve_ref(f"{pub_res.commit_oid}:proofs")
                 assert proofs_oid is not None
                 pmap = load_proofs_subtree(pub_repo, proofs_oid)

@@ -942,3 +942,66 @@ def test_epush_and_publish_reject_concurrent_remote_rollback_via_lease(
     assert exc_pub.value.exit_code == 4
     assert _git(pub_bare, "rev-parse", "refs/heads/proofs") == p1.commit_oid
 
+
+def test_publish_gitattributes_preserves_lf_on_autocrlf_clone_and_accepts_legacy_tip(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Published `.gitattributes` keeps LF bytes even under `core.autocrlf=true`, while older tips without it stay valid."""
+    from fossils.export import verify_proof_dir
+    from fossils.publish import audit_public_branch
+    from fossils.signing import derive_public_key, public_key_fingerprint
+
+    dev = _init_repo(tmp_path / "dev")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        publish_remote=bare_git_repo,
+        publish_branch="proofs",
+    )
+    c1 = _commit_file(dev, "a.md", b"v1\n", "v1")
+    backend = FakeOtsBackend(confirmed=True)
+    h1, pid1 = _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=899100)
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+    trusted = frozenset({public_key_fingerprint(derive_public_key(ssh_ed25519_key))})
+
+    res1 = publish_proofs(repo, cfg, version=c1[:8], ots_backend=backend)
+    clone_dir = tmp_path / "autocrlf_clone"
+    _git(
+        tmp_path,
+        "clone",
+        "-c",
+        "core.autocrlf=true",
+        "-c",
+        "core.longpaths=true",
+        "--branch",
+        "proofs",
+        str(bare_git_repo),
+        str(clone_dir),
+    )
+    assert (clone_dir / ".gitattributes").read_bytes() == b"* -text\n"
+    proof_dir = clone_dir / "proofs" / "merkle-v1" / h1 / pid1
+    assert b"\r\n" not in (proof_dir / "digest.merkle-v1").read_bytes()
+    assert b"\r\n" not in (proof_dir / "author.pub").read_bytes()
+    assert b"\r\n" not in (proof_dir / "work.sig").read_bytes()
+    vr = verify_proof_dir(proof_dir, trusted_fps=trusted, ots_backend=backend)
+    assert vr.digest_hex == h1
+
+    # Strip `.gitattributes` to simulate a legacy pre-0.6 public proofs branch:
+    # `audit_public_branch` must accept it and the next `publish_proofs` restores `.gitattributes`.
+    bare_repo = Repo(toplevel=bare_git_repo, common_dir=bare_git_repo)
+    legacy_entries = [e for e in bare_repo.ls_tree(res1.commit_oid) if e.path != b".gitattributes"]
+    legacy_tree = bare_repo.mktree(legacy_entries)
+    legacy_commit = bare_repo.commit_tree(legacy_tree, [res1.commit_oid], "legacy without gitattributes")
+    bare_repo.update_refs_atomic([("refs/heads/proofs", legacy_commit, res1.commit_oid)])
+
+    audit = audit_public_branch(repo, cfg, strict_ots=False, ots_backend=backend)
+    assert audit.proof_count == 1
+
+    c2 = _commit_file(dev, "a.md", b"v2\n", "v2")
+    _admit_commit(dev, c2, ssh_ed25519_key, backend, block_height=899101)
+    res2 = publish_proofs(repo, cfg, version=c2[:8], ots_backend=backend)
+    assert b".gitattributes" in {e.path for e in bare_repo.ls_tree(res2.commit_oid)}
+

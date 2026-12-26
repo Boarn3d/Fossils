@@ -39,6 +39,9 @@ from fossils.signing import trusted_fingerprint_set
 from fossils.templates import PUBLISH_README_MD, VERIFY_MD
 
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
+_PUBLIC_REQUIRED_ROOT = frozenset({b"README.md", b"VERIFY.md", b"proofs"})
+_PUBLIC_ALLOWED_ROOT = _PUBLIC_REQUIRED_ROOT | {b".gitattributes"}
+_PUBLISH_GITATTRIBUTES = b"* -text\n"
 
 
 @dataclass(frozen=True)
@@ -219,14 +222,15 @@ def _parse_public_tip(
         raise VerificationError(f"cannot resolve public branch tip tree: {commit_oid}")
 
     root = {e.path: e for e in pub_repo.ls_tree(root_tree)}
-    if set(root) != {b"README.md", b"VERIFY.md", b"proofs"}:
+    if not (_PUBLIC_REQUIRED_ROOT <= set(root) <= _PUBLIC_ALLOWED_ROOT):
         raise VerificationError(
             "target branch tip does not match Fossils public branch layout "
-            f"(expected README.md, VERIFY.md, proofs/; got {sorted(root)!r})"
+            "(expected README.md, VERIFY.md, proofs/ and optional .gitattributes; "
+            f"got {sorted(root)!r})"
         )
-    for doc_name in (b"README.md", b"VERIFY.md"):
-        doc = root[doc_name]
-        if doc.obj_type != "blob" or doc.mode not in {"100644", "100755"}:
+    for doc_name in (b".gitattributes", b"README.md", b"VERIFY.md"):
+        doc = root.get(doc_name)
+        if doc is not None and (doc.obj_type != "blob" or doc.mode not in {"100644", "100755"}):
             raise VerificationError(f"expected regular file {doc_name!r} in public branch root")
     if root[b"proofs"].mode != "040000" or root[b"proofs"].obj_type != "tree":
         raise VerificationError("expected proofs/ directory in public branch root")
@@ -258,10 +262,12 @@ def _build_public_root_tree(
         by_hash.setdefault(h_hex, {})[pid] = ptree_oid
 
     proofs_tree = build_proofs_subtree(pub_repo, by_hash)
+    gitattributes_oid = pub_repo.hash_object_write(_PUBLISH_GITATTRIBUTES)
     readme_oid = pub_repo.hash_object_write(PUBLISH_README_MD.encode("utf-8"))
     verify_oid = pub_repo.hash_object_write(VERIFY_MD.encode("utf-8"))
     return pub_repo.mktree(
         [
+            TreeEntry("100644", "blob", gitattributes_oid, b".gitattributes"),
             TreeEntry("100644", "blob", readme_oid, b"README.md"),
             TreeEntry("100644", "blob", verify_oid, b"VERIFY.md"),
             TreeEntry("040000", "tree", proofs_tree, b"proofs"),
