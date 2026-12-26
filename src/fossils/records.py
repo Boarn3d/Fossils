@@ -28,6 +28,7 @@ from fossils.git import (
     CommitSummary,
     ConfigError,
     ConflictError,
+    FossilsError,
     Repo,
     TreeEntry,
     VerificationError,
