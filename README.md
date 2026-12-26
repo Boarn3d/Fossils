@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Boarn3d/Fossils/actions/workflows/ci.yml/badge.svg)](https://github.com/Boarn3d/Fossils/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
-![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-brightgreen)
+![Zero third-party Python runtime dependencies](https://img.shields.io/badge/Python%20runtime%20deps-0-brightgreen)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
 <br>
@@ -14,20 +14,84 @@
 
 <br>
 
-**Cryptographically timestamp and sign Git snapshots of private work—without exposing the work itself or relying on a single notary.**
+**Decentralized timestamping, encrypted sync, and selective disclosure for private work in Git.**
 
-Fossils is a Git-native CLI for writers, researchers, artists, and engineers who want independently verifiable proof that a specific work snapshot and signature existed by a given time. It anchors Ed25519-signed Merkle roots (`merkle-v1:`) to Bitcoin via OpenTimestamps, optionally syncs `age`-encrypted Git bundles across devices, publishes verifiable proof records without leaking work contents, and exports standalone evidence folders built on open formats and standard tools.
+Fossils is a Git-native CLI for writers, researchers, artists, and engineers who want a verifiable record of their work before they're ready to share it.
+
+It signs a committed snapshot and anchors the signed digest to Bitcoin via [OpenTimestamps](https://opentimestamps.org/). You can sync your work across devices in `age`-encrypted Git bundles, publish the proof alone, or disclose individual files from the original snapshot.
 
 ## Design Philosophy
 
-- **Keep your Git workflow untouched**: Fossils builds directly on Git's object database, stays out of your working tree, and never forces a new editor or folder layout. Commit, branch, amend, and rebase as you normally do.
-- **No accounts, no vendor lock-in, zero runtime dependencies**: Pure Python 3.12+ standard library (with a built-in pure-Python OpenTimestamps v1 client), using your own SSH and `age` keys against any plain Git remote—GitHub, Gitea, a self-hosted SSH server, or an offline drive.
-- **Orthogonal by design**: Local timestamping (`stamp`), `age`-encrypted sync (`epush` / `epull`), public proof publishing (`publish`), and full or file-level selective disclosure (`export --only`) are independent channels. Combine only what your workflow needs—local-only, proof-only cloud, open source, encrypted vault + public proofs, or a stealth vault—without exposing what you chose to keep private.
-- **Your evidence outlives this tool**: Exported evidence uses open cryptographic formats and standard tools (`python3`, `ssh-keygen`, `ots`, and a standalone `VERIFY.md`). As long as you keep the work, proof files, and verifiable Bitcoin chain data, anyone can verify your evidence years later even if Fossils is no longer maintained.
+- **Keep your Git workflow untouched.** Stamping reads directly from Git's object database and leaves your working tree alone. Commit, branch, amend, and rebase as usual.
+- **No accounts, no vendor lock-in.** You control your keys and can use any ordinary Git remote, from a self-hosted server to an offline drive.
+- **Orthogonal by design.** Timestamping, encrypted sync, and proof publication work independently. You can timestamp a draft without a Git remote and decide years later which files to disclose.
+- **Your evidence outlives this tool.** Each export includes a standalone `VERIFY.md`. With the files, proof, and Bitcoin chain data, anyone can verify the evidence using Python, `ssh-keygen`, and `ots`, even if Fossils is no longer maintained.
 
-## How It Works
+## Quick Start
 
-Fossils stores formal proofs and normalized snapshots inside Git's content-addressed object database (`refs/fossils/records`) rather than inventing a custom database:
+Suppose you've finished a derivation in `paper/derivation.tex` and want a record of it before revising your paper. Later, a collaborator may need to verify that version without seeing your other notes.
+
+### Setup
+
+Fossils runs on Linux and Windows with Python 3.12+, Git, and OpenSSH (`ssh-keygen`). Only encrypted sync requires `age`.
+
+```sh
+pipx install git+https://github.com/Boarn3d/Fossils.git
+
+# Skip this step if you already have a dedicated Ed25519 key.
+ssh-keygen -t ed25519 -f "$HOME/.ssh/fossils_ed25519" -C fossils-signing
+
+# Inside your Git repository
+fossils config init
+fossils config edit
+```
+
+Set the private key path in the existing `[keys]` section of `.git/fossils/config.toml`.
+
+```toml
+signing_key = "~/.ssh/fossils_ed25519"
+```
+
+### 1. Commit and stamp
+
+- **Commit as usual**, then run `fossils stamp`. It signs the full snapshot at `HEAD`, sends only a salted hash to OpenTimestamps, and saves a local receipt.
+- **Keep working.** Further edits and commits leave the pending request unchanged. Bitcoin confirmation typically takes 10 minutes to 2 hours.
+- **If you use encrypted sync**, `fossils epush` backs up committed work and confirmed proofs. Pending receipts stay in the original repository.
+
+### 2. Confirm your proof
+
+Return to the original repository to retrieve and verify the timestamp against Bitcoin.
+
+```sh
+fossils stamp --update
+```
+
+- **Pending.** Run `fossils stamp --update` again later. A successful exit alone does not imply confirmation.
+- **Confirmed.** Fossils has stored the proof and snapshot in Git. Your next `fossils epush` includes both.
+
+Use `fossils status` at any time to inspect local records and pending requests. It does not update them.
+
+### 3. Share on your terms
+
+To share just the derivation, export it from the stamped snapshot. Use the original commit ID or a unique prefix of at least eight hex digits for `<commit-id>`. A tag or snapshot digest also works.
+
+```sh
+fossils export <commit-id> ../evidence --only paper/derivation.tex
+fossils verify ../evidence/proof ../evidence/work
+```
+
+Send the `evidence/` directory to your collaborator. They can verify the file's exact contents and path against the signed snapshot.
+
+- **Full snapshot.** Omit `--only paper/derivation.tex` to include every committed file.
+- **Proof alone.** Run `fossils publish <commit-id>` to publish the signature and timestamp without the work. See [this repository's `proofs` branch](https://github.com/Boarn3d/Fossils/tree/proofs) for an example.
+
+Use `fossils search <commit-id>` to find proofs offline, `fossils fsck` to check repository integrity, and `fossils fsck --remote` to test recovery from an encrypted backup.
+
+## Architecture
+
+Fossils builds a Merkle tree over file paths and contents, signs the root (`merkle-v1:`) with Ed25519, and timestamps the digest together with the signature. Identical snapshots have the same root regardless of commit metadata or ancestry.
+
+Confirmed proofs and normalized snapshots form an append-only history under `refs/fossils/records`. Snapshots reuse Git blobs and remain reachable after a rebase.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-dark.svg" />
@@ -35,66 +99,33 @@ Fossils stores formal proofs and normalized snapshots inside Git's content-addre
   <img alt="Fossils architecture overview" src="./docs/assets/architecture-light.svg" />
 </picture>
 
-For exact wire/storage layouts and manual recovery without Fossils, see [docs/PROTOCOL.md](./docs/PROTOCOL.md).
-
-## Quick Start
-
-### Install (Linux)
-
-Requires Python 3.12+, `git`, and `openssh-client` (`ssh-keygen`); `age` is only needed for encrypted sync (`epush` / `epull`).
-
-```sh
-pipx install git+https://github.com/Boarn3d/Fossils.git   # recommended
-# or: uv tool install git+https://github.com/Boarn3d/Fossils.git
-# or: pip install git+https://github.com/Boarn3d/Fossils.git
-```
-
-### Core Proof Loop
-
-```sh
-# 1. Initialize .git/fossils/config.toml and set your Ed25519 signing key
-fossils config init
-fossils config edit            # opens in $EDITOR, or edit .git/fossils/config.toml directly
-
-# 2. Request a Bitcoin timestamp for HEAD (local pending receipt)
-fossils stamp
-
-# 3. A few hours later, upgrade & strictly verify into refs/fossils/records
-fossils stamp --update
-
-# 4. Export a standalone evidence folder and verify it independently
-fossils export v0.1.0 ./evidence-v1
-fossils verify ./evidence-v1/proof ./evidence-v1/work
-```
-
-From there, enable only the orthogonal capabilities you need:
-
-- **Encrypted multi-device sync**: `fossils epush` / `fossils epull [--strict]`
-- **Public proofs branch (zero work content)**: `fossils publish <version>` / `fossils publish --all`
-- **Selective file-level disclosure**: `fossils export <version> <dir> --only <path>...`
-- **Offline lookup & disaster-recovery drills**: `fossils search <target> [--csv <path|->]` / `fossils fsck`
-
-See [docs/SCENARIOS.md](./docs/SCENARIOS.md) for copy-paste deployment topologies and [docs/GUIDE.md](./docs/GUIDE.md) for the complete command & configuration reference.
-
 ## Boundaries at a Glance
 
-- **Existence ≠ legal authorship**: A verified proof anchors exact work bytes and an Ed25519 signature to a Bitcoin block height (whose declared block header timestamp is subject to Bitcoin's ~2-hour consensus window, not an exact wall clock); real-world identity and copyright require external evidence.
-- **Inclusion ≠ completeness**: Selective disclosure (`--only`) proves each disclosed file belonged to the snapshot, not that no other files or context were omitted.
-- **Bitcoin verification trust model**: Defaults to a built-in 3-of-4 public Bitcoin API quorum; point `[ots].verify_mode = "bitcoin_rpc"` at your own Bitcoin Core node for zero third-party trust.
-- **Sync scope**: `epush` / `epull` sync only `[sync].work_branch` and `refs/fossils/records`—never uncommitted edits, untracked files, `.git/fossils/pending/`, `config.toml`, private keys, or Git LFS pointers (rejected fail-closed).
-
-For the full threat model, network hardening, and metadata privacy trade-offs, see [docs/SECURITY.md](./docs/SECURITY.md).
+- **Time.** A verified proof ties a signed snapshot to a Bitcoin block. The block header gives an approximate timestamp.
+- **Authorship.** The signature identifies a key. Connecting that key to a person and establishing authorship require separate evidence.
+- **Selective disclosure.** An inclusion proof establishes that a file belonged to the snapshot. It reveals the total file count but cannot establish that all relevant context was disclosed.
+- **Bitcoin verification.** By default, at least three of four public Bitcoin APIs must agree. Any disagreement fails verification. To use your own Bitcoin Core node, set `verify_mode = "bitcoin_rpc"` under `[ots]`.
+- **Sync scope.** `epush` and `epull` sync the configured work branch and confirmed records. Uncommitted changes, untracked files, pending receipts, and local configuration stay on the device. Back up private keys separately. Fossils rejects Git LFS pointers.
 
 ## Documentation
 
-- [docs/GUIDE.md](./docs/GUIDE.md) — Key setup, complete command & `.git/fossils/config.toml` reference, Bitcoin Core RPC, key rotation, and troubleshooting.
-- [docs/FAQ.md](./docs/FAQ.md) — Common questions, cross-platform CRLF/Windows pitfalls, and non-obvious behaviors.
-- [docs/SCENARIOS.md](./docs/SCENARIOS.md) — Orthogonal 3-channel deployment matrix and copy-paste configuration recipes.
-- [docs/PROTOCOL.md](./docs/PROTOCOL.md) — Cryptographic formats, encrypted sync layout, and manual recovery without Fossils.
-- [docs/SECURITY.md](./docs/SECURITY.md) — Threat model, cryptographic boundaries, network hardening, and privacy trade-offs.
-- [docs/SYNC_MATRIX.md](./docs/SYNC_MATRIX.md) — Formal state-transition specification for `epush` / `epull`.
-- [docs/ROADMAP.md](./docs/ROADMAP.md) — Engineering priorities and scope boundaries.
-- [AGENTS.md](./AGENTS.md) — Engineering guidelines and minimalist code style rules.
+### Getting Started
+
+- [User guide](./docs/GUIDE.md) — Signing keys, commands, and repository configuration.
+- [FAQ](./docs/FAQ.md) — Pending receipts, line endings, Windows paths, and troubleshooting.
+- [Deployment scenarios](./docs/SCENARIOS.md) — Examples for encrypted sync and public proof branches.
+
+### Advanced Topics
+
+- [Security](./docs/SECURITY.md) — Threat model, verification assumptions, and metadata exposure.
+- [Protocol](./docs/PROTOCOL.md) — Proof formats, storage layout, and manual recovery without Fossils.
+- [Sync matrix](./docs/SYNC_MATRIX.md) — How `epush` and `epull` handle divergence, conflicts, and retries.
+
+### For Developers
+
+- [Development setup](#development) — Install development dependencies and run the checks.
+- [Architecture and refactoring](./docs/dev/REFACTOR.md) — Design principles and implementation trade-offs.
+- [Roadmap](./docs/ROADMAP.md) — Engineering priorities and project scope.
 
 ## Development
 
