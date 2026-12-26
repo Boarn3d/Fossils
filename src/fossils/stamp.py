@@ -36,6 +36,7 @@ from fossils.ots import (
 from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
+    collect_tree_fingerprints,
     commit_admitted_proof,
     read_proof_dir,
     validate_digest_merkle_v1,
@@ -105,32 +106,18 @@ def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
     for req_dir in pending_dirs:
         req_id = req_dir.name
         ref_commit = pending_refs.get(f"{PENDING_REF_PREFIX}{req_id}")
-        meta_path = req_dir / "meta.json"
-        if not meta_path.is_file():
-            entries.append(
-                PendingSummary(
-                    request_id=req_id,
-                    digest_hex=None,
-                    commit_oid=ref_commit,
-                    unreadable=True,
-                )
-            )
-            continue
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta = json.loads((req_dir / "meta.json").read_text(encoding="utf-8"))
             if not isinstance(meta, dict):
                 raise ValueError("not a JSON object")
             raw_digest = meta.get("digest_hex")
             raw_commit = meta.get("commit_oid")
-            digest_val = raw_digest if isinstance(raw_digest, str) and raw_digest else None
-            commit_val = ref_commit or (
-                raw_commit if isinstance(raw_commit, str) and raw_commit else None
-            )
             entries.append(
                 PendingSummary(
                     request_id=req_id,
-                    digest_hex=digest_val,
-                    commit_oid=commit_val,
+                    digest_hex=raw_digest if isinstance(raw_digest, str) and raw_digest else None,
+                    commit_oid=ref_commit
+                    or (raw_commit if isinstance(raw_commit, str) and raw_commit else None),
                     unreadable=False,
                 )
             )
@@ -265,29 +252,10 @@ def _advance_pending_item(
     except FossilsError as exc:
         return None, pending_hex, pending_fp, str(exc)
 
-    ref_oid = repo.resolve_ref(pending_ref)
-    if ref_oid is not None:
-        with contextlib.suppress(FossilsError):
-            repo.update_refs_atomic([(pending_ref, None, ref_oid)])
+    with contextlib.suppress(FossilsError):
+        repo.update_refs_atomic([(pending_ref, None, "")])
     rmtree_force(req_dir, ignore_errors=True)
     return (m_hex, proof_id, block_height), pending_hex, pending_fp, None
-
-
-def _has_proof_by_signer(repo: Repo, m_proofs_oid: str, signer_fp: str) -> bool:
-    """Return True iff `proofs/merkle-v1/<M>` already contains a proof signed by `signer_fp`."""
-    pub_oids = [
-        entry.oid
-        for entry in repo.ls_tree_recursive(m_proofs_oid)
-        if entry.obj_type == "blob" and entry.path.endswith(b"/author.pub")
-    ]
-    if not pub_oids:
-        return False
-    blobs = repo.read_blobs_batch(pub_oids, max_sizes={oid: 1024 for oid in pub_oids})
-    for oid in pub_oids:
-        with contextlib.suppress(VerificationError):
-            if public_key_fingerprint(blobs[oid]) == signer_fp:
-                return True
-    return False
 
 
 def stamp(
@@ -300,133 +268,114 @@ def stamp(
 ) -> StampReport:
     """Advance existing pending requests and optionally create a new timestamp request."""
     with repo.lock("stamp.lock"):
-        return _stamp_locked(
-            repo,
-            config,
-            target=target,
-            update_only=update_only,
-            ots_backend=ots_backend,
-        )
+        backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
 
+        admitted: list[tuple[str, str, int]] = []
+        pending_remaining: list[str] = []
+        upgrade_errors: list[tuple[str, str]] = []
+        pending_keys: dict[tuple[str, str], str] = {}
 
-def _stamp_locked(
-    repo: WorkRepo,
-    config: Config,
-    *,
-    target: str | None,
-    update_only: bool,
-    ots_backend: OtsBackend | None,
-) -> StampReport:
-    backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
+        pending_dirs = _iter_pending_dirs(repo)
+        if pending_dirs:
+            trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
+            for req_dir in pending_dirs:
+                entry, pending_hex, pending_fp, err_msg = _advance_pending_item(
+                    repo, req_dir, trusted_fps=trusted_fps, backend=backend
+                )
+                if entry is not None:
+                    admitted.append(entry)
+                    continue
+                pending_remaining.append(req_dir.name)
+                if pending_hex and pending_fp:
+                    pending_keys[(pending_hex, pending_fp)] = req_dir.name
+                if err_msg is not None:
+                    upgrade_errors.append((req_dir.name, err_msg))
 
-    admitted: list[tuple[str, str, int]] = []
-    pending_remaining: list[str] = []
-    upgrade_errors: list[tuple[str, str]] = []
-    pending_keys: dict[tuple[str, str], str] = {}
-
-    pending_dirs = _iter_pending_dirs(repo)
-    if pending_dirs:
-        trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
-        for req_dir in pending_dirs:
-            entry, pending_hex, pending_fp, err_msg = _advance_pending_item(
-                repo, req_dir, trusted_fps=trusted_fps, backend=backend
+        if update_only:
+            return StampReport(
+                admitted=tuple(admitted),
+                pending_remaining=tuple(pending_remaining),
+                upgrade_errors=tuple(upgrade_errors),
             )
-            if entry is not None:
-                admitted.append(entry)
-                continue
-            pending_remaining.append(req_dir.name)
-            if pending_hex and pending_fp:
-                pending_keys[(pending_hex, pending_fp)] = req_dir.name
-            if err_msg is not None:
-                upgrade_errors.append((req_dir.name, err_msg))
 
-    if update_only:
-        return StampReport(
-            admitted=tuple(admitted),
-            pending_remaining=tuple(pending_remaining),
-            upgrade_errors=tuple(upgrade_errors),
-        )
+        rev = target if target is not None else "HEAD"
+        commit_oid = repo.resolve_commit(rev)
+        if commit_oid is None:
+            raise ConfigError(f"cannot resolve commit: {rev!r}")
 
-    rev = target if target is not None else "HEAD"
-    commit_oid = repo.resolve_commit(rev)
-    if commit_oid is None:
-        raise ConfigError(f"cannot resolve commit: {rev!r}")
+        raw_digest = merkle_from_tree(repo, commit_oid).root
+        digest_bytes = format_merkle_v1(raw_digest)
+        m_hex = digest_hex(raw_digest)
 
-    raw_digest = merkle_from_tree(repo, commit_oid).root
-    digest_bytes = format_merkle_v1(raw_digest)
-    m_hex = digest_hex(raw_digest)
+        if config.signing_key is None:
+            raise ConfigError(
+                "[keys].signing_key is not configured (edit .git/fossils/config.toml)"
+            )
+        signing_key_path = resolve_signing_key_path(repo, config.signing_key)
+        author_pub = derive_public_key(signing_key_path)
+        current_fp = public_key_fingerprint(author_pub)
 
-    if config.signing_key is None:
-        raise ConfigError(
-            "[keys].signing_key is not configured (edit .git/fossils/config.toml)"
-        )
-    signing_key_path = resolve_signing_key_path(repo, config.signing_key)
-    author_pub = derive_public_key(signing_key_path)
-    current_fp = public_key_fingerprint(author_pub)
+        records_oid = repo.resolve_ref(RECORDS_REF)
+        if (
+            records_oid is not None
+            and (m_proofs_oid := repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}/{m_hex}"))
+            is not None
+            and current_fp in collect_tree_fingerprints(repo, m_proofs_oid)
+        ):
+            return StampReport(
+                admitted=tuple(admitted),
+                pending_remaining=tuple(pending_remaining),
+                upgrade_errors=tuple(upgrade_errors),
+                reused_proof_hash=m_hex,
+                target_digest_hex=m_hex,
+            )
 
-    records_oid = repo.resolve_ref(RECORDS_REF)
-    if (
-        records_oid is not None
-        and (m_proofs_oid := repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}/{m_hex}"))
-        is not None
-        and _has_proof_by_signer(repo, m_proofs_oid, current_fp)
-    ):
-        return StampReport(
-            admitted=tuple(admitted),
-            pending_remaining=tuple(pending_remaining),
-            upgrade_errors=tuple(upgrade_errors),
-            reused_proof_hash=m_hex,
-            target_digest_hex=m_hex,
-        )
+        if (m_hex, current_fp) in pending_keys:
+            return StampReport(
+                admitted=tuple(admitted),
+                pending_remaining=tuple(pending_remaining),
+                upgrade_errors=tuple(upgrade_errors),
+                reused_pending_id=pending_keys[(m_hex, current_fp)],
+                target_digest_hex=m_hex,
+            )
 
-    if (m_hex, current_fp) in pending_keys:
-        return StampReport(
-            admitted=tuple(admitted),
-            pending_remaining=tuple(pending_remaining),
-            upgrade_errors=tuple(upgrade_errors),
-            reused_pending_id=pending_keys[(m_hex, current_fp)],
-            target_digest_hex=m_hex,
-        )
+        request_id = f"{m_hex[:16]}-{secrets.token_hex(6)}"
+        pending_ref = f"{PENDING_REF_PREFIX}{request_id}"
+        repo.update_refs_atomic([(pending_ref, commit_oid, None)])
 
-    request_id = f"{m_hex[:16]}-{secrets.token_hex(6)}"
-    pending_ref = f"{PENDING_REF_PREFIX}{request_id}"
-    repo.update_refs_atomic([(pending_ref, commit_oid, None)])
+        stage_dir: Path | None = None
+        try:
+            work_sig = sign_digest(digest_bytes, signing_key_path)
+            verify_signature(digest_bytes, author_pub, work_sig)
+            signed_ots = backend.stamp(digest_bytes + work_sig)
 
-    stage_dir: Path | None = None
-    try:
-        work_sig = sign_digest(digest_bytes, signing_key_path)
-        verify_signature(digest_bytes, author_pub, work_sig)
-        signed_ots = backend.stamp(digest_bytes + work_sig)
+            pending_root = _pending_root(repo)
+            pending_root.mkdir(parents=True, exist_ok=True)
+            stage_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=pending_root))
+            meta_obj = {"request_id": request_id, "commit_oid": commit_oid, "digest_hex": m_hex}
+            (stage_dir / "meta.json").write_text(
+                json.dumps(meta_obj, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            (stage_dir / DIGEST_FILENAME).write_bytes(digest_bytes)
+            (stage_dir / "author.pub").write_bytes(author_pub)
+            (stage_dir / "work.sig").write_bytes(work_sig)
+            (stage_dir / "signed.ots").write_bytes(signed_ots)
 
-        pending_root = _pending_root(repo)
-        pending_root.mkdir(parents=True, exist_ok=True)
-        stage_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=pending_root))
-        meta_obj = {"request_id": request_id, "commit_oid": commit_oid, "digest_hex": m_hex}
-        (stage_dir / "meta.json").write_text(
-            json.dumps(meta_obj, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        (stage_dir / DIGEST_FILENAME).write_bytes(digest_bytes)
-        (stage_dir / "author.pub").write_bytes(author_pub)
-        (stage_dir / "work.sig").write_bytes(work_sig)
-        (stage_dir / "signed.ots").write_bytes(signed_ots)
-
-        stage_dir.replace(pending_root / request_id)
-        stage_dir = None
-    except BaseException:
-        if stage_dir is not None and stage_dir.exists():
-            rmtree_force(stage_dir, ignore_errors=True)
-        ref_oid = repo.resolve_ref(pending_ref)
-        if ref_oid is not None:
+            stage_dir.replace(pending_root / request_id)
+            stage_dir = None
+        except BaseException:
+            if stage_dir is not None and stage_dir.exists():
+                rmtree_force(stage_dir, ignore_errors=True)
             with contextlib.suppress(FossilsError):
-                repo.update_refs_atomic([(pending_ref, None, ref_oid)])
-        raise
+                repo.update_refs_atomic([(pending_ref, None, "")])
+            raise
 
-    pending_remaining.append(request_id)
-    return StampReport(
-        admitted=tuple(admitted),
-        pending_remaining=tuple(pending_remaining),
-        upgrade_errors=tuple(upgrade_errors),
-        created_request_id=request_id,
-        target_digest_hex=m_hex,
-    )
+        pending_remaining.append(request_id)
+        return StampReport(
+            admitted=tuple(admitted),
+            pending_remaining=tuple(pending_remaining),
+            upgrade_errors=tuple(upgrade_errors),
+            created_request_id=request_id,
+            target_digest_hex=m_hex,
+        )

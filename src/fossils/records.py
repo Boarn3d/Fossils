@@ -813,6 +813,22 @@ def _is_allowed_records_container_path(path: bytes) -> bool:
     return False
 
 
+def collect_tree_fingerprints(repo: Repo, tree_oid: str) -> tuple[str, ...]:
+    """Collect deduplicated Ed25519 fingerprints of all `author.pub` blobs under `tree_oid`."""
+    pub_oids = [
+        entry.oid
+        for entry in repo.ls_tree_recursive(tree_oid)
+        if entry.mode == "100644"
+        and entry.obj_type == "blob"
+        and entry.path.endswith(b"/author.pub")
+    ]
+    if not pub_oids:
+        return ()
+    cap = PROOF_MAX_SIZES["author.pub"]
+    blobs = repo.read_blobs_batch(pub_oids, max_sizes={oid: cap for oid in pub_oids})
+    return tuple(dict.fromkeys(public_key_fingerprint(blobs[oid]) for oid in pub_oids))
+
+
 @dataclass(frozen=True)
 class RecordsCommit:
     """Resolved, structurally validated, deeply immutable commit on `refs/fossils/records`."""
@@ -918,26 +934,9 @@ class RecordsCommit:
 
     def fingerprints(self) -> tuple[str, ...]:
         """Collect deduplicated author public key fingerprints present in this commit (batched)."""
-        proofs_tree = self.tree._proofs_tree_oid
-        if proofs_tree is None:
+        if self.tree._proofs_tree_oid is None:
             return ()
-        pub_oids = [
-            entry.oid
-            for entry in self.repo.ls_tree_recursive(proofs_tree)
-            if entry.mode == "100644"
-            and entry.obj_type == "blob"
-            and entry.path.endswith(b"/author.pub")
-        ]
-        if not pub_oids:
-            return ()
-        cap = PROOF_MAX_SIZES["author.pub"]
-        blobs = self.repo.read_blobs_batch(pub_oids, max_sizes={oid: cap for oid in pub_oids})
-        fps: list[str] = []
-        for oid in pub_oids:
-            fp = public_key_fingerprint(blobs[oid])
-            if fp not in fps:
-                fps.append(fp)
-        return tuple(fps)
+        return collect_tree_fingerprints(self.repo, self.tree._proofs_tree_oid)
 
     def merge_from(
         self,
@@ -1032,7 +1031,7 @@ def commit_admitted_proof(
     )
 
     old_oid = ensure_records_root(repo)
-    merged, changed = _merge_rmaps(load_records_map(repo, old_oid), extra)
+    merged, changed = _merge_rmaps(RecordsCommit.load(repo, old_oid).tree, extra)
     if not changed:
         return
 
@@ -1090,29 +1089,26 @@ def sync_pulled_records(
             except FossilsError as exc:
                 return "deferred", (), str(exc)
 
-    if local is None:
-        try:
+    try:
+        if local is None:
             remote.validate_proofs(
                 trusted_fps=trusted_fps,
                 ots_backend=ots_backend,
                 config=config,
             )
-        except ConflictError:
-            raise
-        except FossilsError as exc:
-            return "deferred", (), str(exc)
-        if before_apply is not None:
-            before_apply()
-        repo.update_refs_atomic([(RECORDS_REF, remote.oid, None)])
-        return "initialized", (), None
-
-    try:
-        merged_oid = local.merge_from(
-            remote,
-            trusted_fps=trusted_fps,
-            ots_backend=ots_backend,
-            config=config,
-        )
+            target_oid, status = remote.oid, "initialized"
+        else:
+            target_oid = local.merge_from(
+                remote,
+                trusted_fps=trusted_fps,
+                ots_backend=ots_backend,
+                config=config,
+            )
+            status = (
+                "ahead"
+                if target_oid == local.oid
+                else ("fast_forwarded" if target_oid == remote.oid else "merged")
+            )
     except ConflictError:
         raise
     except FossilsError as exc:
@@ -1120,7 +1116,6 @@ def sync_pulled_records(
 
     if before_apply is not None:
         before_apply()
-    if merged_oid == local.oid:
-        return "ahead", (), None
-    repo.update_refs_atomic([(RECORDS_REF, merged_oid, local.oid)])
-    return ("fast_forwarded" if merged_oid == remote.oid else "merged"), (), None
+    if status != "ahead":
+        repo.update_refs_atomic([(RECORDS_REF, target_oid, local.oid if local is not None else None)])
+    return status, (), None
