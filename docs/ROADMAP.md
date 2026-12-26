@@ -2,7 +2,7 @@
 
 This document outlines the completed milestones and remaining engineering priorities. It focuses on **what we are working on next and what we deliberately choose NOT to expand**, rather than speculative release dates.
 
-## Current Baseline (Post-`v0.5.0`)
+## Current Baseline (`v0.6.0`)
 
 - Complete core workflow: Git-native Bitcoin timestamping (`stamp`, `merkle-v1` / `fossils-v2` with built-in pure-Python OTS v1 client + `BitcoinVerifier` RPC/quorum backends), `age`-encrypted multi-device sync (`epush` / `epull`), append-only G-Set proof records (`refs/fossils/records`), zero-leakage proof publishing (`publish` with `.gitattributes` LF protection), full & selective standalone evidence export/verification (`export` / `verify`), offline bidirectional lookup (`search`), and disaster-recovery drills (`fsck`).
 - Zero third-party Python runtime dependencies, native Linux & Windows support (verified on Linux + sharded `windows-latest` CI), executable state-transition sync test matrix ([docs/SYNC_MATRIX.md](./SYNC_MATRIX.md)), dual-verifier conformance tests (`fossils verify` vs. standalone `VERIFY.md`), frozen cross-version golden vectors, and practical troubleshooting docs ([docs/FAQ.md](./FAQ.md)).

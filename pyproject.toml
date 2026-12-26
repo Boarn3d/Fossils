@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fossils"
-version = "0.5.0"
+version = "0.6.0"
 description = "A Git-native tool that timestamps private work on Bitcoin, syncs it with age encryption, and publishes verifiable proofs without exposing the work itself."
 readme = "README.md"
 license = "MIT"
