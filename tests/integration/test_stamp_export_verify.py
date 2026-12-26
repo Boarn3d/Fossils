@@ -1114,3 +1114,42 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
                 f"standalone VERIFY.md Section 2 unexpectedly ACCEPTED {label!r}: "
                 f"{fmt_proc.stdout!r} {fmt_proc.stderr!r}"
             )
+
+
+def test_export_preserves_lf_under_autocrlf_while_crlf_worktree_fails_verify(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """`fossils export` emits exact Git LF bytes even when `core.autocrlf=true` rewrites the worktree."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    (tmp_git_repo / "chapter.txt").write_bytes(b"line1\nline2\n")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "lf commit")
+    c1 = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=899000, confirmed=True)
+    stamp(repo, cfg, ots_backend=backend)
+    stamp(repo, cfg, update_only=True, ots_backend=backend)
+
+    # Enable `core.autocrlf=true` and re-checkout so the working tree holds CRLF bytes.
+    _git(tmp_git_repo, "config", "core.autocrlf", "true")
+    (tmp_git_repo / "chapter.txt").unlink()
+    _git(tmp_git_repo, "checkout", "--", "chapter.txt")
+    assert (tmp_git_repo / "chapter.txt").read_bytes() == b"line1\r\nline2\r\n"
+
+    # `fossils export` reads raw Git blobs directly and passes verification untouched.
+    out_dir = tmp_path / "exported"
+    export_proof(repo, cfg, version=c1[:8], dest=out_dir, ots_backend=backend)
+    assert (out_dir / "work" / "chapter.txt").read_bytes() == b"line1\nline2\n"
+    vr = verify_proof_dir(out_dir / "proof", work_dir=out_dir / "work", ots_backend=backend)
+    assert vr.work_verified is True
+
+    # Manually copying the CRLF working tree fails closed on exact-byte verification.
+    manual_copy = tmp_path / "manual_crlf_copy"
+    manual_copy.mkdir()
+    (manual_copy / "chapter.txt").write_bytes((tmp_git_repo / "chapter.txt").read_bytes())
+    with pytest.raises(VerificationError, match="digest mismatch"):
+        verify_proof_dir(out_dir / "proof", work_dir=manual_copy, ots_backend=backend)

@@ -88,6 +88,7 @@ def test_search_bidirectional_local_confirmed_pending_and_csv(
     assert main(["search", "v0.1.0", "--csv", str(csv_file)]) == 0
     capsys.readouterr()
     assert csv_file.read_text(encoding="utf-8") == format_search_csv(r_tag)
+    assert b"\r\n" not in csv_file.read_bytes()
 
     sym_csv = tmp_path / "link.csv"
     try:

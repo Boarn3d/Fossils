@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -396,6 +397,18 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
         "ssh://git@example.com:22/org/repo/"
     )
     assert _normalize_url_key(str(bare_git_repo)) == _normalize_url_key(bare_git_repo.as_uri())
+    assert _normalize_url_key(str(bare_git_repo)) == _normalize_url_key(bare_git_repo.as_posix())
+    if os.name == "nt":
+        assert _normalize_url_key(str(bare_git_repo)) == _normalize_url_key(
+            str(bare_git_repo).lower()
+        )
+        for alt_local in (
+            bare_git_repo.as_posix(),
+            str(bare_git_repo).lower(),
+            bare_git_repo.as_uri(),
+        ):
+            with pytest.raises(ConfigError, match="encrypted sync branch"):
+                _guard_publish_target(repo, cfg, alt_local, "main")
     assert not _normalize_url_key(r"C:\Users\alice\vault.git").startswith("net://")
     assert _normalize_url_key("g:org/repo.git") == _normalize_url_key("ssh://g/org/repo")
     with pytest.raises(ConfigError):
