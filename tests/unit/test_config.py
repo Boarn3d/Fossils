@@ -254,6 +254,97 @@ def test_config_edit_invalid_utf8_returns_config_error(
     assert cfg_path.read_bytes() == raw_bytes
 
 
+def test_config_display_covers_schema_and_redacts_urls(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fossils.config import _SCHEMA
+
+    monkeypatch.chdir(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
+    cfg_path = Config.path_for(repo)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        Config(
+            signing_key="/keys/fossils_ed25519",
+            trusted_fingerprints=("SHA256:aaa", "SHA256:bbb"),
+            remote="https://sync-user:sync-secret@vault.example/repo.git",
+            publish_remote="https://pub-user:pub-secret@public.example/proofs.git",
+            ots_verify_mode="bitcoin_rpc",
+            bitcoin_rpc_url="https://rpc-user:rpc-secret@node.example:8332",
+        ).to_toml(),
+        encoding="utf-8",
+    )
+
+    assert main(["config"]) == 0
+    out = capsys.readouterr().out
+
+    # Every section and key in _SCHEMA is rendered in order with uniform key alignment.
+    lines = out.splitlines()
+    assert lines[0].startswith("Config: ")
+    rendered_sections: list[str] = []
+    rendered_keys: list[tuple[str, str]] = []
+    current_section = ""
+    eq_positions: set[int] = set()
+    for line in lines[1:]:
+        if line.startswith("[") and line.endswith("]"):
+            current_section = line[1:-1]
+            rendered_sections.append(current_section)
+        else:
+            eq_positions.add(line.index("="))
+            key = line.split("=", 1)[0].strip()
+            rendered_keys.append((current_section, key))
+
+    assert rendered_sections == list(_SCHEMA)
+    assert rendered_keys == [
+        (section, key) for section, fields in _SCHEMA.items() for _, key, _ in fields
+    ]
+    assert len(eq_positions) == 1
+
+    # Values and URL redaction are formatted as expected.
+    assert "trusted_fingerprints = SHA256:aaa, SHA256:bbb" in out
+    assert "age_identities       = (none)" in out
+    assert "work_branch          = (not set)" in out
+    assert "sync-secret" not in out
+    assert "pub-secret" not in out
+    assert "rpc-secret" not in out
+    assert "https://***@vault.example/repo.git" in out
+    assert "https://***@public.example/proofs.git" in out
+    assert "https://***@node.example:8332" in out
+
+
+def test_config_edit_rejects_directory_without_launching_editor(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sys
+
+    monkeypatch.chdir(tmp_git_repo)
+    marker = tmp_git_repo.parent / "editor_ran.txt"
+    spy_editor = tmp_git_repo.parent / "spy_editor.py"
+    spy_editor.write_text(
+        f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VISUAL", f'"{sys.executable}" "{spy_editor}"')
+
+    repo = Repo.open(tmp_git_repo)
+    cfg_path = Config.path_for(repo)
+    cfg_path.mkdir(parents=True)
+    sentinel = cfg_path / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    assert main(["config", "edit"]) == 2
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "directory" in err
+    assert not marker.exists()
+    assert cfg_path.is_dir()
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
 def test_split_editor_command_preserves_windows_backslashes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
