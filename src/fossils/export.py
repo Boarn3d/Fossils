@@ -7,7 +7,7 @@ import hashlib
 import os
 import tempfile
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from fossils.config import Config
@@ -18,6 +18,7 @@ from fossils.merkle import (
     INCLUSION_FILENAME,
     INCLUSION_MAX_BYTES,
     InclusionProof,
+    MerkleTree,
     build_inclusion_proof,
     build_merkle_tree,
     digest_hex,
@@ -161,6 +162,16 @@ class _ExportStage:
         self._committed = True
 
 
+def _optional_inclusion(
+    tree: MerkleTree,
+    only: Sequence[str],
+) -> tuple[list[int] | None, bytes | None]:
+    if not only:
+        return None, None
+    indices = select_snapshot_indices([leaf.path for leaf in tree.leaves], only)
+    return indices, encode_inclusion_json(build_inclusion_proof(tree, indices))
+
+
 def export_proof(
     repo: Repo,
     config: Config,
@@ -202,11 +213,8 @@ def export_proof(
         signer_fp=signer_fp,
     )
 
-    inclusion_bytes: bytes | None = None
-    total_files = len(snap_entries)
-    if only:
-        indices = select_snapshot_indices([leaf.path for leaf in tree.leaves], only)
-        inclusion_bytes = encode_inclusion_json(build_inclusion_proof(tree, indices))
+    indices, inclusion_bytes = _optional_inclusion(tree, only)
+    if indices is not None:
         selected_paths = {tree.leaves[idx].path for idx in indices}
         export_entries = [entry for entry in snap_entries if entry.path in selected_paths]
     else:
@@ -224,7 +232,7 @@ def export_proof(
         proof_id=selected_pid,
         block_height=selected_height,
         file_count=len(export_entries),
-        total_files=total_files,
+        total_files=len(snap_entries),
         selective=bool(only),
     )
 
@@ -265,7 +273,6 @@ def export_proof_from_dir(
         ots_backend=backend,
         strict_ots=False,
     )
-    block_height = ots_res.block_height
 
     scanned = scan_directory_files(work_dir)
     tree = build_merkle_tree(
@@ -277,12 +284,11 @@ def export_proof_from_dir(
             f"got {DIGEST_SCHEME}/{digest_hex(tree.root)}"
         )
 
-    total_files = len(tree.leaves)
-    inclusion_bytes: bytes | None = None
-    if only:
-        indices = select_snapshot_indices([leaf.path for leaf in tree.leaves], only)
-        inclusion_bytes = encode_inclusion_json(build_inclusion_proof(tree, indices))
-        export_items = [(scanned[idx][0], scanned[idx][1], tree.leaves[idx].file_sha256) for idx in indices]
+    indices, inclusion_bytes = _optional_inclusion(tree, only)
+    if indices is not None:
+        export_items = [
+            (scanned[idx][0], scanned[idx][1], tree.leaves[idx].file_sha256) for idx in indices
+        ]
     else:
         export_items = [
             (rel_bytes, src_path, leaf.file_sha256)
@@ -303,9 +309,9 @@ def export_proof_from_dir(
         dest=dest,
         digest_hex=m_hex,
         proof_id=proof_id,
-        block_height=block_height,
+        block_height=ots_res.block_height,
         file_count=len(export_items),
-        total_files=total_files,
+        total_files=len(tree.leaves),
         selective=bool(only),
     )
 
@@ -334,19 +340,18 @@ def verify_proof_dir(
         ots_backend=backend,
         strict_ots=True,
     )
-    block_height = ots_res.block_height
     inclusion = _read_optional_inclusion(proof_dir, materials.digest_merkle_v1)
-
+    base = VerifyResult(
+        digest_hex=m_hex,
+        proof_id=proof_id,
+        author_fingerprint=public_key_fingerprint(materials.author_pub),
+        block_height=ots_res.block_height,
+        work_verified=False,
+        block_time=ots_res.block_time,
+        verified_by=ots_res.verified_by,
+    )
     if work_dir is None:
-        return VerifyResult(
-            digest_hex=m_hex,
-            proof_id=proof_id,
-            author_fingerprint=public_key_fingerprint(materials.author_pub),
-            block_height=block_height,
-            work_verified=False,
-            block_time=ots_res.block_time,
-            verified_by=ots_res.verified_by,
-        )
+        return base
 
     if inclusion is None:
         tree = merkle_from_directory(work_dir)
@@ -355,87 +360,54 @@ def verify_proof_dir(
                 f"work directory digest mismatch: expected {DIGEST_SCHEME}/{m_hex}, "
                 f"got {DIGEST_SCHEME}/{digest_hex(tree.root)}"
             )
-        return VerifyResult(
-            digest_hex=m_hex,
-            proof_id=proof_id,
-            author_fingerprint=public_key_fingerprint(materials.author_pub),
-            block_height=block_height,
+        return replace(
+            base,
             work_verified=True,
             work_mode="full",
             verified_files=len(tree.leaves),
             total_files=len(tree.leaves),
-            block_time=ots_res.block_time,
-            verified_by=ots_res.verified_by,
         )
 
-    expected_root = bytes.fromhex(m_hex)
     if work_dir.is_symlink():
         raise VerificationError(f"symlink not allowed: {work_dir}")
 
+    matched_path: str | None = None
     if work_dir.is_dir():
-        disk_files = scan_directory_files(work_dir)
-        disk_map = dict(disk_files)
+        disk_map = dict(scan_directory_files(work_dir))
         expected_paths = {entry.path for entry in inclusion.files}
-        missing = sorted(expected_paths - set(disk_map))
-        if missing:
+        if missing := sorted(expected_paths - set(disk_map)):
             names = ", ".join(p.decode("utf-8", errors="replace") for p in missing)
             raise VerificationError(f"missing disclosed file(s) in work directory: {names}")
-        extra = sorted(set(disk_map) - expected_paths)
-        if extra:
+        if extra := sorted(set(disk_map) - expected_paths):
             names = ", ".join(p.decode("utf-8", errors="replace") for p in extra)
             raise VerificationError(f"unexpected unverified file(s) in work directory: {names}")
-
-        for entry in inclusion.files:
-            file_sha = hash_regular_file(disk_map[entry.path], entry.path)
-            verify_inclusion_proof(
-                entry.path,
-                file_sha,
-                index=entry.index,
-                tree_size=inclusion.tree_size,
-                audit_path=entry.audit_path,
-                expected_root=expected_root,
-            )
-        return VerifyResult(
-            digest_hex=m_hex,
-            proof_id=proof_id,
-            author_fingerprint=public_key_fingerprint(materials.author_pub),
-            block_height=block_height,
-            work_verified=True,
-            work_mode="selective",
-            verified_files=len(inclusion.files),
-            total_files=inclusion.tree_size,
-            block_time=ots_res.block_time,
-            verified_by=ots_res.verified_by,
-        )
-
-    if work_dir.is_file():
+        targets = [(disk_map[entry.path], entry) for entry in inclusion.files]
+    elif work_dir.is_file():
         if len(inclusion.files) != 1:
             raise VerificationError(
                 f"inclusion proof covers {len(inclusion.files)} files; "
                 "pass a directory containing all disclosed files"
             )
-        entry = inclusion.files[0]
-        file_sha = hash_regular_file(work_dir, entry.path)
+        targets = [(work_dir, inclusion.files[0])]
+        matched_path = inclusion.files[0].path.decode("utf-8")
+    else:
+        raise VerificationError(f"expected directory or regular file: {work_dir}")
+
+    expected_root = bytes.fromhex(m_hex)
+    for file_path, entry in targets:
         verify_inclusion_proof(
             entry.path,
-            file_sha,
+            hash_regular_file(file_path, entry.path),
             index=entry.index,
             tree_size=inclusion.tree_size,
             audit_path=entry.audit_path,
             expected_root=expected_root,
         )
-        return VerifyResult(
-            digest_hex=m_hex,
-            proof_id=proof_id,
-            author_fingerprint=public_key_fingerprint(materials.author_pub),
-            block_height=block_height,
-            work_verified=True,
-            work_mode="selective",
-            verified_files=1,
-            total_files=inclusion.tree_size,
-            matched_path=entry.path.decode("utf-8"),
-            block_time=ots_res.block_time,
-            verified_by=ots_res.verified_by,
-        )
-
-    raise VerificationError(f"expected directory or regular file: {work_dir}")
+    return replace(
+        base,
+        work_verified=True,
+        work_mode="selective",
+        verified_files=len(targets),
+        total_files=inclusion.tree_size,
+        matched_path=matched_path,
+    )

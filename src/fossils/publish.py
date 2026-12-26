@@ -321,6 +321,15 @@ def _build_public_root_tree(
     )
 
 
+def _fetch_public_head(pub_repo: Repo, target_url: str, branch: str) -> str:
+    fetched_ref = f"refs/remotes/pub/{branch}"
+    pub_repo.fetch_ref(target_url, f"refs/heads/{branch}:{fetched_ref}", depth=1)
+    fetched_head = pub_repo.resolve_ref(fetched_ref)
+    if fetched_head is None:
+        raise ConflictError(f"remote public branch {branch!r} vanished during fetch")
+    return fetched_head
+
+
 def publish_proofs(
     repo: WorkRepo,
     config: Config,
@@ -354,16 +363,11 @@ def publish_proofs(
     remote_fmt = detect_remote_object_format(target_url, remote_head)
 
     with Repo.temporary(object_format=remote_fmt) as pub_repo:
-        remote_tip: _PublicTip | None = None
-        if remote_head is not None:
-            fetched_ref = f"refs/remotes/pub/{target_branch}"
-            pub_repo.fetch_ref(target_url, f"refs/heads/{target_branch}:{fetched_ref}", depth=1)
-            fetched_head = pub_repo.resolve_ref(fetched_ref)
-            if fetched_head is None:
-                raise ConflictError(
-                    f"remote public branch {target_branch!r} vanished during fetch"
-                )
-            remote_tip = _PublicTip.load(pub_repo, fetched_head)
+        remote_tip = (
+            _PublicTip.load(pub_repo, _fetch_public_head(pub_repo, target_url, target_branch))
+            if remote_head is not None
+            else None
+        )
 
         remote_proofs = remote_tip.proofs if remote_tip is not None else {}
         remote_tree_oids = remote_tip.tree_oids if remote_tip is not None else {}
@@ -449,11 +453,7 @@ def audit_public_branch(
     backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
 
     with Repo.temporary(object_format=remote_fmt) as pub_repo:
-        fetched_ref = f"refs/remotes/pub/{target_branch}"
-        pub_repo.fetch_ref(target_url, f"refs/heads/{target_branch}:{fetched_ref}", depth=1)
-        fetched_head = pub_repo.resolve_ref(fetched_ref)
-        if fetched_head is None:
-            raise ConflictError(f"remote public branch {target_branch!r} vanished during fetch")
+        fetched_head = _fetch_public_head(pub_repo, target_url, target_branch)
         pub_repo.fsck_full()
         tip = _PublicTip.load(pub_repo, fetched_head)
         if tip.gitattributes_oid is not None:
