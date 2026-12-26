@@ -104,11 +104,46 @@ class RemoteReplaySummary:
 
 
 @dataclass(frozen=True)
-class _OuterLayout:
-    """Validated outer encrypted tree (`base.age` + consecutive `delta/000001.age`..)."""
+class _OuterCommit:
+    """Deeply immutable, validated outer encrypted commit (`base.age` + ordered `delta/`)."""
 
+    commit_oid: str
     base: TreeEntry
     deltas: tuple[TreeEntry, ...]
+
+    @classmethod
+    def load(cls, outer_repo: Repo, commit_oid: str) -> _OuterCommit:
+        """Validate outer encrypted tree layout once and return its frozen commit snapshot."""
+        root = {e.path: e for e in outer_repo.ls_tree(commit_oid)}
+        if set(root) - {b"base.age", b"delta"} or b"base.age" not in root:
+            raise VerificationError(f"invalid outer encrypted branch layout: {sorted(root)!r}")
+
+        base = root[b"base.age"]
+        if not _is_valid_pkg_entry(base):
+            raise VerificationError(f"invalid base.age entry ({base.mode} {base.obj_type})")
+
+        deltas: list[TreeEntry] = []
+        if b"delta" in root:
+            delta_dir = root[b"delta"]
+            if delta_dir.mode != "040000" or delta_dir.obj_type != "tree":
+                raise VerificationError("outer branch delta entry must be a directory")
+            indexed: list[tuple[int, TreeEntry]] = []
+            for entry in outer_repo.ls_tree(delta_dir.oid):
+                if not _is_valid_pkg_entry(entry):
+                    raise VerificationError(
+                        f"invalid entry ({entry.mode} {entry.obj_type}) in outer delta/: {entry.path!r}"
+                    )
+                name = entry.path.decode("utf-8", errors="replace")
+                match = _DELTA_NAME_RE.fullmatch(name)
+                if match is None:
+                    raise VerificationError(f"unexpected file in outer delta/: {name!r}")
+                indexed.append((int(match.group(1)), entry))
+            indexed.sort(key=lambda item: item[0])
+            if [num for num, _ in indexed] != list(range(1, len(indexed) + 1)):
+                raise VerificationError("outer delta/ packages must be numbered consecutively from 1")
+            deltas = [entry for _, entry in indexed]
+
+        return cls(commit_oid=commit_oid, base=base, deltas=tuple(deltas))
 
 
 @dataclass(frozen=True)
@@ -155,7 +190,7 @@ class _SyncSession:
         self.config = config
         self.work_branch = work_branch
         self.remote_branch = remote_branch
-        self.identity_paths = list(identity_paths)
+        self.identity_paths = tuple(identity_paths)
         self.cache_path = repo.common_dir / "fossils" / "outer_cache.git"
         self._outer: Repo | None = None
         self._touched_tmp_refs = False
@@ -345,40 +380,6 @@ def _is_valid_pkg_entry(entry: TreeEntry) -> bool:
     )
 
 
-def _parse_outer_layout(outer_repo: Repo, treeish: str) -> _OuterLayout:
-    """Validate outer encrypted tree layout once and return `base.age` + ordered `delta/`."""
-    root = {e.path: e for e in outer_repo.ls_tree(treeish)}
-    if set(root) - {b"base.age", b"delta"} or b"base.age" not in root:
-        raise VerificationError(f"invalid outer encrypted branch layout: {sorted(root)!r}")
-
-    base = root[b"base.age"]
-    if not _is_valid_pkg_entry(base):
-        raise VerificationError(f"invalid base.age entry ({base.mode} {base.obj_type})")
-
-    deltas: list[TreeEntry] = []
-    if b"delta" in root:
-        delta_dir = root[b"delta"]
-        if delta_dir.mode != "040000" or delta_dir.obj_type != "tree":
-            raise VerificationError("outer branch delta entry must be a directory")
-        indexed: list[tuple[int, TreeEntry]] = []
-        for entry in outer_repo.ls_tree(delta_dir.oid):
-            if not _is_valid_pkg_entry(entry):
-                raise VerificationError(
-                    f"invalid entry ({entry.mode} {entry.obj_type}) in outer delta/: {entry.path!r}"
-                )
-            name = entry.path.decode("utf-8", errors="replace")
-            match = _DELTA_NAME_RE.fullmatch(name)
-            if match is None:
-                raise VerificationError(f"unexpected file in outer delta/: {name!r}")
-            indexed.append((int(match.group(1)), entry))
-        indexed.sort(key=lambda item: item[0])
-        if [num for num, _ in indexed] != list(range(1, len(indexed) + 1)):
-            raise VerificationError("outer delta/ packages must be numbered consecutively from 1")
-        deltas = [entry for _, entry in indexed]
-
-    return _OuterLayout(base=base, deltas=tuple(deltas))
-
-
 def _entry_blob_oids(outer_repo: Repo, entry: TreeEntry, label: str) -> list[str]:
     """Return ordered ciphertext blob OIDs for a single-blob or `.part`-tree outer entry."""
     if entry.obj_type == "blob" and entry.mode in _VALID_BLOB_MODES:
@@ -422,7 +423,7 @@ def _create_verified_encrypted_bundle(
     pkg_name: str,
     *,
     recipients: tuple[str, ...],
-    identities: list[str],
+    identities: Sequence[str],
     chunk_size_bytes: int,
     age_bin: str,
     verify_standalone: bool = False,
@@ -676,8 +677,7 @@ def _epush_delta(
     *,
     local_work: str,
     remote_url: str,
-    outer_head: str,
-    prev_layout: _OuterLayout,
+    prev_outer: _OuterCommit,
     synced_work_branch: str | None,
     targets_digest: str,
     eff_chunk_bytes: int,
@@ -702,7 +702,7 @@ def _epush_delta(
             "from scratch"
         )
     baseline_base_oid, baseline_digest = recipient_baseline
-    if baseline_base_oid != prev_layout.base.oid:
+    if baseline_base_oid != prev_outer.base.oid:
         raise ConflictError(
             "local age encryption recipient baseline does not match current remote "
             "base.age; run epush --full so every current device can decrypt the full "
@@ -756,7 +756,7 @@ def _epush_delta(
         )
 
     work_ref = f"refs/heads/{session.work_branch}"
-    pkg_name = f"{len(prev_layout.deltas) + 1:06d}.age"
+    pkg_name = f"{len(prev_outer.deltas) + 1:06d}.age"
     pkg_display = f"delta/{pkg_name}"
     stage_parent = repo.common_dir / "fossils"
     stage_parent.mkdir(parents=True, exist_ok=True)
@@ -790,15 +790,15 @@ def _epush_delta(
         )
         new_entry = _store_encrypted_entry(outer_repo, pkg_path)
 
-    new_delta_tree = outer_repo.mktree([*prev_layout.deltas, new_entry])
+    new_delta_tree = outer_repo.mktree([*prev_outer.deltas, new_entry])
     new_outer_tree = outer_repo.mktree(
-        [prev_layout.base, TreeEntry("040000", "tree", new_delta_tree, b"delta")]
+        [prev_outer.base, TreeEntry("040000", "tree", new_delta_tree, b"delta")]
     )
     new_outer_oid = _push_outer_commit(
         outer_repo,
         remote_url=remote_url,
         remote_branch=session.remote_branch,
-        outer_head=outer_head,
+        outer_head=prev_outer.commit_oid,
         new_outer_tree=new_outer_tree,
         commit_message=f"fossils: sync (delta) {pkg_display}",
     )
@@ -806,7 +806,7 @@ def _epush_delta(
     session.advance_tracking(
         outer_repo,
         new_outer_oid=new_outer_oid,
-        new_base_oid=prev_layout.base.oid,
+        new_base_oid=prev_outer.base.oid,
         local_work=local_work,
         new_remote_records=new_remote_records,
         targets_digest=targets_digest,
@@ -915,7 +915,7 @@ def _epush_locked(
             "run epull first"
         )
     outer_repo = session.fetch_outer_head(remote_url, outer_head)
-    prev_layout = _parse_outer_layout(outer_repo, outer_head)
+    prev_outer = _OuterCommit.load(outer_repo, outer_head)
 
     if full:
         local_records = repo.resolve_ref(RECORDS_REF)
@@ -935,7 +935,7 @@ def _epush_locked(
             local_work=local_work,
             local_records=local_records,
             remote_url=remote_url,
-            outer_head=outer_head,
+            outer_head=prev_outer.commit_oid,
             targets_digest=targets_digest,
             eff_chunk_bytes=eff_chunk_bytes,
         )
@@ -945,8 +945,7 @@ def _epush_locked(
         outer_repo,
         local_work=local_work,
         remote_url=remote_url,
-        outer_head=outer_head,
-        prev_layout=prev_layout,
+        prev_outer=prev_outer,
         synced_work_branch=synced_work_branch,
         targets_digest=targets_digest,
         eff_chunk_bytes=eff_chunk_bytes,
@@ -996,7 +995,7 @@ def _update_pulled_work(
 
 def _select_replay_entries(
     outer_repo: Repo,
-    new_layout: _OuterLayout,
+    new_outer: _OuterCommit,
     *,
     synced_oid: str | None,
     synced_work_branch: str | None,
@@ -1013,21 +1012,21 @@ def _select_replay_entries(
         and outer_repo.resolve_commit(synced_oid) is not None
     ):
         with contextlib.suppress(FossilsError):
-            old_layout = _parse_outer_layout(outer_repo, synced_oid)
-            n_old = len(old_layout.deltas)
+            old_outer = _OuterCommit.load(outer_repo, synced_oid)
+            n_old = len(old_outer.deltas)
             if (
-                old_layout.base == new_layout.base
-                and n_old <= len(new_layout.deltas)
-                and new_layout.deltas[:n_old] == old_layout.deltas
+                old_outer.base == new_outer.base
+                and n_old <= len(new_outer.deltas)
+                and new_outer.deltas[:n_old] == old_outer.deltas
             ):
                 tail = [
-                    (f"delta/{e.path.decode('ascii')}", e) for e in new_layout.deltas[n_old:]
+                    (f"delta/{e.path.decode('ascii')}", e) for e in new_outer.deltas[n_old:]
                 ]
                 return tail, cur_remote_work, cur_remote_records
 
     full_entries = [
-        ("base.age", new_layout.base),
-        *((f"delta/{e.path.decode('ascii')}", e) for e in new_layout.deltas),
+        ("base.age", new_outer.base),
+        *((f"delta/{e.path.decode('ascii')}", e) for e in new_outer.deltas),
     ]
     return full_entries, None, None
 
@@ -1164,10 +1163,10 @@ def _epull_locked(
         skipped_download = True
     else:
         outer_repo = session.fetch_outer_head(remote_url, outer_head)
-        new_layout = _parse_outer_layout(outer_repo, outer_head)
+        new_outer = _OuterCommit.load(outer_repo, outer_head)
         replay_entries, tmp_work, tmp_records = _select_replay_entries(
             outer_repo,
-            new_layout,
+            new_outer,
             synced_oid=synced_oid,
             synced_work_branch=synced_work_branch,
             work_branch=work_branch,
@@ -1211,17 +1210,17 @@ def _epull_locked(
             )
             is_new_remote_base = (
                 existing_baseline is not None
-                and existing_baseline[0] != new_layout.base.oid
+                and existing_baseline[0] != new_outer.base.oid
             )
             if is_fresh_sync or is_new_remote_base:
                 assert sealed_targets_digest is not None
                 rec_baseline_blob = _write_recipient_baseline_blob(
-                    repo, new_layout.base.oid, sealed_targets_digest
+                    repo, new_outer.base.oid, sealed_targets_digest
                 )
                 atomic_updates.append(
                     (REMOTE_RECIPIENTS_REF, rec_baseline_blob, cur_remote_recipients)
                 )
-                effective_baseline = (new_layout.base.oid, sealed_targets_digest)
+                effective_baseline = (new_outer.base.oid, sealed_targets_digest)
             atomic_updates.extend(session.tmp_ref_deletes())
             repo.update_refs_atomic(atomic_updates)
 
@@ -1416,12 +1415,12 @@ def open_replayed_remote(
             raise VerificationError(
                 "invalid outer encrypted branch layout: remote commit has empty or unreadable tree"
             )
-        layout = _parse_outer_layout(outer_repo, outer_head)
+        outer_commit = _OuterCommit.load(outer_repo, outer_head)
 
         base_bundle = tmp_root / "pkg-0.bundle"
         decrypt_git_blobs_to_file(
             outer_repo,
-            _entry_blob_oids(outer_repo, layout.base, "base.age"),
+            _entry_blob_oids(outer_repo, outer_commit.base, "base.age"),
             base_bundle,
             identities=identity_paths,
             age_bin=config.age_bin,
@@ -1431,7 +1430,7 @@ def open_replayed_remote(
         with Repo.temporary(object_format=inner_fmt) as restored_repo:
             replay_entries: list[tuple[str, TreeEntry | Path]] = [
                 ("base.age", base_bundle),
-                *((f"delta/{e.path.decode('ascii')}", e) for e in layout.deltas),
+                *((f"delta/{e.path.decode('ascii')}", e) for e in outer_commit.deltas),
             ]
             drill_work_ref = "refs/fossils/drill/work"
             drill_records_ref = "refs/fossils/drill/records"
@@ -1459,8 +1458,8 @@ def open_replayed_remote(
                 RemoteReplaySummary(
                     remote_url=redact_url(remote_url),
                     remote_branch=remote_branch,
-                    outer_commit=outer_head,
-                    delta_count=len(layout.deltas),
+                    outer_commit=outer_commit.commit_oid,
+                    delta_count=len(outer_commit.deltas),
                     inner_object_format=inner_fmt,
                     work_oid=work_oid,
                     records_oid=records_oid,

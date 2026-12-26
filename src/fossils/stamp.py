@@ -148,9 +148,13 @@ def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
 
 def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:
     """Read-only integrity check of local `.git/fossils/pending/` items."""
+    pending_dirs = _iter_pending_dirs(repo)
+    if not pending_dirs:
+        return 0, ()
+    pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
     healthy = 0
     errors: list[tuple[str, str]] = []
-    for req_dir in _iter_pending_dirs(repo):
+    for req_dir in pending_dirs:
         req_id = req_dir.name
         try:
             meta, materials = _read_pending_dir(req_dir)
@@ -166,7 +170,7 @@ def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:
             validate_ots_receipt_prefix(materials.signed_bytes, materials.signed_ots)
             pending_ref = f"{PENDING_REF_PREFIX}{req_id}"
             if (
-                repo.resolve_commit(pending_ref) is None
+                pending_ref not in pending_refs
                 and repo.resolve_commit(meta.get("commit_oid", "")) is None
             ):
                 raise VerificationError("anchored commit missing")
