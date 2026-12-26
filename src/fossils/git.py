@@ -511,23 +511,31 @@ class Repo:
         rebuild: bool = False,
     ) -> Repo:
         """Open a valid bare repo at `path`, or initialize/rebuild an isolated one."""
-        if not rebuild and (path / "HEAD").is_file():
+        if not rebuild and (path.exists() or path.is_symlink()):
+            if not (path / "HEAD").is_file():
+                raise ConfigError(f"existing path is not a valid bare Git repository: {path}")
             probe = _run_git(
                 ["rev-parse", "--is-bare-repository", "--show-object-format"],
                 cwd=path,
                 check=False,
             )
             lines = probe.stdout.splitlines()
-            if probe.returncode == 0 and len(lines) == 2 and lines[0].strip() == b"true":
-                actual_fmt = lines[1].decode("ascii", errors="replace").strip()
-                if object_format is None or actual_fmt == object_format:
-                    return cls(
-                        toplevel=path,
-                        common_dir=path,
-                        _object_format=actual_fmt or None,
-                    )
+            if probe.returncode != 0 or len(lines) != 2 or lines[0].strip() != b"true":
+                raise ConfigError(f"existing path is not a valid bare Git repository: {path}")
+            actual_fmt = lines[1].decode("ascii", errors="replace").strip()
+            if object_format is not None and actual_fmt != object_format:
+                raise ConfigError(
+                    f"bare Git repository object format mismatch at {path}: "
+                    f"expected {object_format}, found {actual_fmt}"
+                )
+            return cls(
+                toplevel=path,
+                common_dir=path,
+                _object_format=actual_fmt or None,
+            )
 
-        rmtree_force(path, ignore_errors=True)
+        if rebuild:
+            rmtree_force(path, ignore_errors=True)
         path.mkdir(parents=True, exist_ok=True)
         cmd = ["init", "--template=", "--bare"]
         if object_format is not None:

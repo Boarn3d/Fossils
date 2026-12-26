@@ -791,3 +791,37 @@ def test_list_refs_and_repo_identity_invariants(tmp_git_repo: Path, tmp_path: Pa
     reopened = Repo.open_bare(tmp_path / "b256.git", object_format="sha256")
     assert reopened.object_format() == "sha256"
     assert reopened == bare256
+
+
+def test_open_bare_is_non_destructive_by_default(tmp_path: Path) -> None:
+    """Repo.open_bare(rebuild=False) raises ConfigError and preserves files on mismatch/corruption."""
+    bare_dir = tmp_path / "b256.git"
+    Repo.open_bare(bare_dir, object_format="sha256")
+    sentinel = bare_dir / "sentinel.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    # Object-format mismatch must fail closed without deleting existing files.
+    with pytest.raises(ConfigError, match="object format mismatch"):
+        Repo.open_bare(bare_dir, object_format="sha1")
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+    # Corrupt Git config must also fail closed without deleting existing files.
+    (bare_dir / "config").write_text("<<<corrupted", encoding="utf-8")
+    with pytest.raises(ConfigError, match="not a valid bare Git repository"):
+        Repo.open_bare(bare_dir)
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+    # Existing non-empty directory without HEAD must not be wiped.
+    partial_dir = tmp_path / "partial.git"
+    partial_dir.mkdir()
+    partial_file = partial_dir / "keep.txt"
+    partial_file.write_text("keep", encoding="utf-8")
+    with pytest.raises(ConfigError, match="not a valid bare Git repository"):
+        Repo.open_bare(partial_dir)
+    assert partial_file.read_text(encoding="utf-8") == "keep"
+
+    # Explicit rebuild=True replaces the directory cleanly with the requested format.
+    rebuilt = Repo.open_bare(bare_dir, object_format="sha1", rebuild=True)
+    assert rebuilt.object_format() == "sha1"
+    assert not sentinel.exists()
+

@@ -283,8 +283,11 @@ class _SyncSession:
         """Read `(synced_head, synced_work_branch)` from `outer_cache.git` in one ref listing."""
         if not (self.cache_path / "HEAD").is_file():
             return None, None
-        outer = self.outer_repo(object_format=object_format)
-        synced_refs = outer.list_refs("refs/fossils/synced/")
+        try:
+            outer = self.outer_repo(object_format=object_format)
+            synced_refs = outer.list_refs("refs/fossils/synced/")
+        except FossilsError:
+            return None, None
         synced_head = synced_refs.get(SYNCED_HEAD_REF)
         wb_oid = synced_refs.get(SYNCED_WORK_BRANCH_REF)
         synced_work_branch: str | None = None
@@ -296,20 +299,43 @@ class _SyncSession:
                 synced_work_branch = None
         return synced_head, synced_work_branch
 
+    def swap_outer_cache(self, staged_path: Path, tmp_root: Path) -> None:
+        """Atomically swap a verified staged bare cache into `self.cache_path`."""
+        backup_path = tmp_root / "prev_cache.git"
+        moved_old = False
+        if self.cache_path.exists() or self.cache_path.is_symlink():
+            self.cache_path.replace(backup_path)
+            moved_old = True
+        try:
+            staged_path.replace(self.cache_path)
+        except BaseException:
+            if (
+                moved_old
+                and (backup_path.exists() or backup_path.is_symlink())
+                and not (self.cache_path.exists() or self.cache_path.is_symlink())
+            ):
+                backup_path.replace(self.cache_path)
+            raise
+        self._outer = None
+
     def fetch_outer_head(self, remote_url: str, outer_head: str) -> Repo:
         """Fetch outer tip into bare cache repo, self-healing non-destructively on failure."""
         fmt = _oid_object_format(outer_head)
-        outer = self.outer_repo(object_format=fmt)
-        if _has_readable_outer_head(outer, outer_head):
-            return outer
-
-        outer_ref = f"refs/fossils/outer/{self.remote_branch}"
-        refspec = f"+refs/heads/{self.remote_branch}:{outer_ref}"
-        if outer.fetch_ref(remote_url, refspec, depth=1, check=False):
-            if outer.resolve_ref(outer_ref) != outer_head:
-                raise ConflictError("remote encrypted branch moved during fetch; retry sync")
+        outer: Repo | None = None
+        if (self.cache_path / "HEAD").is_file():
+            with contextlib.suppress(FossilsError):
+                outer = self.outer_repo(object_format=fmt)
+        if outer is not None:
             if _has_readable_outer_head(outer, outer_head):
                 return outer
+
+            outer_ref = f"refs/fossils/outer/{self.remote_branch}"
+            refspec = f"+refs/heads/{self.remote_branch}:{outer_ref}"
+            if outer.fetch_ref(remote_url, refspec, depth=1, check=False):
+                if outer.resolve_ref(outer_ref) != outer_head:
+                    raise ConflictError("remote encrypted branch moved during fetch; retry sync")
+                if _has_readable_outer_head(outer, outer_head):
+                    return outer
 
         with self.temp_stage(".tmp-cache-") as tmp_root:
             staged_path = tmp_root / "outer_cache.git"
@@ -320,18 +346,7 @@ class _SyncSession:
                 rebuild=True,
             )
             _fetch_checked_outer_head(staged, remote_url, self.remote_branch, outer_head)
-            backup_path = tmp_root / "prev_cache.git"
-            moved_old = False
-            if self.cache_path.exists():
-                self.cache_path.replace(backup_path)
-                moved_old = True
-            try:
-                staged_path.replace(self.cache_path)
-            except BaseException:
-                if moved_old and backup_path.exists() and not self.cache_path.exists():
-                    backup_path.replace(self.cache_path)
-                raise
-        self._outer = None
+            self.swap_outer_cache(staged_path, tmp_root)
         return self.outer_repo(object_format=fmt)
 
     @contextlib.contextmanager
@@ -889,12 +904,35 @@ def epush(
         if outer_head is None:
             if delta:
                 raise ConfigError("cannot run --delta on an empty remote branch; run epush --full")
-            outer_repo = session.outer_repo(object_format=remote_fmt)
+            local_records = repo.resolve_ref(RECORDS_REF)
+            try:
+                outer_repo = session.outer_repo(object_format=remote_fmt)
+            except ConfigError:
+                with session.temp_stage(".tmp-cache-") as tmp_root:
+                    staged_path = tmp_root / "outer_cache.git"
+                    staged_outer = Repo.open_bare(
+                        staged_path,
+                        object_format=remote_fmt,
+                        git_config=_OUTER_CACHE_CONFIG,
+                        rebuild=True,
+                    )
+                    result = _epush_full(
+                        session,
+                        staged_outer,
+                        local_work=local_work,
+                        local_records=local_records,
+                        remote_url=remote_url,
+                        outer_head=None,
+                        targets_digest=targets_digest,
+                        eff_chunk_bytes=eff_chunk_bytes,
+                    )
+                    session.swap_outer_cache(staged_path, tmp_root)
+                    return result
             return _epush_full(
                 session,
                 outer_repo,
                 local_work=local_work,
-                local_records=repo.resolve_ref(RECORDS_REF),
+                local_records=local_records,
                 remote_url=remote_url,
                 outer_head=None,
                 targets_digest=targets_digest,
