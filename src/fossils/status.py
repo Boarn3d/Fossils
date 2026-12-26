@@ -12,14 +12,18 @@ from fossils.config import Config
 from fossils.git import CommitSummary, ConfigError, FossilsError, Repo, redact_url
 from fossils.merkle import DIGEST_SCHEME
 from fossils.ots import describe_ots_verification
-from fossils.records import RECORDS_REF, align_digests_to_commits, load_snapshot_tree_oids
+from fossils.records import (
+    RECORDS_REF,
+    align_digests_to_commits,
+    format_aligned_commit,
+    load_snapshot_tree_oids,
+)
 from fossils.signing import derive_public_key, public_key_fingerprint, resolve_signing_key_path
 from fossils.stamp import list_pending_entries
 from fossils.sync import REMOTE_RECORDS_REF, REMOTE_WORK_REF
 
 _TOOL_TIMEOUT_SECONDS = 5
 _STATUS_CONFIRMED_LIMIT = 5
-_SUBJECT_MAX_CHARS = 60
 
 
 @dataclass(frozen=True)
@@ -78,26 +82,6 @@ def _first_line(*streams: bytes) -> str | None:
             if stripped := line.strip():
                 return stripped
     return None
-
-
-def _truncate_subject(subject: str, limit: int = _SUBJECT_MAX_CHARS) -> str:
-    if len(subject) <= limit:
-        return subject
-    return subject[: limit - 3].rstrip() + "..."
-
-
-def format_aligned_commit(
-    short_id: str,
-    commit: CommitSummary,
-    *,
-    subject_limit: int = _SUBJECT_MAX_CHARS,
-) -> str:
-    """Format a Style-C aligned line: `<8hex>  [<8commit>] (tag)  <subject>`."""
-    head = f"{short_id}  [{commit.oid[:8]}]"
-    if commit.tags:
-        head += f" ({', '.join(commit.tags)})"
-    subj = _truncate_subject(commit.subject, subject_limit) if commit.subject else ""
-    return f"{head}  {subj}" if subj else head
 
 
 def _probe_tool(name: str, binary: str, version_args: tuple[str, ...]) -> ToolStatus:

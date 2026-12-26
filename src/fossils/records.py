@@ -69,6 +69,7 @@ _PROOFS_DIGEST_DIR_PREFIX = b"proofs/" + _SCHEME_BYTES + b"/"
 _PROOF_FILENAMES_BYTES = frozenset(name.encode("ascii") for name in PROOF_FILENAMES)
 _PROOF_MAX_SIZES_BYTES = {k.encode("ascii"): v for k, v in PROOF_MAX_SIZES.items()}
 _CANONICAL_MODES = frozenset({"100644"})
+_SUBJECT_MAX_CHARS = 60
 
 
 @dataclass(frozen=True)
@@ -307,6 +308,26 @@ def align_digests_to_commits(
                 matched[m_hex].sort(key=lambda c: order[c.oid])
 
     return {m_hex: tuple(cs) for m_hex, cs in matched.items()}
+
+
+def _truncate_subject(subject: str, limit: int = _SUBJECT_MAX_CHARS) -> str:
+    if len(subject) <= limit:
+        return subject
+    return subject[: limit - 3].rstrip() + "..."
+
+
+def format_aligned_commit(
+    short_id: str,
+    commit: CommitSummary,
+    *,
+    subject_limit: int = _SUBJECT_MAX_CHARS,
+) -> str:
+    """Format a Style-C aligned line: `<8hex>  [<8commit>] (tag)  <subject>`."""
+    head = f"{short_id}  [{commit.oid[:8]}]"
+    if commit.tags:
+        head += f" ({', '.join(commit.tags)})"
+    subj = _truncate_subject(commit.subject, subject_limit) if commit.subject else ""
+    return f"{head}  {subj}" if subj else head
 
 
 def _normalize_tree_recursive(repo: Repo, tree_oid: str, empty_oid: str) -> str:
@@ -568,29 +589,81 @@ def _read_proof_materials_batch(
     }
 
 
+def _scan_digest_proofs_tree(
+    repo: Repo,
+    m_tree_oid: str,
+    m_hex: str,
+) -> tuple[dict[str, str], dict[str, dict[bytes, str]]]:
+    """Scan and validate `proofs/<scheme>/<M>/` in one `git ls-tree -r -t -z` call."""
+    try:
+        entries = repo.ls_tree_recursive_with_trees(m_tree_oid)
+    except FossilsError as exc:
+        raise VerificationError(
+            f"expected directory under proofs/{DIGEST_SCHEME}/{m_hex}/: {exc}"
+        ) from exc
+    pid_trees: dict[str, str] = {}
+    blob_oids: dict[str, dict[bytes, str]] = {}
+    for entry in entries:
+        _collect_proof_dir_entry(entry, entry.path.split(b"/"), m_hex, pid_trees, blob_oids)
+    _require_complete_m_proofs(m_hex, pid_trees, blob_oids)
+    return pid_trees, blob_oids
+
+
+def read_digest_proofs(repo: Repo, m_hex: str) -> dict[str, ProofMaterials]:
+    """Read all 4-file proof materials for one digest under `refs/fossils/records` in one batch."""
+    if not _HEX64_RE.fullmatch(m_hex):
+        raise VerificationError(
+            f"invalid 64-hex directory name under proofs/{DIGEST_SCHEME}/: {m_hex!r}"
+        )
+    m_tree_oid = repo.resolve_ref(f"{RECORDS_REF}:proofs/{DIGEST_SCHEME}/{m_hex}")
+    if m_tree_oid is None:
+        return {}
+    pid_trees, blob_oids = _scan_digest_proofs_tree(repo, m_tree_oid, m_hex)
+    return _read_proof_materials_batch(repo, blob_oids, sorted(pid_trees))
+
+
 def read_proofs_subtree_batch(
     repo: Repo,
     proofs_tree_oid: str,
     *,
     only_keys: AbstractSet[tuple[str, str]] | None = None,
 ) -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], ProofMaterials]]:
-    """Read proof trees + 4-file materials under `proofs/` in 2 Git subprocesses total."""
-    proofs, blob_oids = _scan_proofs_subtree(repo, proofs_tree_oid)
+    """Read proof trees + 4-file materials under `proofs/` in batched Git subprocesses."""
     if only_keys is not None:
-        missing = sorted(key for key in only_keys if key not in blob_oids)
-        if missing:
-            m_hex, pid = missing[0]
-            raise VerificationError(
-                f"requested proof missing from proofs/ subtree: "
-                f"proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
-            )
-        selected_keys = [
-            (m_hex, pid)
-            for m_hex, pid_map in proofs.items()
-            for pid in pid_map
-            if (m_hex, pid) in only_keys
-        ]
+        if not only_keys:
+            return {}, {}
+        requested_by_m: dict[str, set[str]] = {}
+        for m_hex, pid in sorted(only_keys):
+            if not _HEX64_RE.fullmatch(m_hex):
+                raise VerificationError(
+                    f"invalid 64-hex directory name under proofs/{DIGEST_SCHEME}/: {m_hex!r}"
+                )
+            requested_by_m.setdefault(m_hex, set()).add(pid)
+
+        proofs: dict[str, dict[str, str]] = {}
+        blob_oids: dict[tuple[str, str], dict[bytes, str]] = {}
+        selected_keys: list[tuple[str, str]] = []
+        for m_hex, requested_pids in requested_by_m.items():
+            m_tree_oid = repo.resolve_ref(f"{proofs_tree_oid}:{DIGEST_SCHEME}/{m_hex}")
+            if m_tree_oid is None:
+                missing_pid = min(requested_pids)
+                raise VerificationError(
+                    f"requested proof missing from proofs/ subtree: "
+                    f"proofs/{DIGEST_SCHEME}/{m_hex}/{missing_pid}/"
+                )
+            pid_trees, m_blob_oids = _scan_digest_proofs_tree(repo, m_tree_oid, m_hex)
+            missing_pids = sorted(pid for pid in requested_pids if pid not in m_blob_oids)
+            if missing_pids:
+                raise VerificationError(
+                    f"requested proof missing from proofs/ subtree: "
+                    f"proofs/{DIGEST_SCHEME}/{m_hex}/{missing_pids[0]}/"
+                )
+            proofs[m_hex] = pid_trees
+            for pid in sorted(requested_pids):
+                blob_oids[(m_hex, pid)] = m_blob_oids[pid]
+                selected_keys.append((m_hex, pid))
     else:
+        proofs, blob_oids = _scan_proofs_subtree(repo, proofs_tree_oid)
         selected_keys = [
             (m_hex, pid)
             for m_hex, pid_map in proofs.items()
@@ -685,11 +758,7 @@ def select_earliest_proof(
     signer_fp: str | None = None,
 ) -> tuple[str, ProofMaterials, int]:
     """Scan and verify all proofs under `proofs/merkle-v1/<M>/` in 2 Git calls and return the earliest."""
-    pid_trees: dict[str, str] = {}
-    blob_oids: dict[str, dict[bytes, str]] = {}
-    for entry in repo.ls_tree_recursive_with_trees(m_tree_oid):
-        _collect_proof_dir_entry(entry, entry.path.split(b"/"), m_hex, pid_trees, blob_oids)
-    _require_complete_m_proofs(m_hex, pid_trees, blob_oids)
+    pid_trees, blob_oids = _scan_digest_proofs_tree(repo, m_tree_oid, m_hex)
 
     sorted_pids = sorted(pid_trees)
     materials_by_pid = _read_proof_materials_batch(repo, blob_oids, sorted_pids)

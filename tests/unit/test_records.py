@@ -32,6 +32,7 @@ from fossils.records import (
     load_records_map,
     normalize_snapshot_tree,
     parse_version_selector,
+    read_digest_proofs,
     read_proofs_subtree_batch,
     select_earliest_proof,
     sync_pulled_records,
@@ -873,6 +874,38 @@ def test_batch_validate_merge_and_only_keys_fail_closed(
     assert set(subset) == {(h1, pid1b), (h2, pid2)}
     with pytest.raises(VerificationError, match="missing"):
         read_proofs_subtree_batch(repo, proofs_tree, only_keys=frozenset({(h1, "0" * 64)}))
+
+    # Scoped reads ignore unrelated malformed digests while full scans and malformed targets still fail.
+    bad_leaf = repo.mktree([TreeEntry("100644", "blob", repo.hash_object_write(b"x"), b"author.pub")])
+    bad_m_hex = "f" * 64
+    bad_m_tree = repo.mktree([TreeEntry("040000", "tree", bad_leaf, ("e" * 64).encode("ascii"))])
+    scheme_entries = repo.ls_tree(repo.resolve_ref(f"{proofs_tree}:merkle-v1") or "")
+    corrupt_scheme = repo.mktree(
+        [*scheme_entries, TreeEntry("040000", "tree", bad_m_tree, bad_m_hex.encode("ascii"))]
+    )
+    corrupt_proofs_tree = repo.mktree([TreeEntry("040000", "tree", corrupt_scheme, b"merkle-v1")])
+    corrupt_rec = repo.commit_tree(
+        repo.mktree([TreeEntry("040000", "tree", corrupt_proofs_tree, b"proofs")]),
+        [],
+        "unrelated corrupt digest",
+    )
+    repo.update_refs_atomic([(RECORDS_REF, corrupt_rec, multi_oid)])
+    assert set(read_digest_proofs(repo, h1)) == {pid1a, pid1b}
+    assert read_digest_proofs(repo, "a" * 64) == {}
+    scoped_oids, scoped_mats = read_proofs_subtree_batch(
+        repo, corrupt_proofs_tree, only_keys=frozenset({(h2, pid2)})
+    )
+    assert set(scoped_oids) == {(h2, pid2)}
+    assert set(scoped_mats) == {(h2, pid2)}
+    with pytest.raises(VerificationError):
+        read_proofs_subtree_batch(repo, corrupt_proofs_tree)
+    with pytest.raises(VerificationError):
+        read_digest_proofs(repo, bad_m_hex)
+    with pytest.raises(VerificationError):
+        read_proofs_subtree_batch(
+            repo, corrupt_proofs_tree, only_keys=frozenset({(bad_m_hex, "e" * 64)})
+        )
+    repo.update_refs_atomic([(RECORDS_REF, multi_oid, corrupt_rec)])
 
     # Mismatched digest directory key (proof for h1 placed under h2) fails validate_proofs.
     swapped_proofs = build_proofs_subtree(repo, {h2: {pid1a: rmap.proofs[h1][pid1a]}})

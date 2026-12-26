@@ -76,6 +76,25 @@ def test_layer_isolation_boundaries() -> None:
     assert "sync" not in _local_imports("records")
     assert "age" not in _local_imports("records")
     assert "stamp" not in _local_imports("records")
+    assert "status" not in _local_imports("search")
+    assert "sync" not in _local_imports("search")
+    assert "age" not in _local_imports("search")
+    assert "publish" not in _local_imports("search")
+
+    _, search_text, search_tree = modules["search"]
+    assert "fossils/pending" not in search_text
+    assert "common_dir" not in search_text
+    for node in ast.walk(search_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("fossils.ots."), (
+                    f"forbidden internal OTS import in search.py: {alias.name}"
+                )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not mod.startswith("fossils.ots."), (
+                f"forbidden internal OTS from-import in search.py: {mod}"
+            )
 
     _, sync_text, sync_tree = modules["sync"]
     assert "fossils/pending" not in sync_text
