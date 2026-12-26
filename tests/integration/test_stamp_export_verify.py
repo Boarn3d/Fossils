@@ -427,10 +427,11 @@ def test_cli_stamp_update_rejects_oversized_ots_upgrade_from_shim(
         (
             "import hashlib, pathlib, sys\n"
             "HDR = b'\\x00OpenTimestamps\\x00\\x00Proof\\x00\\xbf\\x89\\xe2\\xe8\\x84\\xe8\\x92\\x94\\x01\\x08'\n"
+            "PENDING_ATT = b'\\x00\\x83\\xdf\\xe3\\r.\\xf9\\x0c\\x8e\\x14\\x13https://cal.example'\n"
             "cmd, path = sys.argv[1], pathlib.Path(sys.argv[2])\n"
             "if cmd == 'stamp':\n"
             "    root = hashlib.sha256(path.read_bytes()).digest()\n"
-            "    path.with_name(path.name + '.ots').write_bytes(HDR + root + b'\\x00' * 16)\n"
+            "    path.with_name(path.name + '.ots').write_bytes(HDR + root + PENDING_ATT)\n"
             "elif cmd == 'upgrade':\n"
             "    prefix = path.read_bytes()[:65]\n"
             "    path.write_bytes(prefix + b'\\x00' * (1024 * 1024 + 1 - len(prefix)))\n"
@@ -1361,3 +1362,189 @@ def test_mixed_lf_crlf_binary_without_gitattributes_under_autocrlf_sync_and_expo
     export_proof(repo_a, cfg_a, version=c2[:8], dest=v2_out, ots_backend=backend)
     assert (v2_out / "work" / "lf.txt").read_bytes() == b"alpha\r\nbeta\r\n"
     assert verify_proof_dir(v2_out / "proof", work_dir=v2_out / "work", ots_backend=backend).work_verified
+
+
+def test_stamp_update_strict_rejects_tampered_pending_before_upgrade_and_admits_healthy(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tampered author.pub, untrusted key, and mismatched meta.json fail closed before upgrade."""
+    import json
+
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    (tmp_git_repo / "doc.md").write_bytes(b"v1\n")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "v1")
+    v1_oid = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    (tmp_git_repo / "doc.md").write_bytes(b"v2\n")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "v2")
+    v2_oid = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=880000, confirmed=False)
+
+    req1 = stamp(repo, cfg, target=v1_oid, ots_backend=backend).created_request_id
+    assert req1 is not None
+    req1_dir = repo.common_dir / "fossils" / "pending" / req1
+    orig_pub = (req1_dir / "author.pub").read_bytes()
+    orig_meta = (req1_dir / "meta.json").read_text(encoding="utf-8")
+
+    upgrade_calls: list[bytes] = []
+    orig_upgrade = backend.upgrade
+
+    def _counting_upgrade(ots_bytes: bytes) -> bytes:
+        upgrade_calls.append(ots_bytes)
+        return orig_upgrade(ots_bytes)
+
+    monkeypatch.setattr(backend, "upgrade", _counting_upgrade)
+
+    # 1. Tamper author.pub (append comment -> violates strict normalization / verification).
+    (req1_dir / "author.pub").write_bytes(orig_pub.rstrip(b"\n") + b" tampered@host\n")
+    rep_pub = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert upgrade_calls == []
+    assert rep_pub.strict_update_exit_code() == VerificationError.exit_code
+    assert len(rep_pub.upgrade_errors) == 1
+    assert rep_pub.upgrade_errors[0].request_id == req1
+    assert rep_pub.upgrade_errors[0].exit_code == VerificationError.exit_code
+    # Tampered receipt must not be reused as pending_keys when stamping v1 again.
+    rep_retry = stamp(repo, cfg, target=v1_oid, ots_backend=backend)
+    assert rep_retry.reused_pending_id is None
+    assert rep_retry.created_request_id is not None
+    # Remove the newly created duplicate so subsequent checks isolate req1.
+    from fossils.git import rmtree_force
+
+    rmtree_force(repo.common_dir / "fossils" / "pending" / rep_retry.created_request_id)
+    (req1_dir / "author.pub").write_bytes(orig_pub)
+    upgrade_calls.clear()
+
+    # 2. Untrusted signer key (valid signature, but not in configured trusted_fingerprints).
+    untrusted_cfg = Config(
+        signing_key=None,
+        trusted_fingerprints=("SHA256:untrusted-other-fingerprint",),
+    )
+    rep_untrusted = stamp(repo, untrusted_cfg, update_only=True, ots_backend=backend)
+    assert upgrade_calls == []
+    assert rep_untrusted.strict_update_exit_code() == VerificationError.exit_code
+    assert len(rep_untrusted.upgrade_errors) == 1
+    assert "untrusted" in rep_untrusted.upgrade_errors[0].message
+
+    # 3. Tamper meta.json digest_hex -> rejected before backend.upgrade().
+    tampered_meta = json.loads(orig_meta)
+    tampered_meta["digest_hex"] = "0" * 64
+    (req1_dir / "meta.json").write_text(json.dumps(tampered_meta), encoding="utf-8")
+    rep_meta = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert upgrade_calls == []
+    assert rep_meta.strict_update_exit_code() == VerificationError.exit_code
+    assert len(rep_meta.upgrade_errors) == 1
+    assert rep_meta.upgrade_errors[0].exit_code == VerificationError.exit_code
+
+    # 4. Healthy pending receipt alongside the tampered receipt still upgrades and admits cleanly.
+    req2 = stamp(repo, cfg, target=v2_oid, ots_backend=backend).created_request_id
+    assert req2 is not None
+    backend.confirmed = True
+    upgrade_calls.clear()
+    rep_mixed = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert len(upgrade_calls) == 1
+    assert len(rep_mixed.admitted) == 1
+    assert rep_mixed.admitted[0][2] == 880000
+    assert rep_mixed.pending_remaining == (req1,)
+    assert len(rep_mixed.upgrade_errors) == 1
+    assert rep_mixed.upgrade_errors[0].request_id == req1
+    assert rep_mixed.strict_update_exit_code() == VerificationError.exit_code
+
+
+def test_pending_readers_reject_symlinked_dirs_symlinked_meta_and_oversized_meta(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Symlinked pending dirs, symlinked meta.json, and 2 MiB meta.json fail closed everywhere."""
+    import shutil
+
+    from fossils.fsck import run_fsck
+    from fossils.stamp import audit_pending_items, list_pending_entries, list_pending_ids
+
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    (tmp_git_repo / "work.md").write_bytes(b"v1\n")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "v1")
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=881000, confirmed=False)
+    healthy_id = stamp(repo, cfg, ots_backend=backend).created_request_id
+    assert healthy_id is not None
+
+    pending_root = repo.common_dir / "fossils" / "pending"
+    healthy_dir = pending_root / healthy_id
+
+    # 1. Oversized (2 MiB) meta.json.
+    oversized_id = "001-oversized-meta"
+    oversized_dir = pending_root / oversized_id
+    shutil.copytree(healthy_dir, oversized_dir)
+    (oversized_dir / "meta.json").write_bytes(b" " * (2 * 1024 * 1024))
+
+    bad_ids = {oversized_id}
+    expected_listed_ids = {healthy_id, oversized_id}
+
+    # 2. Symlinked meta.json and 3. Symlinked pending directory (when OS permits symlinks).
+    outside_dir = tmp_path / "outside-pending"
+    shutil.copytree(healthy_dir, outside_dir)
+
+    symlink_meta_id = "002-symlink-meta"
+    symlink_meta_dir = pending_root / symlink_meta_id
+    shutil.copytree(healthy_dir, symlink_meta_dir)
+    (symlink_meta_dir / "meta.json").unlink()
+    symlink_dir_id = "003-symlink-dir"
+    symlink_dir = pending_root / symlink_dir_id
+    try:
+        (symlink_meta_dir / "meta.json").symlink_to(outside_dir / "meta.json")
+        symlink_dir.symlink_to(outside_dir, target_is_directory=True)
+    except OSError:
+        shutil.rmtree(symlink_meta_dir, ignore_errors=True)
+        if symlink_dir.is_symlink():
+            symlink_dir.unlink()
+    else:
+        bad_ids.update({symlink_meta_id, symlink_dir_id})
+        expected_listed_ids.add(symlink_meta_id)
+
+    # list_pending_ids excludes symlinked directories.
+    assert set(list_pending_ids(repo)) == expected_listed_ids
+    assert symlink_dir_id not in list_pending_ids(repo)
+
+    # list_pending_entries marks bad entries unreadable=True and keeps healthy entry readable.
+    summaries = {entry.request_id: entry for entry in list_pending_entries(repo)}
+    assert summaries[healthy_id].unreadable is False
+    for bad_id in bad_ids:
+        assert summaries[bad_id].unreadable is True
+
+    # audit_pending_items and fsck report VerificationError for every bad entry.
+    healthy_count, audit_errors = audit_pending_items(repo)
+    assert healthy_count == 1
+    assert {req_id for req_id, _ in audit_errors} == bad_ids
+    with pytest.raises(VerificationError, match="corrupted local pending request"):
+        run_fsck(repo, cfg, check_local=True, offline=True)
+
+    # stamp --update admits the healthy entry, skips upgrade for bad entries, and fails closed.
+    upgrade_calls = 0
+    orig_upgrade = backend.upgrade
+
+    def _count_upgrade(ots_bytes: bytes) -> bytes:
+        nonlocal upgrade_calls
+        upgrade_calls += 1
+        return orig_upgrade(ots_bytes)
+
+    monkeypatch.setattr(backend, "upgrade", _count_upgrade)
+    backend.confirmed = True
+    rep = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert upgrade_calls == 1
+    assert len(rep.admitted) == 1
+    assert {err.request_id for err in rep.upgrade_errors} == bad_ids
+    assert all(err.exit_code == VerificationError.exit_code for err in rep.upgrade_errors)
+    assert rep.strict_update_exit_code() == VerificationError.exit_code
+

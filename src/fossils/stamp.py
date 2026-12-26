@@ -7,6 +7,7 @@ import hashlib
 import json
 import secrets
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,6 +57,7 @@ from fossils.signing import (
 
 PENDING_REF_PREFIX = "refs/fossils/pending/"
 PENDING_EXIT_CODE = 5
+_PENDING_META_MAX_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -104,6 +106,80 @@ class PendingSummary:
     signer_fingerprint: str | None = None
 
 
+@dataclass(frozen=True)
+class PendingReceipt:
+    """Validated local pending timestamp receipt loaded from `.git/fossils/pending/<id>/`."""
+
+    request_id: str
+    req_dir: Path
+    pending_ref: str
+    commit_oid: str
+    digest_hex: str
+    signer_fingerprint: str
+    materials: ProofMaterials
+
+    @classmethod
+    def load(
+        cls,
+        repo: Repo,
+        req_dir: Path,
+        *,
+        pending_refs: Mapping[str, str] | None = None,
+        trusted_fps: frozenset[str] | None = None,
+    ) -> PendingReceipt:
+        request_id = req_dir.name
+        meta = _read_pending_meta(req_dir)
+        materials = read_proof_dir(req_dir)
+        m_hex = validate_digest_merkle_v1(materials.digest_merkle_v1)
+        meta_hex = meta.get("digest_hex")
+        if meta_hex is not None and meta_hex != m_hex:
+            raise VerificationError(
+                f"meta.json digest_hex {meta_hex} does not match {DIGEST_FILENAME} {m_hex}"
+            )
+        if materials.author_pub != normalize_public_key(materials.author_pub):
+            raise VerificationError("author.pub must be strictly normalized without comments")
+        signer_fp = public_key_fingerprint(materials.author_pub)
+        if trusted_fps is not None and signer_fp not in trusted_fps:
+            raise VerificationError(f"untrusted author public key fingerprint: {signer_fp}")
+        verify_signature(materials.digest_merkle_v1, materials.author_pub, materials.work_sig)
+        ots_tree = parse_ots_proof(
+            materials.signed_ots,
+            expected_signed_sha256=hashlib.sha256(materials.signed_bytes).digest(),
+        )
+        if not ots_tree.iter_pending_nodes() and not ots_tree.bitcoin_attestations():
+            raise VerificationError("OTS proof contains no pending or Bitcoin attestations")
+
+        pending_ref = f"{PENDING_REF_PREFIX}{request_id}"
+        commit_oid = (
+            pending_refs.get(pending_ref)
+            if pending_refs is not None
+            else repo.resolve_commit(pending_ref)
+        )
+        if commit_oid is None:
+            commit_oid = repo.resolve_commit(meta.get("commit_oid", ""))
+        if commit_oid is None:
+            raise VerificationError("anchored commit missing")
+
+        return cls(
+            request_id=request_id,
+            req_dir=req_dir,
+            pending_ref=pending_ref,
+            commit_oid=commit_oid,
+            digest_hex=m_hex,
+            signer_fingerprint=signer_fp,
+            materials=materials,
+        )
+
+
+@dataclass(frozen=True)
+class _PendingAdvanceOutcome:
+    """Result of attempting to advance one local pending directory."""
+
+    admitted: tuple[str, str, int] | None = None
+    receipt: PendingReceipt | None = None
+    error: UpgradeError | None = None
+
+
 def _pending_root(repo: Repo) -> Path:
     return repo.common_dir / "fossils" / "pending"
 
@@ -115,6 +191,34 @@ def format_pending_source(repo: Repo, request_id: str) -> str:
         return path.relative_to(repo.toplevel).as_posix()
     except ValueError:
         return str(path)
+
+
+def _read_pending_meta(req_dir: Path) -> dict[str, str]:
+    if req_dir.is_symlink() or not req_dir.is_dir():
+        raise VerificationError(f"pending directory is not a regular directory: {req_dir.name}")
+    meta_path = req_dir / "meta.json"
+    if not meta_path.is_symlink() and not meta_path.exists():
+        raise VerificationError(f"missing meta.json in pending directory: {req_dir.name}")
+    raw_bytes = read_bounded_regular_file(meta_path, _PENDING_META_MAX_BYTES)
+    try:
+        meta = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise VerificationError(f"invalid meta.json in pending directory: {req_dir.name}") from exc
+
+    if not isinstance(meta, dict):
+        raise VerificationError(
+            f"invalid meta.json in pending directory {req_dir.name}: expected JSON object"
+        )
+    cleaned_meta: dict[str, str] = {}
+    for key in ("request_id", "commit_oid", "digest_hex"):
+        if key in meta:
+            val = meta[key]
+            if not isinstance(val, str):
+                raise VerificationError(
+                    f"invalid meta.json field {key!r} in pending directory: {req_dir.name}"
+                )
+            cleaned_meta[key] = val
+    return cleaned_meta
 
 
 def _read_pending_signer_fingerprint(req_dir: Path) -> str | None:
@@ -130,16 +234,18 @@ def _read_pending_signer_fingerprint(req_dir: Path) -> str | None:
 
 def _iter_pending_dirs(repo: Repo) -> list[Path]:
     root = _pending_root(repo)
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         return []
     return sorted(
-        child for child in root.iterdir() if child.is_dir() and not child.name.startswith(".")
+        child
+        for child in root.iterdir()
+        if not child.name.startswith(".") and (child.is_symlink() or child.is_dir())
     )
 
 
 def list_pending_ids(repo: Repo) -> tuple[str, ...]:
-    """Return sorted local pending request IDs (excluding temporary dot-prefixed directories)."""
-    return tuple(child.name for child in _iter_pending_dirs(repo))
+    """Return sorted local pending request IDs (excluding temporary dot-prefixed and symlink directories)."""
+    return tuple(child.name for child in _iter_pending_dirs(repo) if not child.is_symlink())
 
 
 def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
@@ -153,22 +259,17 @@ def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
         req_id = req_dir.name
         ref_commit = pending_refs.get(f"{PENDING_REF_PREFIX}{req_id}")
         try:
-            meta = json.loads((req_dir / "meta.json").read_text(encoding="utf-8"))
-            if not isinstance(meta, dict):
-                raise ValueError("not a JSON object")
-            raw_digest = meta.get("digest_hex")
-            raw_commit = meta.get("commit_oid")
+            meta = _read_pending_meta(req_dir)
             entries.append(
                 PendingSummary(
                     request_id=req_id,
-                    digest_hex=raw_digest if isinstance(raw_digest, str) and raw_digest else None,
-                    commit_oid=ref_commit
-                    or (raw_commit if isinstance(raw_commit, str) and raw_commit else None),
+                    digest_hex=meta.get("digest_hex") or None,
+                    commit_oid=ref_commit or meta.get("commit_oid") or None,
                     unreadable=False,
                     signer_fingerprint=_read_pending_signer_fingerprint(req_dir),
                 )
             )
-        except (OSError, UnicodeDecodeError, ValueError):
+        except (FossilsError, OSError):
             entries.append(
                 PendingSummary(
                     request_id=req_id,
@@ -191,97 +292,40 @@ def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:
     for req_dir in pending_dirs:
         req_id = req_dir.name
         try:
-            meta, materials = _read_pending_dir(req_dir)
-            m_hex = validate_digest_merkle_v1(materials.digest_merkle_v1)
-            meta_hex = meta.get("digest_hex")
-            if meta_hex is not None and meta_hex != m_hex:
-                raise VerificationError(
-                    f"meta.json digest_hex {meta_hex} does not match {DIGEST_FILENAME} {m_hex}"
-                )
-            if materials.author_pub != normalize_public_key(materials.author_pub):
-                raise VerificationError("author.pub must be strictly normalized without comments")
-            verify_signature(materials.digest_merkle_v1, materials.author_pub, materials.work_sig)
-            ots_tree = parse_ots_proof(
-                materials.signed_ots,
-                expected_signed_sha256=hashlib.sha256(materials.signed_bytes).digest(),
-            )
-            if not ots_tree.iter_pending_nodes() and not ots_tree.bitcoin_attestations():
-                raise VerificationError("OTS proof contains no pending or Bitcoin attestations")
-            pending_ref = f"{PENDING_REF_PREFIX}{req_id}"
-            if (
-                pending_ref not in pending_refs
-                and repo.resolve_commit(meta.get("commit_oid", "")) is None
-            ):
-                raise VerificationError("anchored commit missing")
+            PendingReceipt.load(repo, req_dir, pending_refs=pending_refs)
             healthy += 1
         except (FossilsError, OSError) as exc:
             errors.append((req_id, str(exc)))
     return healthy, tuple(errors)
 
 
-def _read_pending_dir(req_dir: Path) -> tuple[dict[str, str], ProofMaterials]:
-    meta_path = req_dir / "meta.json"
-    if not meta_path.is_file():
-        raise VerificationError(f"missing meta.json in pending directory: {req_dir.name}")
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise VerificationError(f"invalid meta.json in pending directory: {req_dir.name}") from exc
-
-    if not isinstance(meta, dict):
-        raise VerificationError(
-            f"invalid meta.json in pending directory {req_dir.name}: expected JSON object"
-        )
-    cleaned_meta: dict[str, str] = {}
-    for key in ("request_id", "commit_oid", "digest_hex"):
-        if key in meta:
-            val = meta[key]
-            if not isinstance(val, str):
-                raise VerificationError(
-                    f"invalid meta.json field {key!r} in pending directory: {req_dir.name}"
-                )
-            cleaned_meta[key] = val
-
-    return cleaned_meta, read_proof_dir(req_dir)
-
-
 def _advance_pending_item(
     repo: Repo,
     req_dir: Path,
     *,
+    pending_refs: Mapping[str, str],
     trusted_fps: frozenset[str],
     backend: OtsBackend,
-) -> tuple[tuple[str, str, int] | None, str, str, UpgradeError | None]:
-    """Try advancing one pending directory; return `(admitted, digest_hex, signer_fp, error)`."""
+) -> _PendingAdvanceOutcome:
+    """Try advancing one pending directory."""
     request_id = req_dir.name
     try:
-        meta, materials = _read_pending_dir(req_dir)
+        receipt = PendingReceipt.load(
+            repo,
+            req_dir,
+            pending_refs=pending_refs,
+            trusted_fps=trusted_fps,
+        )
     except (FossilsError, OSError) as exc:
         code = exc.exit_code if isinstance(exc, FossilsError) else FossilsError.exit_code
-        return None, "", "", UpgradeError(request_id, str(exc), code)
-
-    pending_hex = meta.get("digest_hex", "")
-    pending_fp = ""
-    with contextlib.suppress(VerificationError):
-        pending_fp = public_key_fingerprint(materials.author_pub)
-    pending_ref = f"{PENDING_REF_PREFIX}{request_id}"
-    resolved_commit = repo.resolve_commit(pending_ref) or repo.resolve_commit(
-        meta.get("commit_oid", "")
-    )
-    if resolved_commit is None:
-        return (
-            None,
-            pending_hex,
-            pending_fp,
-            UpgradeError(request_id, "anchored commit missing", VerificationError.exit_code),
-        )
+        return _PendingAdvanceOutcome(error=UpgradeError(request_id, str(exc), code))
 
     try:
-        upgraded_ots = backend.upgrade(materials.signed_ots)
+        upgraded_ots = backend.upgrade(receipt.materials.signed_ots)
         candidate = ProofMaterials(
-            digest_merkle_v1=materials.digest_merkle_v1,
-            author_pub=materials.author_pub,
-            work_sig=materials.work_sig,
+            digest_merkle_v1=receipt.materials.digest_merkle_v1,
+            author_pub=receipt.materials.author_pub,
+            work_sig=receipt.materials.work_sig,
             signed_ots=upgraded_ots,
         )
         # Offline structure precheck: pending receipts fail fast without contacting bitcoind.
@@ -298,23 +342,26 @@ def _advance_pending_item(
         block_height = ots_res.block_height
         commit_admitted_proof(
             repo,
-            commit_oid=resolved_commit,
+            commit_oid=receipt.commit_oid,
             materials=candidate,
             m_hex=m_hex,
             proof_id=proof_id,
         )
     except PendingOtsError:
-        return None, pending_hex, pending_fp, None
+        return _PendingAdvanceOutcome(receipt=receipt)
     except ConflictError:
         raise
     except (FossilsError, OSError) as exc:
         code = exc.exit_code if isinstance(exc, FossilsError) else FossilsError.exit_code
-        return None, pending_hex, pending_fp, UpgradeError(request_id, str(exc), code)
+        return _PendingAdvanceOutcome(
+            receipt=receipt,
+            error=UpgradeError(request_id, str(exc), code),
+        )
 
     with contextlib.suppress(FossilsError):
-        repo.update_refs_atomic([(pending_ref, None, "")])
+        repo.update_refs_atomic([(receipt.pending_ref, None, "")])
     rmtree_force(req_dir, ignore_errors=True)
-    return (m_hex, proof_id, block_height), pending_hex, pending_fp, None
+    return _PendingAdvanceOutcome(admitted=(m_hex, proof_id, block_height), receipt=receipt)
 
 
 def stamp(
@@ -337,18 +384,25 @@ def stamp(
         pending_dirs = _iter_pending_dirs(repo)
         if pending_dirs:
             trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
+            pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
             for req_dir in pending_dirs:
-                entry, pending_hex, pending_fp, err = _advance_pending_item(
-                    repo, req_dir, trusted_fps=trusted_fps, backend=backend
+                outcome = _advance_pending_item(
+                    repo,
+                    req_dir,
+                    pending_refs=pending_refs,
+                    trusted_fps=trusted_fps,
+                    backend=backend,
                 )
-                if entry is not None:
-                    admitted.append(entry)
+                if outcome.admitted is not None:
+                    admitted.append(outcome.admitted)
                     continue
                 pending_remaining.append(req_dir.name)
-                if pending_hex and pending_fp:
-                    pending_keys[(pending_hex, pending_fp)] = req_dir.name
-                if err is not None:
-                    upgrade_errors.append(err)
+                if outcome.receipt is not None:
+                    pending_keys[
+                        (outcome.receipt.digest_hex, outcome.receipt.signer_fingerprint)
+                    ] = outcome.receipt.request_id
+                if outcome.error is not None:
+                    upgrade_errors.append(outcome.error)
 
         if update_only:
             return StampReport(
@@ -411,6 +465,8 @@ def stamp(
             signed_ots = backend.stamp(digest_bytes + work_sig)
 
             pending_root = _pending_root(repo)
+            if pending_root.is_symlink():
+                raise VerificationError("pending directory root must not be a symlink")
             pending_root.mkdir(parents=True, exist_ok=True)
             stage_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=pending_root))
             meta_obj = {"request_id": request_id, "commit_oid": commit_oid, "digest_hex": m_hex}
