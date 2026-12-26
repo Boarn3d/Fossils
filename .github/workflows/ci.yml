@@ -16,6 +16,7 @@ jobs:
   lint:
     name: Lint (ruff)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
@@ -37,6 +38,7 @@ jobs:
   test:
     name: Offline Test Suite (Py ${{ matrix.python-version }}, git/ssh/age/ots)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -74,6 +76,7 @@ jobs:
   test-windows:
     name: Offline Test Suite (Windows, Py 3.12, git/ssh/age)
     runs-on: windows-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -112,6 +115,7 @@ jobs:
   build:
     name: Build & Install Wheel
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
