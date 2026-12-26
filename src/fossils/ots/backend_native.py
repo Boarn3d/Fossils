@@ -296,6 +296,7 @@ class NativeOtsBackend:
         reachable = 0
         errors: list[str] = list(whitelist_errors)
         verifier_errors: list[str] = []
+        responses: list[tuple[str, bytes, list[tuple[OtsOp, ...]], bytes]] = []
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(len(grouped_tasks), _MAX_UPGRADE_WORKERS)
         ) as pool:
@@ -314,10 +315,6 @@ class NativeOtsBackend:
                 commit_msg, node_paths, cal_url = futures[future]
                 try:
                     fragment_bytes = future.result()
-                    fragment_ts = parse_ots_fragment(fragment_bytes, commit_msg)
-                    for _, pending in fragment_ts.iter_pending_nodes():
-                        self._validate_whitelisted_pending_uri(pending.uri)
-                    btc_atts = fragment_ts.bitcoin_attestations()
                 except HttpStatusError as exc:
                     if exc.status == 404:
                         reachable += 1
@@ -327,43 +324,54 @@ class NativeOtsBackend:
                 except FossilsError as exc:
                     errors.append(f"{redact_url(cal_url)}: {exc}")
                     continue
+                responses.append((cal_url, commit_msg, node_paths, fragment_bytes))
 
-                if btc_atts:
-                    try:
-                        self._verify_bitcoin_attestations(btc_atts)
-                    except VerificationError as exc:
-                        errors.append(f"{redact_url(cal_url)}: {exc}")
-                        continue
-                    except FossilsError as exc:
-                        verifier_errors.append(f"{redact_url(cal_url)}: {exc}")
-                        continue
+        for cal_url, commit_msg, node_paths, fragment_bytes in responses:
+            try:
+                fragment_ts = parse_ots_fragment(fragment_bytes, commit_msg)
+                for _, pending in fragment_ts.iter_pending_nodes():
+                    self._validate_whitelisted_pending_uri(pending.uri)
+                btc_atts = fragment_ts.bitcoin_attestations()
+            except FossilsError as exc:
+                errors.append(f"{redact_url(cal_url)}: {exc}")
+                continue
 
+            if btc_atts:
                 try:
-                    candidate_root = copy.deepcopy(root)
-                    candidate_changed = False
-                    for idx, path in enumerate(node_paths):
-                        target = candidate_root
-                        for op in path:
-                            target = target.ops[op]
-                        frag = (
-                            fragment_ts
-                            if idx == 0
-                            else parse_ots_fragment(fragment_bytes, target.msg)
-                        )
-                        if target.merge(frag):
-                            candidate_changed = True
-                    if candidate_changed:
-                        if len(candidate_root.iter_pending_nodes()) > _MAX_PENDING_ATTESTATIONS:
-                            raise VerificationError(
-                                f"OTS upgrade fragment exceeds maximum pending attestations "
-                                f"({_MAX_PENDING_ATTESTATIONS})"
-                            )
-                        serialize_ots_proof(candidate_root)
-                        root = candidate_root
-                        changed = True
-                    reachable += 1
-                except FossilsError as exc:
+                    self._verify_bitcoin_attestations(btc_atts)
+                except VerificationError as exc:
                     errors.append(f"{redact_url(cal_url)}: {exc}")
+                    continue
+                except FossilsError as exc:
+                    verifier_errors.append(f"{redact_url(cal_url)}: {exc}")
+                    continue
+
+            try:
+                candidate_root = copy.deepcopy(root)
+                candidate_changed = False
+                for idx, path in enumerate(node_paths):
+                    target = candidate_root
+                    for op in path:
+                        target = target.ops[op]
+                    frag = (
+                        fragment_ts
+                        if idx == 0
+                        else parse_ots_fragment(fragment_bytes, target.msg)
+                    )
+                    if target.merge(frag):
+                        candidate_changed = True
+                if candidate_changed:
+                    if len(candidate_root.iter_pending_nodes()) > _MAX_PENDING_ATTESTATIONS:
+                        raise VerificationError(
+                            f"OTS upgrade fragment exceeds maximum pending attestations "
+                            f"({_MAX_PENDING_ATTESTATIONS})"
+                        )
+                    serialize_ots_proof(candidate_root)
+                    root = candidate_root
+                    changed = True
+                reachable += 1
+            except FossilsError as exc:
+                errors.append(f"{redact_url(cal_url)}: {exc}")
 
         if reachable == 0 and (errors or verifier_errors):
             if verifier_errors and not errors:

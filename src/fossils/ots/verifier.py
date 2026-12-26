@@ -10,6 +10,7 @@ import json
 import re
 import struct
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,6 +107,13 @@ def parse_raw_block_header(
     )
 
 
+def _remaining_timeout(deadline: float, *, context: str) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise FossilsError(f"request timed out for {context}")
+    return remaining
+
+
 def _fetch_esplora_header(
     label: str,
     base_url: str,
@@ -115,6 +123,10 @@ def _fetch_esplora_header(
     allow_http: bool = False,
 ) -> BlockHeader:
     base = base_url.rstrip("/")
+    context = f"{label} block {height}"
+    if timeout <= 0:
+        raise FossilsError(f"request timed out for {context}")
+    deadline = time.monotonic() + timeout
     http_policy: Literal["none", "localhost"] = "localhost" if allow_http else "none"
     hash_text = http_request(
         f"{base}/block-height/{height}", timeout=timeout, allow_http=http_policy
@@ -125,7 +137,9 @@ def _fetch_esplora_header(
         )
 
     header_hex = http_request(
-        f"{base}/block/{hash_text}/header", timeout=timeout, allow_http=http_policy
+        f"{base}/block/{hash_text}/header",
+        timeout=_remaining_timeout(deadline, context=context),
+        allow_http=http_policy,
     ).decode("ascii", errors="strict").strip()
     if _HEX160_RE.fullmatch(header_hex) is None:
         raise VerificationError(f"invalid 80-byte block header hex returned by {label}")
@@ -377,7 +391,7 @@ class BitcoinCoreRpcVerifier:
             )
         return "Basic " + base64.b64encode(token).decode("ascii")
 
-    def _rpc_call(self, method: str, params: list[object]) -> object:
+    def _rpc_call(self, method: str, params: list[object], *, timeout: float) -> object:
         body = json.dumps({"jsonrpc": "1.0", "id": "fossils", "method": method, "params": params}).encode(
             "utf-8"
         )
@@ -391,7 +405,7 @@ class BitcoinCoreRpcVerifier:
                 "Authorization": self._auth_header(),
             },
             body=body,
-            timeout=self._timeout,
+            timeout=timeout,
             max_bytes=MAX_HTTP_BYTES,
             allow_http=self._allow_http,
             bypass_proxy=True,
@@ -413,10 +427,18 @@ class BitcoinCoreRpcVerifier:
         return self._cache.get_or_fetch(height, self._fetch_header)
 
     def _fetch_header(self, height: int) -> BlockHeader:
-        block_hash = self._rpc_call("getblockhash", [height])
+        rpc_context = f"Bitcoin Core RPC at {redact_url(self._url)}"
+        if self._timeout <= 0:
+            raise FossilsError(f"request timed out for {rpc_context}")
+        deadline = time.monotonic() + self._timeout
+        block_hash = self._rpc_call("getblockhash", [height], timeout=self._timeout)
         if not isinstance(block_hash, str) or _HEX64_RE.fullmatch(block_hash) is None:
             raise VerificationError(f"invalid getblockhash result from Bitcoin Core RPC: {block_hash!r}")
-        header_hex = self._rpc_call("getblockheader", [block_hash, False])
+        header_hex = self._rpc_call(
+            "getblockheader",
+            [block_hash, False],
+            timeout=_remaining_timeout(deadline, context=rpc_context),
+        )
         if not isinstance(header_hex, str) or _HEX160_RE.fullmatch(header_hex) is None:
             raise VerificationError("invalid 80-byte getblockheader hex from Bitcoin Core RPC")
 
