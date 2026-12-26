@@ -6,7 +6,7 @@ import contextlib
 import hashlib
 import os
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -87,63 +87,78 @@ def _write_file(path: Path, data: bytes) -> None:
     path.write_bytes(data)
 
 
-def _prepare_export_stage(dest: Path) -> tuple[Path, Path]:
-    dest_resolved = dest.resolve()
-    if dest.exists() or dest.is_symlink():
-        if dest.is_symlink() or not dest.is_dir() or any(dest.iterdir()):
-            raise ConfigError(
-                f"export destination must not exist or must be an empty directory: {dest}"
-            )
-    dest_resolved.parent.mkdir(parents=True, exist_ok=True)
-    stage_dir = Path(tempfile.mkdtemp(prefix=".fossils-export-", dir=dest_resolved.parent))
-    if os.name == "posix":
-        stage_dir.chmod(0o755 & ~_current_umask())
-    return dest_resolved, stage_dir
+class _ExportStage:
+    """Scoped atomic staging directory for evidence export with automatic rollback on exit."""
 
+    def __init__(self, dest: Path, dest_resolved: Path, stage_dir: Path) -> None:
+        self.dest = dest
+        self.dest_resolved = dest_resolved
+        self.stage_dir = stage_dir
+        self.work_dir = stage_dir / "work"
+        self.work_dir.mkdir()
+        self._committed = False
 
-def _write_proof_and_commit_stage(
-    stage_dir: Path,
-    dest: Path,
-    dest_resolved: Path,
-    materials: ProofMaterials,
-    inclusion_bytes: bytes | None,
-) -> None:
-    proof_dir = stage_dir / "proof"
-    proof_dir.mkdir()
-    _write_file(proof_dir / DIGEST_FILENAME, materials.digest_merkle_v1)
-    _write_file(proof_dir / "author.pub", materials.author_pub)
-    _write_file(proof_dir / "work.sig", materials.work_sig)
-    _write_file(proof_dir / "signed.ots", materials.signed_ots)
-    if inclusion_bytes is not None:
-        _write_file(proof_dir / INCLUSION_FILENAME, inclusion_bytes)
-    _write_file(stage_dir / "VERIFY.md", VERIFY_MD.encode("utf-8"))
-
-    try:
-        stage_dir.replace(dest_resolved)
-    except PermissionError as exc:
-        # Windows refuses replacing an existing (even empty) directory via MoveFileExW.
-        # `rmdir()` still fails closed if another writer populated `dest` concurrently.
-        if dest_resolved.is_dir() and not dest_resolved.is_symlink():
-            removed_dest = False
-            try:
-                dest_resolved.rmdir()
-                removed_dest = True
-                stage_dir.replace(dest_resolved)
-            except OSError as retry_exc:
-                if removed_dest and not dest_resolved.exists():
-                    with contextlib.suppress(OSError):
-                        dest_resolved.mkdir(exist_ok=True)
+    @classmethod
+    @contextlib.contextmanager
+    def open(cls, dest: Path) -> Iterator[_ExportStage]:
+        dest_resolved = dest.resolve()
+        if dest.exists() or dest.is_symlink():
+            if dest.is_symlink() or not dest.is_dir() or any(dest.iterdir()):
                 raise ConfigError(
-                    f"export destination became non-empty or unavailable: {dest} ({retry_exc})"
-                ) from retry_exc
-        else:
+                    f"export destination must not exist or must be an empty directory: {dest}"
+                )
+        dest_resolved.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = Path(tempfile.mkdtemp(prefix=".fossils-export-", dir=dest_resolved.parent))
+        if os.name == "posix":
+            stage_dir.chmod(0o755 & ~_current_umask())
+        stage = cls(dest, dest_resolved, stage_dir)
+        try:
+            yield stage
+        finally:
+            if not stage._committed:
+                rmtree_force(stage.stage_dir, ignore_errors=True)
+
+    def commit(self, materials: ProofMaterials, inclusion_bytes: bytes | None) -> None:
+        """Write `proof/` and `VERIFY.md`, then atomically replace `dest`."""
+        if self._committed:
+            raise RuntimeError("export stage already committed")
+        proof_dir = self.stage_dir / "proof"
+        proof_dir.mkdir()
+        _write_file(proof_dir / DIGEST_FILENAME, materials.digest_merkle_v1)
+        _write_file(proof_dir / "author.pub", materials.author_pub)
+        _write_file(proof_dir / "work.sig", materials.work_sig)
+        _write_file(proof_dir / "signed.ots", materials.signed_ots)
+        if inclusion_bytes is not None:
+            _write_file(proof_dir / INCLUSION_FILENAME, inclusion_bytes)
+        _write_file(self.stage_dir / "VERIFY.md", VERIFY_MD.encode("utf-8"))
+
+        try:
+            self.stage_dir.replace(self.dest_resolved)
+        except PermissionError as exc:
+            # Windows refuses replacing an existing (even empty) directory via MoveFileExW.
+            # `rmdir()` still fails closed if another writer populated `dest` concurrently.
+            if self.dest_resolved.is_dir() and not self.dest_resolved.is_symlink():
+                removed_dest = False
+                try:
+                    self.dest_resolved.rmdir()
+                    removed_dest = True
+                    self.stage_dir.replace(self.dest_resolved)
+                except OSError as retry_exc:
+                    if removed_dest and not self.dest_resolved.exists():
+                        with contextlib.suppress(OSError):
+                            self.dest_resolved.mkdir(exist_ok=True)
+                    raise ConfigError(
+                        f"export destination became non-empty or unavailable: {self.dest} ({retry_exc})"
+                    ) from retry_exc
+            else:
+                raise ConfigError(
+                    f"export destination became non-empty or unavailable: {self.dest} ({exc})"
+                ) from exc
+        except OSError as exc:
             raise ConfigError(
-                f"export destination became non-empty or unavailable: {dest} ({exc})"
+                f"export destination became non-empty or unavailable: {self.dest} ({exc})"
             ) from exc
-    except OSError as exc:
-        raise ConfigError(
-            f"export destination became non-empty or unavailable: {dest} ({exc})"
-        ) from exc
+        self._committed = True
 
 
 def export_proof(
@@ -197,19 +212,11 @@ def export_proof(
     else:
         export_entries = snap_entries
 
-    dest_resolved, stage_dir = _prepare_export_stage(dest)
-    try:
-        work_dir = stage_dir / "work"
-        work_dir.mkdir()
+    with _ExportStage.open(dest) as stage:
         repo.extract_blobs_batch(
-            [(entry.oid, work_dir / entry.path.decode("utf-8")) for entry in export_entries],
+            [(entry.oid, stage.work_dir / entry.path.decode("utf-8")) for entry in export_entries],
         )
-        _write_proof_and_commit_stage(
-            stage_dir, dest, dest_resolved, selected_materials, inclusion_bytes
-        )
-    except BaseException:
-        rmtree_force(stage_dir, ignore_errors=True)
-        raise
+        stage.commit(selected_materials, inclusion_bytes)
 
     return ExportResult(
         dest=dest,
@@ -282,23 +289,15 @@ def export_proof_from_dir(
             for (rel_bytes, src_path), leaf in zip(scanned, tree.leaves, strict=True)
         ]
 
-    dest_resolved, stage_dir = _prepare_export_stage(dest)
-    try:
-        out_work = stage_dir / "work"
-        out_work.mkdir()
+    with _ExportStage.open(dest) as stage:
         for rel_bytes, src_path, expected_sha in export_items:
             _copy_and_verify_file(
                 src_path,
-                out_work / rel_bytes.decode("utf-8"),
+                stage.work_dir / rel_bytes.decode("utf-8"),
                 rel_bytes,
                 expected_sha,
             )
-        _write_proof_and_commit_stage(
-            stage_dir, dest, dest_resolved, materials, inclusion_bytes
-        )
-    except BaseException:
-        rmtree_force(stage_dir, ignore_errors=True)
-        raise
+        stage.commit(materials, inclusion_bytes)
 
     return ExportResult(
         dest=dest,

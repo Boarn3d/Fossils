@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 
@@ -185,7 +187,7 @@ def _select_all_proofs(
     *,
     trusted_fps: frozenset[str],
     backend: OtsBackend,
-    remote_proofs: dict[tuple[str, str], ProofMaterials],
+    remote_proofs: Mapping[tuple[str, str], ProofMaterials],
 ) -> dict[tuple[str, str], ProofMaterials]:
     """Read ONLY `proofs/` from `records_oid` (never `snapshots/`) and strictly verify new proofs."""
     proofs_tree = repo.resolve_ref(f"{records_oid}:proofs")
@@ -237,47 +239,66 @@ def _select_single_proof(
     return {(m_hex, chosen_pid): chosen_materials}
 
 
-def _parse_public_tip(
-    pub_repo: Repo,
-    commit_oid: str,
-) -> tuple[str, dict[tuple[str, str], str], dict[tuple[str, str], ProofMaterials]]:
-    """Validate ONLY the tip tree of a public proof branch in batched Git calls."""
-    root_tree = pub_repo.resolve_ref(f"{commit_oid}^{{tree}}")
-    if root_tree is None:
-        raise VerificationError(f"cannot resolve public branch tip tree: {commit_oid}")
+@dataclass(frozen=True)
+class _PublicTip:
+    """Deeply immutable, validated snapshot of a fetched public proof branch tip commit."""
 
-    root = {e.path: e for e in pub_repo.ls_tree(root_tree)}
-    if not (_PUBLIC_REQUIRED_ROOT <= set(root) <= _PUBLIC_ALLOWED_ROOT):
-        raise VerificationError(
-            "target branch tip does not match Fossils public branch layout "
-            "(expected README.md, VERIFY.md, proofs/ and optional .gitattributes; "
-            f"got {sorted(root)!r})"
+    commit_oid: str
+    root_tree: str
+    gitattributes_oid: str | None
+    tree_oids: Mapping[tuple[str, str], str]
+    proofs: Mapping[tuple[str, str], ProofMaterials]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tree_oids", MappingProxyType(dict(self.tree_oids)))
+        object.__setattr__(self, "proofs", MappingProxyType(dict(self.proofs)))
+
+    @classmethod
+    def load(cls, pub_repo: Repo, commit_oid: str) -> _PublicTip:
+        """Validate ONLY the tip tree of a public proof branch in batched Git calls."""
+        root_tree = pub_repo.resolve_ref(f"{commit_oid}^{{tree}}")
+        if root_tree is None:
+            raise VerificationError(f"cannot resolve public branch tip tree: {commit_oid}")
+
+        root = {e.path: e for e in pub_repo.ls_tree(root_tree)}
+        if not (_PUBLIC_REQUIRED_ROOT <= set(root) <= _PUBLIC_ALLOWED_ROOT):
+            raise VerificationError(
+                "target branch tip does not match Fossils public branch layout "
+                "(expected README.md, VERIFY.md, proofs/ and optional .gitattributes; "
+                f"got {sorted(root)!r})"
+            )
+        for doc_name in (b".gitattributes", b"README.md", b"VERIFY.md"):
+            doc = root.get(doc_name)
+            if doc is not None and (doc.obj_type != "blob" or doc.mode not in {"100644", "100755"}):
+                raise VerificationError(f"expected regular file {doc_name!r} in public branch root")
+        if root[b"proofs"].mode != "040000" or root[b"proofs"].obj_type != "tree":
+            raise VerificationError("expected proofs/ directory in public branch root")
+
+        tree_oids, remote_proofs = read_proofs_subtree_batch(pub_repo, root[b"proofs"].oid)
+        for (m_hex, pid), materials in remote_proofs.items():
+            actual_m = validate_digest_merkle_v1(materials.digest_merkle_v1)
+            if actual_m != m_hex:
+                raise VerificationError(
+                    f"remote public proof digest mismatch at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
+                )
+            if compute_proof_id(materials) != pid:
+                raise VerificationError(
+                    f"remote public proof-id mismatch at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
+                )
+        gitattributes = root.get(b".gitattributes")
+        return cls(
+            commit_oid=commit_oid,
+            root_tree=root_tree,
+            gitattributes_oid=gitattributes.oid if gitattributes is not None else None,
+            tree_oids=tree_oids,
+            proofs=remote_proofs,
         )
-    for doc_name in (b".gitattributes", b"README.md", b"VERIFY.md"):
-        doc = root.get(doc_name)
-        if doc is not None and (doc.obj_type != "blob" or doc.mode not in {"100644", "100755"}):
-            raise VerificationError(f"expected regular file {doc_name!r} in public branch root")
-    if root[b"proofs"].mode != "040000" or root[b"proofs"].obj_type != "tree":
-        raise VerificationError("expected proofs/ directory in public branch root")
-
-    tree_oids, remote_proofs = read_proofs_subtree_batch(pub_repo, root[b"proofs"].oid)
-    for (m_hex, pid), materials in remote_proofs.items():
-        actual_m = validate_digest_merkle_v1(materials.digest_merkle_v1)
-        if actual_m != m_hex:
-            raise VerificationError(
-                f"remote public proof digest mismatch at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
-            )
-        if compute_proof_id(materials) != pid:
-            raise VerificationError(
-                f"remote public proof-id mismatch at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
-            )
-    return root_tree, tree_oids, remote_proofs
 
 
 def _build_public_root_tree(
     pub_repo: Repo,
-    merged_proofs: dict[tuple[str, str], ProofMaterials],
-    existing_tree_oids: dict[tuple[str, str], str],
+    merged_proofs: Mapping[tuple[str, str], ProofMaterials],
+    existing_tree_oids: Mapping[tuple[str, str], str],
 ) -> str:
     by_hash: dict[str, dict[str, str]] = {}
     for key, mat in merged_proofs.items():
@@ -333,9 +354,7 @@ def publish_proofs(
     remote_fmt = detect_remote_object_format(target_url, remote_head)
 
     with Repo.temporary(object_format=remote_fmt) as pub_repo:
-        remote_root_tree: str | None = None
-        remote_tree_oids: dict[tuple[str, str], str] = {}
-        remote_proofs: dict[tuple[str, str], ProofMaterials] = {}
+        remote_tip: _PublicTip | None = None
         if remote_head is not None:
             fetched_ref = f"refs/remotes/pub/{target_branch}"
             pub_repo.fetch_ref(target_url, f"refs/heads/{target_branch}:{fetched_ref}", depth=1)
@@ -344,10 +363,10 @@ def publish_proofs(
                 raise ConflictError(
                     f"remote public branch {target_branch!r} vanished during fetch"
                 )
-            remote_head = fetched_head
-            remote_root_tree, remote_tree_oids, remote_proofs = _parse_public_tip(
-                pub_repo, remote_head
-            )
+            remote_tip = _PublicTip.load(pub_repo, fetched_head)
+
+        remote_proofs = remote_tip.proofs if remote_tip is not None else {}
+        remote_tree_oids = remote_tip.tree_oids if remote_tip is not None else {}
 
         if version is not None:
             selected = _select_single_proof(
@@ -380,21 +399,22 @@ def publish_proofs(
                 newly_added.append(f"proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/")
 
         new_root_tree = _build_public_root_tree(pub_repo, merged_proofs, remote_tree_oids)
-        if remote_head is not None and new_root_tree == remote_root_tree:
+        if remote_tip is not None and new_root_tree == remote_tip.root_tree:
             return PublishResult(
                 remote_url=redact_url(target_url),
                 branch=target_branch,
-                commit_oid=remote_head,
+                commit_oid=remote_tip.commit_oid,
                 published_paths=(),
                 nothing_to_publish=True,
             )
 
-        parents = [remote_head] if remote_head is not None else []
+        parent_oid = remote_tip.commit_oid if remote_tip is not None else None
+        parents = [parent_oid] if parent_oid is not None else []
         new_commit = pub_repo.commit_tree(new_root_tree, parents, "fossils: publish proofs")
         pub_repo.push_ref(
             target_url,
             f"{new_commit}:refs/heads/{target_branch}",
-            lease=(f"refs/heads/{target_branch}", remote_head),
+            lease=(f"refs/heads/{target_branch}", parent_oid),
             context="public branch",
         )
         return PublishResult(
@@ -435,21 +455,20 @@ def audit_public_branch(
         if fetched_head is None:
             raise ConflictError(f"remote public branch {target_branch!r} vanished during fetch")
         pub_repo.fsck_full()
-        root_tree, _, remote_proofs = _parse_public_tip(pub_repo, fetched_head)
-        gitattributes_oid = pub_repo.resolve_ref(f"{root_tree}:.gitattributes")
-        if gitattributes_oid is not None:
+        tip = _PublicTip.load(pub_repo, fetched_head)
+        if tip.gitattributes_oid is not None:
             actual_attrs = pub_repo.read_blobs_batch(
-                [gitattributes_oid],
-                max_sizes={gitattributes_oid: 1024},
-            )[gitattributes_oid]
+                [tip.gitattributes_oid],
+                max_sizes={tip.gitattributes_oid: 1024},
+            )[tip.gitattributes_oid]
             if actual_attrs != _PUBLISH_GITATTRIBUTES:
                 raise VerificationError(
                     "unexpected .gitattributes content in public branch root "
                     f"(expected {_PUBLISH_GITATTRIBUTES!r})"
                 )
-        if remote_proofs:
+        if tip.proofs:
             trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
-            for (m_hex, pid), materials in sorted(remote_proofs.items()):
+            for (m_hex, pid), materials in sorted(tip.proofs.items()):
                 verify_proof_materials(
                     materials,
                     trusted_fps=trusted_fps,
@@ -461,7 +480,7 @@ def audit_public_branch(
         return PublicAuditResult(
             remote_url=redact_url(target_url),
             branch=target_branch,
-            commit_oid=fetched_head,
-            snapshot_count=len({h for h, _ in remote_proofs}),
-            proof_count=len(remote_proofs),
+            commit_oid=tip.commit_oid,
+            snapshot_count=len({h for h, _ in tip.proofs}),
+            proof_count=len(tip.proofs),
         )
