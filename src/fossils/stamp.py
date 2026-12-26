@@ -55,6 +55,16 @@ from fossils.signing import (
 )
 
 PENDING_REF_PREFIX = "refs/fossils/pending/"
+PENDING_EXIT_CODE = 5
+
+
+@dataclass(frozen=True)
+class UpgradeError:
+    """One failed pending receipt upgrade attempt."""
+
+    request_id: str
+    message: str
+    exit_code: int
 
 
 @dataclass(frozen=True)
@@ -63,12 +73,24 @@ class StampReport:
 
     admitted: tuple[tuple[str, str, int], ...] = ()
     pending_remaining: tuple[str, ...] = ()
-    upgrade_errors: tuple[tuple[str, str], ...] = ()
+    upgrade_errors: tuple[UpgradeError, ...] = ()
     created_request_id: str | None = None
     reused_proof_hash: str | None = None
     reused_pending_id: str | None = None
     target_digest_hex: str | None = None
     target_commit_oid: str | None = None
+
+    def strict_update_exit_code(self) -> int:
+        """Return the strict CLI exit code for a `stamp --update` run."""
+        if any(err.exit_code == VerificationError.exit_code for err in self.upgrade_errors):
+            return VerificationError.exit_code
+        if any(err.exit_code == ConfigError.exit_code for err in self.upgrade_errors):
+            return ConfigError.exit_code
+        if self.upgrade_errors:
+            return FossilsError.exit_code
+        if self.pending_remaining:
+            return PENDING_EXIT_CODE
+        return 0
 
 
 @dataclass(frozen=True)
@@ -224,13 +246,14 @@ def _advance_pending_item(
     *,
     trusted_fps: frozenset[str],
     backend: OtsBackend,
-) -> tuple[tuple[str, str, int] | None, str, str, str | None]:
-    """Try advancing one pending directory; return `(admitted, digest_hex, signer_fp, error_msg)`."""
+) -> tuple[tuple[str, str, int] | None, str, str, UpgradeError | None]:
+    """Try advancing one pending directory; return `(admitted, digest_hex, signer_fp, error)`."""
     request_id = req_dir.name
     try:
         meta, materials = _read_pending_dir(req_dir)
     except (FossilsError, OSError) as exc:
-        return None, "", "", str(exc)
+        code = exc.exit_code if isinstance(exc, FossilsError) else FossilsError.exit_code
+        return None, "", "", UpgradeError(request_id, str(exc), code)
 
     pending_hex = meta.get("digest_hex", "")
     pending_fp = ""
@@ -241,7 +264,12 @@ def _advance_pending_item(
         meta.get("commit_oid", "")
     )
     if resolved_commit is None:
-        return None, pending_hex, pending_fp, "anchored commit missing"
+        return (
+            None,
+            pending_hex,
+            pending_fp,
+            UpgradeError(request_id, "anchored commit missing", VerificationError.exit_code),
+        )
 
     try:
         upgraded_ots = backend.upgrade(materials.signed_ots)
@@ -274,8 +302,9 @@ def _advance_pending_item(
         return None, pending_hex, pending_fp, None
     except ConflictError:
         raise
-    except FossilsError as exc:
-        return None, pending_hex, pending_fp, str(exc)
+    except (FossilsError, OSError) as exc:
+        code = exc.exit_code if isinstance(exc, FossilsError) else FossilsError.exit_code
+        return None, pending_hex, pending_fp, UpgradeError(request_id, str(exc), code)
 
     with contextlib.suppress(FossilsError):
         repo.update_refs_atomic([(pending_ref, None, "")])
@@ -297,14 +326,14 @@ def stamp(
 
         admitted: list[tuple[str, str, int]] = []
         pending_remaining: list[str] = []
-        upgrade_errors: list[tuple[str, str]] = []
+        upgrade_errors: list[UpgradeError] = []
         pending_keys: dict[tuple[str, str], str] = {}
 
         pending_dirs = _iter_pending_dirs(repo)
         if pending_dirs:
             trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
             for req_dir in pending_dirs:
-                entry, pending_hex, pending_fp, err_msg = _advance_pending_item(
+                entry, pending_hex, pending_fp, err = _advance_pending_item(
                     repo, req_dir, trusted_fps=trusted_fps, backend=backend
                 )
                 if entry is not None:
@@ -313,8 +342,8 @@ def stamp(
                 pending_remaining.append(req_dir.name)
                 if pending_hex and pending_fp:
                     pending_keys[(pending_hex, pending_fp)] = req_dir.name
-                if err_msg is not None:
-                    upgrade_errors.append((req_dir.name, err_msg))
+                if err is not None:
+                    upgrade_errors.append(err)
 
         if update_only:
             return StampReport(

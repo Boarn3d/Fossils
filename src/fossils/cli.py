@@ -68,6 +68,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Only upgrade and admit existing pending requests without creating a new one.",
     )
+    stamp_p.add_argument(
+        "--strict",
+        action="store_true",
+        help="With --update, return non-zero if any pending request fails (1/3) or remains unconfirmed (5).",
+    )
 
     epush_p = subparsers.add_parser(
         "epush",
@@ -246,8 +251,8 @@ def _format_stamp_report(report: StampReport, *, signer_fp: str | None = None) -
         lines.append(f"already pending: {report.reused_pending_id} ({detail})")
     if signer_fp is not None:
         lines.append(f"signer: {signer_fp}")
-    for req_id, err in report.upgrade_errors:
-        lines.append(f"warning: pending {req_id} upgrade deferred ({err})")
+    for err in report.upgrade_errors:
+        lines.append(f"warning: pending {err.request_id} upgrade deferred ({err.message})")
     if report.pending_remaining:
         lines.append(
             f"pending remaining ({len(report.pending_remaining)}): "
@@ -361,6 +366,8 @@ def _cmd_config(args: argparse.Namespace) -> int:
 def _cmd_stamp(args: argparse.Namespace) -> int:
     if args.update and args.commit is not None:
         raise ConfigError("--update cannot be combined with a target commit")
+    if args.strict and not args.update:
+        raise ConfigError("--strict requires --update")
     repo = Repo.open()
     cfg = Config.from_repo(repo)
     report = stamp(repo, cfg, target=args.commit, update_only=args.update)
@@ -378,7 +385,7 @@ def _cmd_stamp(args: argparse.Namespace) -> int:
             derive_public_key(resolve_signing_key_path(repo, cfg.signing_key))
         )
     print(_format_stamp_report(report, signer_fp=signer_fp))
-    return 0
+    return report.strict_update_exit_code() if args.strict else 0
 
 
 def _cmd_epush(args: argparse.Namespace) -> int:

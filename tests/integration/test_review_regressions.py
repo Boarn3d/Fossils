@@ -535,7 +535,7 @@ def test_12_null_and_invalid_utf8_pending_meta_isolated(
     backend.confirmed = True
     rep = stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert len(rep.admitted) == 1
-    err_ids = {rid for rid, _ in rep.upgrade_errors}
+    err_ids = {err.request_id for err in rep.upgrade_errors}
     assert {"000-null", "001-bad-utf8"} <= err_ids
 
 

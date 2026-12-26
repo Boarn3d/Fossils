@@ -28,8 +28,8 @@ from fossils.export import (
     export_proof_from_dir,
     verify_proof_dir,
 )
-from fossils.git import ConfigError, Repo, VerificationError
-from fossils.records import RECORDS_REF, ProofMaterials
+from fossils.git import ConfigError, FossilsError, Repo, VerificationError
+from fossils.records import RECORDS_REF, ProofMaterials, RecordsCommit
 from fossils.signing import (
     derive_public_key,
     public_key_fingerprint,
@@ -439,10 +439,103 @@ def test_cli_stamp_update_rejects_oversized_ots_upgrade_from_shim(
     assert "exceeds maximum allowed" in out.out
     assert "admitted:" not in out.out
 
+    assert main(["stamp", "--update", "--strict"]) == 3
+    capsys.readouterr()
+
     repo = Repo.open(tmp_git_repo)
     assert repo.resolve_ref(RECORDS_REF) is None
     pending_dirs = list((repo.common_dir / "fossils" / "pending").iterdir())
     assert len(pending_dirs) == 1
+
+
+def test_cli_stamp_update_strict_exit_codes_and_precedence(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`stamp --update --strict` distinguishes admitted (0), pending (5), I/O (1), and verify (3)."""
+
+    class _PerReceiptBackend(FakeOtsBackend):
+        def __init__(self) -> None:
+            super().__init__(block_height=840001, confirmed=False)
+            self.actions: dict[bytes, str] = {}
+
+        def upgrade(self, ots_bytes: bytes) -> bytes:
+            action = self.actions.get(ots_bytes, "pending")
+            if action == "network":
+                raise FossilsError("simulated calendar timeout")
+            if action == "verify":
+                raise VerificationError("simulated corrupt calendar response")
+            if action == "confirm":
+                signed = self._pending_to_signed[ots_bytes]
+                return make_fake_ots_proof(signed, block_height=self.block_height)
+            return ots_bytes
+
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    backend = _PerReceiptBackend()
+    monkeypatch.setattr("fossils.stamp.build_ots_backend", lambda *_a, **_k: backend)
+    monkeypatch.chdir(tmp_git_repo)
+
+    # `--strict` requires `--update`, and an empty queue exits 0.
+    assert main(["stamp", "--strict"]) == 2
+    capsys.readouterr()
+    assert main(["stamp", "--update", "--strict"]) == 0
+    assert "no pending requests" in capsys.readouterr().out
+
+    # Create 4 independent pending receipts across 4 commits.
+    repo = Repo.open(tmp_git_repo)
+    pending_root = repo.common_dir / "fossils" / "pending"
+    receipts: list[tuple[Path, bytes]] = []
+    for idx in range(4):
+        (tmp_git_repo / "work.txt").write_bytes(f"draft-{idx}\n".encode())
+        _git(tmp_git_repo, "add", "work.txt")
+        _git(tmp_git_repo, "commit", "-m", f"v{idx}")
+        before = {p.name for p in pending_root.iterdir()} if pending_root.is_dir() else set()
+        assert main(["stamp"]) == 0
+        capsys.readouterr()
+        req_dir = next(p for p in pending_root.iterdir() if p.name not in before)
+        receipts.append((req_dir, (req_dir / "signed.ots").read_bytes()))
+
+    # Pure pending wait: default exits 0, strict exits 5.
+    assert main(["stamp", "--update"]) == 0
+    capsys.readouterr()
+    assert main(["stamp", "--update", "--strict"]) == 5
+    capsys.readouterr()
+
+    # Mixed batch: 1 confirm + 1 pending + 1 network error + 1 verify error -> admits healthy item, exits 3.
+    backend.actions[receipts[0][1]] = "confirm"
+    backend.actions[receipts[1][1]] = "pending"
+    backend.actions[receipts[2][1]] = "network"
+    backend.actions[receipts[3][1]] = "verify"
+    assert main(["stamp", "--update", "--strict"]) == 3
+    out = capsys.readouterr().out
+    assert "admitted:" in out
+    assert not receipts[0][0].exists()
+    assert len(RecordsCommit.load(repo, RECORDS_REF).proofs) == 1
+
+    # Once verify error is confirmed, network error (1) takes precedence over pending (5); default stays 0.
+    backend.actions[receipts[3][1]] = "confirm"
+    assert main(["stamp", "--update"]) == 0
+    capsys.readouterr()
+    assert main(["stamp", "--update", "--strict"]) == 1
+    capsys.readouterr()
+    assert len(RecordsCommit.load(repo, RECORDS_REF).proofs) == 2
+
+    # Resolve network error into confirm while 1 item still waits -> exits 5, no duplicate admissions.
+    backend.actions[receipts[2][1]] = "confirm"
+    assert main(["stamp", "--update", "--strict"]) == 5
+    capsys.readouterr()
+    assert len(RecordsCommit.load(repo, RECORDS_REF).proofs) == 3
+
+    # Confirm final item -> exits 0 and queue is empty; re-running stays 0 without duplicating proofs.
+    backend.actions[receipts[1][1]] = "confirm"
+    assert main(["stamp", "--update", "--strict"]) == 0
+    capsys.readouterr()
+    assert list(pending_root.iterdir()) == []
+    assert len(RecordsCommit.load(repo, RECORDS_REF).proofs) == 4
+    assert main(["stamp", "--update", "--strict"]) == 0
+    capsys.readouterr()
 
 
 def test_selective_disclosure_repo_and_standalone_dir_and_verify_md(

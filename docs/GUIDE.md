@@ -301,11 +301,12 @@ fossils fsck --remote        # disaster-recovery drill: downloads & decrypts rem
 
 | Code | Meaning | Typical cause & fix |
 | --- | --- | --- |
-| `0` | Success | Operation completed and passed all checks. |
+| `0` | Success | Operation completed and passed all checks (note: default `fossils stamp --update` without `--strict` also returns `0` after reporting per-item warnings or remaining pending receipts). |
 | `1` | Runtime / I/O / network error | Network timeout, unreachable remote/API/RPC, missing tool binary, filesystem permissions. |
 | `2` | Configuration or usage error | Invalid/unknown key in `config.toml`, missing required field, invalid CLI flag combination. Run `fossils config`. |
-| `3` | Verification or trust failure | Digest mismatch, untrusted signer (`trusted_fingerprints` / `--require-signer`), failed OTS/Bitcoin check, Git LFS pointer detected, or corrupt bundle. |
+| `3` | Verification or trust failure | Digest mismatch, untrusted signer (`trusted_fingerprints` / `--require-signer`), failed OTS/Bitcoin check, Git LFS pointer detected, or corrupt bundle/receipt. |
 | `4` | Sync / worktree conflict | Remote has newer commits (`fossils epull` first), diverged/rewritten work history (`epush --full --force` if intentional), dirty worktree during `epull`, or recipient set changed (`epush --full`). |
+| `5` | Pending confirmation | With `fossils stamp --update --strict`, no upgrade errors occurred, but one or more pending receipts are still waiting for Bitcoin confirmation. Retry later without alerting. |
 
 ### Common situations
 
@@ -324,7 +325,7 @@ fossils fsck --remote        # disaster-recovery drill: downloads & decrypts rem
 | `fossils --version` | Print Fossils version |
 | `fossils status` | Read-only offline check of tools, trust configuration, formal/pending proofs, and sync state |
 | `fossils config [init \| edit \| path]` | Inspect/validate, initialize, edit, or print the path of `.git/fossils/config.toml` |
-| `fossils stamp [<commit>]` / `fossils stamp --update` | Upgrade and admit pending OTS receipts, and optionally create a new timestamp request (default `HEAD`) |
+| `fossils stamp [<commit>]` / `fossils stamp --update [--strict]` | Upgrade and admit pending OTS receipts, and optionally create a new timestamp request (default `HEAD`). `--update --strict` exits `0` when all pending items are admitted (or queue is empty), `5` when waiting for Bitcoin confirmation without errors, `1` on network/I/O errors, and `3` on corrupt receipts or verification/trust failures (`3` takes precedence over `1` and `5`) |
 | `fossils epush [--full [--force] \| --delta]` | Encrypt work + formal records Git bundles with `age` and push to the encrypted remote (fast-forward by default; `--full --force` replaces rewritten work history with lease check) |
 | `fossils epull [--strict] [<remote>]` | Fetch, decrypt, verify, and merge work + formal records from the encrypted remote (default recovers work even if records verification is deferred; `--strict` enforces verify-before-apply and leaves local `work_branch`, worktree, and `refs/fossils/records` untouched on any verification or worktree failure; individual ref updates use CAS, and a concurrent external Git lock on `refs/fossils/records` reports the partial state for idempotent retry) |
 | `fossils publish <version> [--remote <r>] [--branch <b>]`<br>`fossils publish --all [--remote <r>] [--branch <b>]` | Strictly verify and publish formal proofs to an independent public Git branch |

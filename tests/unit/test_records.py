@@ -619,7 +619,7 @@ def test_stamp_calls_verify_strict_once_and_isolates_corrupt_pending(
     # Corrupt pending must be preserved in pending_remaining and reported in upgrade_errors.
     assert rep2.pending_remaining == ("000-corrupt",)
     assert len(rep2.upgrade_errors) == 1
-    assert rep2.upgrade_errors[0][0] == "000-corrupt"
+    assert rep2.upgrade_errors[0].request_id == "000-corrupt"
     assert corrupt_dir.is_dir()
 
 
@@ -819,7 +819,7 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
     rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert len(rep2.admitted) == 1
     assert rep2.pending_remaining == tuple(expected_remaining)
-    errors = dict(rep2.upgrade_errors)
+    errors = {err.request_id: err.message for err in rep2.upgrade_errors}
     assert set(errors) == set(expected_remaining)
     for req_id, expected_msg in expected_substrings.items():
         assert expected_msg in errors[req_id]
