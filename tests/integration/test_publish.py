@@ -1000,6 +1000,54 @@ def test_publish_gitattributes_preserves_lf_on_autocrlf_clone_and_accepts_legacy
     audit = audit_public_branch(repo, cfg, strict_ots=False, ots_backend=backend)
     assert audit.proof_count == 1
 
+    # Without `.gitattributes`, cloning under `core.autocrlf=true` corrupts proof files to CRLF:
+    # both `verify_proof_dir` and `search_repo` must fail closed with an explicit CRLF hint,
+    # while re-cloning with `core.autocrlf=false` recovers cleanly.
+    from fossils.search import search_repo
+
+    legacy_crlf_clone = tmp_path / "legacy_autocrlf_true"
+    _git(
+        tmp_path,
+        "clone",
+        "-c",
+        "core.autocrlf=true",
+        "-c",
+        "core.longpaths=true",
+        "--branch",
+        "proofs",
+        str(bare_git_repo),
+        str(legacy_crlf_clone),
+    )
+    legacy_proof_dir = legacy_crlf_clone / "proofs" / "merkle-v1" / h1 / pid1
+    assert b"\r\n" in (legacy_proof_dir / "digest.merkle-v1").read_bytes()
+    with pytest.raises(VerificationError, match="CRLF"):
+        verify_proof_dir(legacy_proof_dir, trusted_fps=trusted, ots_backend=backend)
+    with pytest.raises(VerificationError, match="CRLF"):
+        search_repo(repo, str(legacy_crlf_clone))
+
+    legacy_lf_clone = tmp_path / "legacy_autocrlf_false"
+    _git(
+        tmp_path,
+        "clone",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.longpaths=true",
+        "--branch",
+        "proofs",
+        str(bare_git_repo),
+        str(legacy_lf_clone),
+    )
+    assert (
+        verify_proof_dir(
+            legacy_lf_clone / "proofs" / "merkle-v1" / h1 / pid1,
+            trusted_fps=trusted,
+            ots_backend=backend,
+        ).digest_hex
+        == h1
+    )
+    assert search_repo(repo, str(legacy_lf_clone)).entries[0].digest_hex == h1
+
     c2 = _commit_file(dev, "a.md", b"v2\n", "v2")
     _admit_commit(dev, c2, ssh_ed25519_key, backend, block_height=899101)
     res2 = publish_proofs(repo, cfg, version=c2[:8], ots_backend=backend)

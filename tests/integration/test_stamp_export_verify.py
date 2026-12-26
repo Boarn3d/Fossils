@@ -1127,40 +1127,117 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
                 assert b"CRLF" in fmt_proc.stderr
 
 
-def test_export_preserves_lf_under_autocrlf_while_crlf_worktree_fails_verify(
+def test_mixed_lf_crlf_binary_without_gitattributes_under_autocrlf_sync_and_export(
     tmp_git_repo: Path,
     tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
     ssh_ed25519_key: Path,
 ) -> None:
-    """`fossils export` emits exact Git LF bytes even when `core.autocrlf=true` rewrites the worktree."""
-    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
-    (tmp_git_repo / "chapter.txt").write_bytes(b"line1\nline2\n")
+    """Without `.gitattributes`, mixed LF/CRLF/binary files survive `epull --strict` under `core.autocrlf=true`,
+    `fossils export` restores exact committed bytes, manual CRLF copies fail closed in both verifiers,
+    and later CRLF commits remain distinct from earlier LF snapshots.
+    """
+    from fossils.sync import epull, epush
+
+    _recipient, age_id = age_keypair
+    lf_bytes = b"alpha\nbeta\n"
+    crlf_bytes = b"row1\r\nrow2\r\n"
+    bin_bytes = b"\x89PNG\r\n\x1a\n\x00\x01\r\nend"
+
+    # Device A (no .gitattributes): commit LF text, intentional CRLF text, and binary with CRLF + 0x1A.
+    write_config(
+        tmp_git_repo,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[age_id],
+    )
+    (tmp_git_repo / "lf.txt").write_bytes(lf_bytes)
+    (tmp_git_repo / "intentional_crlf.txt").write_bytes(crlf_bytes)
+    (tmp_git_repo / "blob.bin").write_bytes(bin_bytes)
     _git(tmp_git_repo, "add", "-A")
-    _git(tmp_git_repo, "commit", "-m", "lf commit")
+    _git(tmp_git_repo, "commit", "-m", "v1 mixed lf crlf binary")
     c1 = _git(tmp_git_repo, "rev-parse", "HEAD")
 
-    repo = Repo.open(tmp_git_repo)
-    cfg = Config.from_repo(repo)
+    repo_a = Repo.open(tmp_git_repo)
+    cfg_a = Config.from_repo(repo_a)
     backend = FakeOtsBackend(block_height=899000, confirmed=True)
-    stamp(repo, cfg, ots_backend=backend)
-    stamp(repo, cfg, update_only=True, ots_backend=backend)
+    stamp(repo_a, cfg_a, ots_backend=backend)
+    rep1 = stamp(repo_a, cfg_a, update_only=True, ots_backend=backend)
+    m1_hex = rep1.admitted[0][0]
+    epush(repo_a, cfg_a)
 
-    # Enable `core.autocrlf=true` and re-checkout so the working tree holds CRLF bytes.
-    _git(tmp_git_repo, "config", "core.autocrlf", "true")
-    (tmp_git_repo / "chapter.txt").unlink()
-    _git(tmp_git_repo, "checkout", "--", "chapter.txt")
-    assert (tmp_git_repo / "chapter.txt").read_bytes() == b"line1\r\nline2\r\n"
+    # Device B has NO .gitattributes and simulates Git for Windows default `core.autocrlf=true`.
+    dev_b = tmp_path / "dev_b_autocrlf"
+    dev_b.mkdir()
+    _git(dev_b, "init", "-b", "main")
+    _git(dev_b, "config", "core.autocrlf", "true")
+    _git(dev_b, "config", "core.longpaths", "true")
+    _git(dev_b, "config", "user.name", "Author")
+    _git(dev_b, "config", "user.email", "author@example.com")
+    write_config(
+        dev_b,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[age_id],
+    )
+    repo_b = Repo.open(dev_b)
+    cfg_b = Config.from_repo(repo_b)
+    pull_res = epull(repo_b, cfg_b, strict=True, ots_backend=backend)
+    assert pull_res.work_status == "checked_out"
 
-    # `fossils export` reads raw Git blobs directly and passes verification untouched.
-    out_dir = tmp_path / "exported"
-    export_proof(repo, cfg, version=c1[:8], dest=out_dir, ots_backend=backend)
-    assert (out_dir / "work" / "chapter.txt").read_bytes() == b"line1\nline2\n"
-    vr = verify_proof_dir(out_dir / "proof", work_dir=out_dir / "work", ots_backend=backend)
-    assert vr.work_verified is True
+    # Git rewrote text `lf.txt` to CRLF in the worktree, while leaving binary `blob.bin` intact.
+    assert (dev_b / "lf.txt").read_bytes() == b"alpha\r\nbeta\r\n"
+    assert (dev_b / "blob.bin").read_bytes() == bin_bytes
 
-    # Manually copying the CRLF working tree fails closed on exact-byte verification.
-    manual_copy = tmp_path / "manual_crlf_copy"
-    manual_copy.mkdir()
-    (manual_copy / "chapter.txt").write_bytes((tmp_git_repo / "chapter.txt").read_bytes())
+    # Full and selective `fossils export` on Device B still recover exact committed bytes.
+    full_out = tmp_path / "exported_full"
+    export_proof(repo_b, cfg_b, version=c1[:8], dest=full_out, ots_backend=backend)
+    assert (full_out / "work" / "lf.txt").read_bytes() == lf_bytes
+    assert (full_out / "work" / "intentional_crlf.txt").read_bytes() == crlf_bytes
+    assert (full_out / "work" / "blob.bin").read_bytes() == bin_bytes
+    assert verify_proof_dir(full_out / "proof", work_dir=full_out / "work", ots_backend=backend).work_verified
+    assert run_verify_md_merkle_script(full_out).returncode == 0
+
+    sel_out = tmp_path / "exported_sel"
+    export_proof(repo_b, cfg_b, version=m1_hex[:8], dest=sel_out, only=["lf.txt"], ots_backend=backend)
+    assert (sel_out / "work" / "lf.txt").read_bytes() == lf_bytes
+    assert verify_proof_dir(sel_out / "proof", work_dir=sel_out / "work", ots_backend=backend).work_verified
+    assert run_verify_md_merkle_script(sel_out).returncode == 0
+
+    # Replacing `lf.txt` with the CRLF worktree copy fails closed in BOTH verifiers (full & selective).
+    (full_out / "work" / "lf.txt").write_bytes((dev_b / "lf.txt").read_bytes())
     with pytest.raises(VerificationError, match="digest mismatch"):
-        verify_proof_dir(out_dir / "proof", work_dir=manual_copy, ots_backend=backend)
+        verify_proof_dir(full_out / "proof", work_dir=full_out / "work", ots_backend=backend)
+    assert run_verify_md_merkle_script(full_out).returncode != 0
+
+    (sel_out / "work" / "lf.txt").write_bytes((dev_b / "lf.txt").read_bytes())
+    with pytest.raises(VerificationError):
+        verify_proof_dir(sel_out / "proof", work_dir=sel_out / "work", ots_backend=backend)
+    assert run_verify_md_merkle_script(sel_out).returncode != 0
+
+    # Later commit rewrites `lf.txt` to CRLF in Git (exact-byte fidelity): produces a distinct digest,
+    # while the earlier LF snapshot remains independently exportable and verifiable.
+    (tmp_git_repo / "lf.txt").write_bytes(b"alpha\r\nbeta\r\n")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "v2 editor converted lf to crlf")
+    c2 = _git(tmp_git_repo, "rev-parse", "HEAD")
+    backend.block_height = 899001
+    stamp(repo_a, cfg_a, ots_backend=backend)
+    rep2 = stamp(repo_a, cfg_a, update_only=True, ots_backend=backend)
+    m2_hex = rep2.admitted[0][0]
+    assert m2_hex != m1_hex
+
+    v1_again = tmp_path / "v1_from_history"
+    export_proof(repo_a, cfg_a, version=m1_hex[:8], dest=v1_again, ots_backend=backend)
+    assert (v1_again / "work" / "lf.txt").read_bytes() == lf_bytes
+    assert verify_proof_dir(v1_again / "proof", work_dir=v1_again / "work", ots_backend=backend).work_verified
+
+    v2_out = tmp_path / "v2_crlf_faithful"
+    export_proof(repo_a, cfg_a, version=c2[:8], dest=v2_out, ots_backend=backend)
+    assert (v2_out / "work" / "lf.txt").read_bytes() == b"alpha\r\nbeta\r\n"
+    assert verify_proof_dir(v2_out / "proof", work_dir=v2_out / "work", ots_backend=backend).work_verified
