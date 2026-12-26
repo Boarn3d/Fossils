@@ -13,7 +13,7 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from fossils.git import ConfigError, FossilsError, VerificationError, redact_url
 from fossils.ots._http import (
@@ -112,19 +112,6 @@ def parse_raw_block_header(
     )
 
 
-def _http_get_bytes(
-    url: str,
-    *,
-    timeout: float = HTTP_TIMEOUT_SECONDS,
-    allow_http: bool = False,
-) -> bytes:
-    data = http_request(
-        url, method="GET", timeout=timeout, max_bytes=MAX_HTTP_BYTES, allow_http=allow_http
-    )
-    assert data is not None
-    return data
-
-
 def _fetch_esplora_header(
     label: str,
     base_url: str,
@@ -134,16 +121,17 @@ def _fetch_esplora_header(
     allow_http: bool = False,
 ) -> BlockHeader:
     base = base_url.rstrip("/")
-    hash_text = _http_get_bytes(
-        f"{base}/block-height/{height}", timeout=timeout, allow_http=allow_http
+    http_policy: Literal["none", "localhost"] = "localhost" if allow_http else "none"
+    hash_text = http_request(
+        f"{base}/block-height/{height}", timeout=timeout, allow_http=http_policy
     ).decode("ascii", errors="strict").strip()
     if _HEX64_RE.fullmatch(hash_text) is None:
         raise VerificationError(
             f"invalid block hash returned by {label}: {sanitize_remote_text(hash_text)!r}"
         )
 
-    header_hex = _http_get_bytes(
-        f"{base}/block/{hash_text}/header", timeout=timeout, allow_http=allow_http
+    header_hex = http_request(
+        f"{base}/block/{hash_text}/header", timeout=timeout, allow_http=http_policy
     ).decode("ascii", errors="strict").strip()
     if _HEX160_RE.fullmatch(header_hex) is None:
         raise VerificationError(f"invalid 80-byte block header hex returned by {label}")
@@ -158,7 +146,7 @@ def _fetch_esplora_header(
 def _fetch_blockcypher_header(height: int, timeout: float) -> BlockHeader:
     label = "blockcypher.com"
     url = f"https://api.blockcypher.com/v1/btc/main/blocks/{height}?txstart=1&limit=1"
-    raw = _http_get_bytes(url, timeout=timeout)
+    raw = http_request(url, timeout=timeout)
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -360,7 +348,7 @@ class BitcoinCoreRpcVerifier:
             ),
         )
         self._url = rpc_url
-        self._allow_http = parsed.scheme == "http"
+        self._allow_http: Literal["none", "private"] = "private" if parsed.scheme == "http" else "none"
         self._cookie_path = cookie_path
         self._rpc_user = rpc_user
         self._rpc_password = rpc_password
@@ -415,7 +403,6 @@ class BitcoinCoreRpcVerifier:
             bypass_proxy=True,
             error_context=f"Bitcoin Core RPC {method} at {redact_url(self._url)}",
         )
-        assert raw is not None
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:

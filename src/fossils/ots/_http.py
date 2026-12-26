@@ -24,6 +24,14 @@ _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")  # Tailscale / RFC 6598
 _PRIVATE_RPC_HOST_SUFFIXES = (".local", ".lan", ".home.arpa", ".ts.net")
 
 
+class HttpStatusError(FossilsError):
+    """Non-200 HTTP status returned by a remote endpoint."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 def sanitize_remote_text(text: str, *, max_len: int = 256) -> str:
     """Redact URL credentials, escape terminal control characters, and bound error length."""
     cleaned = redact_url(text)
@@ -159,17 +167,16 @@ def http_request(
     body: bytes | None = None,
     timeout: float = HTTP_TIMEOUT_SECONDS,
     max_bytes: int = MAX_HTTP_BYTES,
-    allow_404: bool = False,
-    allow_http: bool = False,
+    allow_http: Literal["none", "localhost", "private", "any"] = "none",
     bypass_proxy: bool = False,
     error_context: str | None = None,
-) -> bytes | None:
+) -> bytes:
     """Execute a hardened, redirect-free, size- and total-time-bounded HTTP(S) request."""
     parsed = parse_and_validate_url(
         url,
         error_cls=FossilsError,
         allow_query_fragment=True,
-        allow_http="any" if allow_http else "none",
+        allow_http=allow_http,
     )
 
     req_headers = {"User-Agent": _USER_AGENT}
@@ -177,7 +184,7 @@ def http_request(
         req_headers.update(headers)
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     opener = _build_hardened_opener(
-        allow_http=allow_http,
+        allow_http=(parsed.scheme == "http"),
         bypass_proxy=bypass_proxy,
         allow_https=(parsed.scheme == "https"),
     )
@@ -186,10 +193,8 @@ def http_request(
 
     try:
         with opener.open(req, timeout=timeout) as resp:
-            if allow_404 and resp.status == 404:
-                return None
             if resp.status != 200:
-                raise FossilsError(f"HTTP {resp.status} from {label}")
+                raise HttpStatusError(resp.status, f"HTTP {resp.status} from {label}")
             buf = bytearray()
             while True:
                 remaining = deadline - time.monotonic()
@@ -207,9 +212,7 @@ def http_request(
     except FossilsError:
         raise
     except urllib.error.HTTPError as exc:
-        if allow_404 and exc.code == 404:
-            return None
-        raise FossilsError(f"HTTP {exc.code} from {label}") from exc
+        raise HttpStatusError(exc.code, f"HTTP {exc.code} from {label}") from exc
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         raise FossilsError(f"request failed for {label}: {sanitize_remote_text(str(exc))}") from exc
     return bytes(buf)
