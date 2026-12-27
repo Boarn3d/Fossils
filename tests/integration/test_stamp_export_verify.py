@@ -79,7 +79,13 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     backend.confirmed = True
     rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert len(rep2.admitted) == 1
-    admitted_h, pid_later, admitted_height = rep2.admitted[0]
+    admitted = rep2.admitted[0]
+    admitted_h, pid_later, admitted_height = (
+        admitted.digest_hex,
+        admitted.proof_id,
+        admitted.block_height,
+    )
+    assert admitted.commit_oid == v1_oid
     assert admitted_h == v1_hex
     assert admitted_height == 820000
 
@@ -556,6 +562,84 @@ def test_cli_stamp_update_strict_exit_codes_and_precedence(
     capsys.readouterr()
 
 
+def test_cli_stamp_update_aligned_output_omits_empty_sections(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`stamp --update` prints aligned commit summaries for admitted/pending and hides 0-count sections."""
+
+    class _PerReceiptBackend(FakeOtsBackend):
+        def __init__(self) -> None:
+            super().__init__(block_height=840100, confirmed=False)
+            self.actions: dict[bytes, str] = {}
+
+        def upgrade(self, ots_bytes: bytes) -> bytes:
+            action = self.actions.get(ots_bytes, "pending")
+            if action == "network":
+                raise FossilsError("calendar timeout")
+            if action == "confirm":
+                return make_fake_ots_proof(self._pending_to_signed[ots_bytes], block_height=self.block_height)
+            return ots_bytes
+
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    backend = _PerReceiptBackend()
+    monkeypatch.setattr("fossils.stamp.build_ots_backend", lambda *_a, **_k: backend)
+    monkeypatch.chdir(tmp_git_repo)
+
+    repo = Repo.open(tmp_git_repo)
+    pending_root = repo.common_dir / "fossils" / "pending"
+    commits: list[str] = []
+    ots_blobs: list[bytes] = []
+    for idx, msg in enumerate(("first release", "second draft", "third draft")):
+        (tmp_git_repo / "work.txt").write_bytes(f"body-{idx}\n".encode())
+        _git(tmp_git_repo, "add", "work.txt")
+        _git(tmp_git_repo, "commit", "-m", msg)
+        oid = _git(tmp_git_repo, "rev-parse", "HEAD")
+        if idx == 0:
+            _git(tmp_git_repo, "tag", "v1.0", oid)
+        commits.append(oid)
+        before = {p.name for p in pending_root.iterdir()} if pending_root.is_dir() else set()
+        assert main(["stamp"]) == 0
+        capsys.readouterr()
+        req_dir = next(p for p in pending_root.iterdir() if p.name not in before)
+        ots_blobs.append((req_dir / "signed.ots").read_bytes())
+
+    # 1. All waiting: no `admitted:` section, header carries `(waiting for Bitcoin)`.
+    assert main(["stamp", "--update"]) == 0
+    out_wait = capsys.readouterr().out
+    assert "admitted:" not in out_wait
+    assert "pending: 3 (waiting for Bitcoin)" in out_wait
+    assert f"[{commits[0][:8]}] (v1.0)  first release" in out_wait
+    assert f"[{commits[1][:8]}]  second draft" in out_wait
+    assert "next:" not in out_wait
+
+    # 2. Mixed: 1 admitted + 1 waiting + 1 deferred error.
+    backend.actions[ots_blobs[0]] = "confirm"
+    backend.actions[ots_blobs[2]] = "network"
+    assert main(["stamp", "--update"]) == 0
+    out_mixed = capsys.readouterr().out
+    assert "admitted: 1\n" in out_mixed
+    assert f"[{commits[0][:8]}] (v1.0)  first release  (block 840100, proof " in out_mixed
+    assert "pending: 2\n" in out_mixed
+    assert f"[{commits[1][:8]}]  second draft  (waiting for Bitcoin)" in out_mixed
+    assert f"[{commits[2][:8]}]  third draft  (upgrade deferred: calendar timeout)" in out_mixed
+    assert "warning:" not in out_mixed
+    assert "next:" not in out_mixed
+
+    # 3. Remaining 2 confirm: `pending:` section omitted completely.
+    backend.actions[ots_blobs[1]] = "confirm"
+    backend.actions[ots_blobs[2]] = "confirm"
+    assert main(["stamp", "--update"]) == 0
+    out_done = capsys.readouterr().out
+    assert "admitted: 2\n" in out_done
+    assert "pending:" not in out_done
+    assert f"[{commits[1][:8]}]  second draft  (block 840100, proof " in out_done
+    assert f"[{commits[2][:8]}]  third draft  (block 840100, proof " in out_done
+    assert "next:" not in out_done
+
+
 def test_selective_disclosure_repo_and_standalone_dir_and_verify_md(
     tmp_git_repo: Path,
     tmp_path: Path,
@@ -810,7 +894,8 @@ def test_stamp_deduplicates_per_signer_allowing_key_rotation_and_cosigning(
     backend.confirmed = True
     r_a_admit = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
     assert len(r_a_admit.admitted) == 1
-    m_hex, pid_a, _ = r_a_admit.admitted[0]
+    m_hex = r_a_admit.admitted[0].digest_hex
+    pid_a = r_a_admit.admitted[0].proof_id
 
     r_a_reuse = stamp(repo, Config.from_repo(repo), ots_backend=backend)
     assert r_a_reuse.reused_proof_hash == m_hex
@@ -831,7 +916,7 @@ def test_stamp_deduplicates_per_signer_allowing_key_rotation_and_cosigning(
     backend.confirmed = True
     r_b_admit = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
     assert len(r_b_admit.admitted) == 1
-    _, pid_b, _ = r_b_admit.admitted[0]
+    pid_b = r_b_admit.admitted[0].proof_id
     assert pid_b != pid_a
 
     # Both proofs now coexist under proofs/merkle-v1/<M>/, and key B is now idempotent too.
@@ -916,13 +1001,13 @@ def test_export_signer_selects_requested_proof_for_multi_signer_snapshot(
     write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     stamp(repo, Config.from_repo(repo), ots_backend=backend)
     r_a = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
-    pid_a = r_a.admitted[0][1]
+    pid_a = r_a.admitted[0].proof_id
 
     backend.block_height = 897010
     write_config(tmp_git_repo, signing_key=key_b, trusted_fingerprints=[fp_a])
     stamp(repo, Config.from_repo(repo), ots_backend=backend)
     r_b = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
-    pid_b = r_b.admitted[0][1]
+    pid_b = r_b.admitted[0].proof_id
     assert pid_a != pid_b
 
     cfg = Config.from_repo(repo)
@@ -1287,7 +1372,7 @@ def test_mixed_lf_crlf_binary_without_gitattributes_under_autocrlf_sync_and_expo
     backend = FakeOtsBackend(block_height=899000, confirmed=True)
     stamp(repo_a, cfg_a, ots_backend=backend)
     rep1 = stamp(repo_a, cfg_a, update_only=True, ots_backend=backend)
-    m1_hex = rep1.admitted[0][0]
+    m1_hex = rep1.admitted[0].digest_hex
     epush(repo_a, cfg_a)
 
     # Device B has NO .gitattributes and simulates Git for Windows default `core.autocrlf=true`.
@@ -1350,7 +1435,7 @@ def test_mixed_lf_crlf_binary_without_gitattributes_under_autocrlf_sync_and_expo
     backend.block_height = 899001
     stamp(repo_a, cfg_a, ots_backend=backend)
     rep2 = stamp(repo_a, cfg_a, update_only=True, ots_backend=backend)
-    m2_hex = rep2.admitted[0][0]
+    m2_hex = rep2.admitted[0].digest_hex
     assert m2_hex != m1_hex
 
     v1_again = tmp_path / "v1_from_history"
@@ -1448,7 +1533,7 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
     rep_mixed = stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert len(upgrade_calls) == 1
     assert len(rep_mixed.admitted) == 1
-    assert rep_mixed.admitted[0][2] == 880000
+    assert rep_mixed.admitted[0].block_height == 880000
     assert rep_mixed.pending_remaining == (req1,)
     assert [err.request_id for err in rep_mixed.upgrade_errors] == [req1]
     assert rep_mixed.strict_update_exit_code() == VerificationError.exit_code

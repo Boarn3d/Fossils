@@ -797,7 +797,7 @@ def test_whitespace_paths_end_to_end_across_stamp_sync_publish_export_search(
     stamp(repo_a, cfg_a, ots_backend=backend)
     rep = stamp(repo_a, cfg_a, update_only=True, ots_backend=backend)
     assert len(rep.admitted) == 1
-    m_hex = rep.admitted[0][0]
+    m_hex = rep.admitted[0].digest_hex
 
     # 2. Encrypted epush + fresh-device epull --strict (age + age-keygen + bundle on space paths).
     push_res = epush(repo_a, cfg_a)

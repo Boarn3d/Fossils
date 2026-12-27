@@ -481,8 +481,9 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     backend.confirmed = True
     rep_done = stamp(repo, cfg, update_only=True, ots_backend=backend)
     assert len(rep_done.admitted) == 1
-    assert rep_done.admitted[0][0] == expected_h
-    assert rep_done.admitted[0][2] == 801000
+    assert rep_done.admitted[0].digest_hex == expected_h
+    assert rep_done.admitted[0].block_height == 801000
+    assert rep_done.admitted[0].commit_oid == c1
     assert rep_done.pending_remaining == ()
     assert git(tmp_git_repo, "for-each-ref", PENDING_REF_PREFIX) == ""
     assert list((repo.common_dir / "fossils" / "pending").iterdir()) == []
@@ -613,8 +614,8 @@ def test_stamp_calls_verify_strict_once_and_isolates_corrupt_pending(
     # Healthy pending must be admitted with exactly ONE verify_strict call (no duplicate call).
     assert backend.verify_strict_calls == 1
     assert len(rep2.admitted) == 1
-    assert rep2.admitted[0][0] == expected_h
-    assert rep2.admitted[0][2] == 805000
+    assert rep2.admitted[0].digest_hex == expected_h
+    assert rep2.admitted[0].block_height == 805000
 
     # Corrupt pending must be preserved in pending_remaining and reported in upgrade_errors.
     assert rep2.pending_remaining == ("000-corrupt",)

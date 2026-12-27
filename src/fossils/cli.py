@@ -11,16 +11,17 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 from fossils import __version__
 from fossils.config import Config, annotate_blank_config, format_config
 from fossils.export import export_proof, export_proof_from_dir, verify_proof_dir
 from fossils.fsck import format_fsck, run_fsck
-from fossils.git import ConfigError, FossilsError, Repo, redact_url
+from fossils.git import CommitSummary, ConfigError, FossilsError, Repo, redact_url
 from fossils.ots import build_ots_backend
 from fossils.publish import publish_proofs
+from fossils.records import format_aligned_commit
 from fossils.search import format_search_report, search_repo, write_search_csv
 from fossils.signing import (
     derive_public_key,
@@ -28,7 +29,13 @@ from fossils.signing import (
     resolve_signing_key_path,
     trusted_fingerprint_set,
 )
-from fossils.stamp import StampReport, list_pending_ids, stamp
+from fossils.stamp import (
+    PendingSummary,
+    StampReport,
+    list_pending_entries,
+    list_pending_ids,
+    stamp,
+)
 from fossils.status import collect_status, format_status
 from fossils.sync import epull, epush
 
@@ -227,11 +234,32 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _format_stamp_report(report: StampReport, *, signer_fp: str | None = None) -> str:
+def _format_stamp_report(
+    report: StampReport,
+    *,
+    commits: Mapping[str, CommitSummary] | None = None,
+    pending_by_id: Mapping[str, PendingSummary] | None = None,
+    signer_fp: str | None = None,
+) -> str:
+    commit_map = commits or {}
+    pending_map = pending_by_id or {}
+    errors_by_id = {err.request_id: err for err in report.upgrade_errors}
     lines: list[str] = []
+
+    if report.admitted:
+        lines.append(f"admitted: {len(report.admitted)}")
+        for item in report.admitted:
+            commit = commit_map.get(item.commit_oid)
+            head = (
+                format_aligned_commit(item.digest_hex[:8], commit)
+                if commit is not None
+                else f"{item.digest_hex[:8]}  [{item.commit_oid[:8]}]"
+            )
+            lines.append(
+                f"  - {head}  (block {item.block_height}, proof {item.proof_id[:8]})"
+            )
+
     commit_short = report.target_commit_oid[:8] if report.target_commit_oid else None
-    for m_hex, proof_id, height in report.admitted:
-        lines.append(f"admitted: merkle-v1/{m_hex} proof={proof_id} (Bitcoin block {height})")
     if report.created_request_id is not None:
         detail = (
             f"commit {commit_short}, merkle-v1/{report.target_digest_hex}"
@@ -251,13 +279,40 @@ def _format_stamp_report(report: StampReport, *, signer_fp: str | None = None) -
         lines.append(f"already pending: {report.reused_pending_id} ({detail})")
     if signer_fp is not None:
         lines.append(f"signer: {signer_fp}")
-    for err in report.upgrade_errors:
-        lines.append(f"warning: pending {err.request_id} upgrade deferred ({err.message})")
+
     if report.pending_remaining:
-        lines.append(
-            f"pending remaining ({len(report.pending_remaining)}): "
-            + ", ".join(report.pending_remaining)
+        has_errors = any(req_id in errors_by_id for req_id in report.pending_remaining)
+        header = (
+            f"pending: {len(report.pending_remaining)}"
+            if has_errors
+            else f"pending: {len(report.pending_remaining)} (waiting for Bitcoin)"
         )
+        lines.append(header)
+        for req_id in report.pending_remaining:
+            entry = pending_map.get(req_id)
+            commit = (
+                commit_map.get(entry.commit_oid)
+                if entry is not None and entry.commit_oid is not None
+                else None
+            )
+            short_id = entry.digest_hex[:8] if entry is not None and entry.digest_hex else req_id
+            if commit is not None:
+                head = format_aligned_commit(short_id, commit)
+            elif entry is not None and entry.commit_oid is not None:
+                head = f"{short_id}  [{entry.commit_oid[:8]}] (commit missing)"
+            else:
+                head = short_id
+            err = errors_by_id.get(req_id)
+            if err is not None:
+                lines.append(f"  - {head}  (upgrade deferred: {err.message})")
+            elif has_errors:
+                lines.append(f"  - {head}  (waiting for Bitcoin)")
+            else:
+                lines.append(f"  - {head}")
+    for err in report.upgrade_errors:
+        if err.request_id not in report.pending_remaining:
+            lines.append(f"warning: pending {err.request_id} upgrade deferred ({err.message})")
+
     if report.created_request_id is not None or report.reused_pending_id is not None:
         lines.append(
             "note: local pending receipt waiting for Bitcoin confirmation (not uploaded by epush)."
@@ -384,7 +439,26 @@ def _cmd_stamp(args: argparse.Namespace) -> int:
         signer_fp = public_key_fingerprint(
             derive_public_key(resolve_signing_key_path(repo, cfg.signing_key))
         )
-    print(_format_stamp_report(report, signer_fp=signer_fp))
+    pending_by_id = (
+        {entry.request_id: entry for entry in list_pending_entries(repo)}
+        if report.pending_remaining
+        else {}
+    )
+    commit_oids = [item.commit_oid for item in report.admitted]
+    commit_oids.extend(
+        entry.commit_oid
+        for req_id in report.pending_remaining
+        if (entry := pending_by_id.get(req_id)) is not None and entry.commit_oid is not None
+    )
+    commits = repo.commit_summaries(commit_oids) if commit_oids else {}
+    print(
+        _format_stamp_report(
+            report,
+            commits=commits,
+            pending_by_id=pending_by_id,
+            signer_fp=signer_fp,
+        )
+    )
     return report.strict_update_exit_code() if args.strict else 0
 
 

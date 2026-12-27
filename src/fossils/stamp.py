@@ -61,6 +61,16 @@ _PENDING_META_MAX_BYTES = 4096
 
 
 @dataclass(frozen=True)
+class AdmittedProof:
+    """One pending receipt freshly verified and admitted to `refs/fossils/records`."""
+
+    digest_hex: str
+    proof_id: str
+    block_height: int
+    commit_oid: str
+
+
+@dataclass(frozen=True)
 class UpgradeError:
     """One failed pending receipt upgrade attempt."""
 
@@ -73,7 +83,7 @@ class UpgradeError:
 class StampReport:
     """Summary returned by `stamp()`."""
 
-    admitted: tuple[tuple[str, str, int], ...] = ()
+    admitted: tuple[AdmittedProof, ...] = ()
     pending_remaining: tuple[str, ...] = ()
     upgrade_errors: tuple[UpgradeError, ...] = ()
     created_request_id: str | None = None
@@ -181,7 +191,7 @@ class PendingReceipt:
 class _PendingAdvanceOutcome:
     """Result of attempting to advance one local pending entry."""
 
-    admitted: tuple[str, str, int] | None = None
+    admitted: AdmittedProof | None = None
     receipt: PendingReceipt | None = None
     error: UpgradeError | None = None
 
@@ -388,7 +398,15 @@ def _advance_pending_item(
     with contextlib.suppress(FossilsError):
         repo.update_refs_atomic([(receipt.pending_ref, None, "")])
     rmtree_force(req_dir, ignore_errors=True)
-    return _PendingAdvanceOutcome(admitted=(m_hex, proof_id, block_height), receipt=receipt)
+    return _PendingAdvanceOutcome(
+        admitted=AdmittedProof(
+            digest_hex=m_hex,
+            proof_id=proof_id,
+            block_height=block_height,
+            commit_oid=receipt.commit_oid,
+        ),
+        receipt=receipt,
+    )
 
 
 def stamp(
@@ -403,7 +421,7 @@ def stamp(
     with repo.lock("stamp.lock"):
         backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
 
-        admitted: list[tuple[str, str, int]] = []
+        admitted: list[AdmittedProof] = []
         pending_remaining: list[str] = []
         upgrade_errors: list[UpgradeError] = []
         pending_keys: dict[tuple[str, str], str] = {}
