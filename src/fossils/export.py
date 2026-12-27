@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import stat
 import tempfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -77,12 +78,6 @@ class VerifyResult:
     verified_by: str | None = None
 
 
-def _current_umask() -> int:
-    mask = os.umask(0o077)
-    os.umask(mask)
-    return mask
-
-
 def _write_file(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
@@ -91,10 +86,17 @@ def _write_file(path: Path, data: bytes) -> None:
 class _ExportStage:
     """Scoped atomic staging directory for evidence export with automatic rollback on exit."""
 
-    def __init__(self, dest: Path, dest_resolved: Path, stage_dir: Path) -> None:
+    def __init__(
+        self,
+        dest: Path,
+        dest_resolved: Path,
+        stage_dir: Path,
+        target_mode: int | None = None,
+    ) -> None:
         self.dest = dest
         self.dest_resolved = dest_resolved
         self.stage_dir = stage_dir
+        self.target_mode = target_mode
         self.work_dir = stage_dir / "work"
         self.work_dir.mkdir()
         self._committed = False
@@ -103,20 +105,25 @@ class _ExportStage:
     @contextlib.contextmanager
     def open(cls, dest: Path) -> Iterator[_ExportStage]:
         dest_resolved = dest.resolve()
+        target_mode: int | None = None
         if dest.exists() or dest.is_symlink():
             if dest.is_symlink() or not dest.is_dir() or any(dest.iterdir()):
                 raise ConfigError(
                     f"export destination must not exist or must be an empty directory: {dest}"
                 )
+            if os.name == "posix":
+                target_mode = 0o700 & stat.S_IMODE(dest.lstat().st_mode)
         dest_resolved.parent.mkdir(parents=True, exist_ok=True)
+        # Keep staging private (0o700 from mkdtemp) and never widen export permissions.
         stage_dir = Path(tempfile.mkdtemp(prefix=".fossils-export-", dir=dest_resolved.parent))
-        if os.name == "posix":
-            stage_dir.chmod(0o755 & ~_current_umask())
-        stage = cls(dest, dest_resolved, stage_dir)
+        stage = cls(dest, dest_resolved, stage_dir, target_mode=target_mode)
         try:
             yield stage
         finally:
             if not stage._committed:
+                if os.name == "posix":
+                    with contextlib.suppress(OSError):
+                        stage.stage_dir.chmod(0o700)
                 rmtree_force(stage.stage_dir, ignore_errors=True)
 
     def commit(self, materials: ProofMaterials, inclusion_bytes: bytes | None) -> None:
@@ -132,6 +139,8 @@ class _ExportStage:
         if inclusion_bytes is not None:
             _write_file(proof_dir / INCLUSION_FILENAME, inclusion_bytes)
         _write_file(self.stage_dir / "VERIFY.md", VERIFY_MD.encode("utf-8"))
+        if self.target_mode is not None and self.target_mode != 0o700:
+            self.stage_dir.chmod(self.target_mode)
 
         try:
             self.stage_dir.replace(self.dest_resolved)

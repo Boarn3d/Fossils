@@ -1537,3 +1537,69 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
     assert rep_mixed.pending_remaining == (req1,)
     assert [err.request_id for err in rep_mixed.upgrade_errors] == [req1]
     assert rep_mixed.strict_update_exit_code() == VerificationError.exit_code
+
+
+def test_export_preserves_restrictive_dir_mode_and_defaults_private(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Exported directories default to 0o700 and never widen an existing empty directory's mode."""
+    if os.name != "posix":
+        pytest.skip("POSIX directory mode bits only")
+
+    import stat
+
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    (tmp_git_repo / "secret.txt").write_text("private draft\n", encoding="utf-8")
+    (tmp_git_repo / "public.txt").write_text("shareable excerpt\n", encoding="utf-8")
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "v1")
+    v1_oid = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=885000, confirmed=True)
+    stamp(repo, cfg, ots_backend=backend)
+    stamp(repo, cfg, update_only=True, ots_backend=backend)
+
+    dest_new = tmp_path / "export_new"
+    dest_full_0700 = tmp_path / "export_full_0700"
+    dest_sel_0700 = tmp_path / "export_sel_0700"
+    dest_dir_0700 = tmp_path / "export_from_dir_0700"
+    dest_wide_0755 = tmp_path / "export_wide_0755"
+    dest_ro_0500 = tmp_path / "export_ro_0500"
+
+    old_umask = os.umask(0o022)
+    try:
+        dest_full_0700.mkdir(mode=0o700)
+        dest_sel_0700.mkdir(mode=0o700)
+        dest_dir_0700.mkdir(mode=0o700)
+        dest_wide_0755.mkdir(mode=0o755)
+        dest_ro_0500.mkdir(mode=0o500)
+
+        export_proof(repo, cfg, version=v1_oid, dest=dest_new, ots_backend=backend)
+        export_proof(repo, cfg, version=v1_oid, dest=dest_full_0700, ots_backend=backend)
+        export_proof(
+            repo, cfg, version=v1_oid, dest=dest_sel_0700, only=["public.txt"], ots_backend=backend
+        )
+        export_proof_from_dir(
+            work_dir=dest_full_0700 / "work",
+            proof_dir=dest_full_0700 / "proof",
+            dest=dest_dir_0700,
+            only=["public.txt"],
+            ots_backend=backend,
+        )
+        export_proof(repo, cfg, version=v1_oid, dest=dest_wide_0755, ots_backend=backend)
+        export_proof(repo, cfg, version=v1_oid, dest=dest_ro_0500, ots_backend=backend)
+
+        assert stat.S_IMODE(dest_new.stat().st_mode) == 0o700
+        assert stat.S_IMODE(dest_full_0700.stat().st_mode) == 0o700
+        assert stat.S_IMODE(dest_sel_0700.stat().st_mode) == 0o700
+        assert stat.S_IMODE(dest_dir_0700.stat().st_mode) == 0o700
+        assert stat.S_IMODE(dest_wide_0755.stat().st_mode) == 0o700
+        assert stat.S_IMODE(dest_ro_0500.stat().st_mode) == 0o500
+    finally:
+        os.umask(old_umask)
+        if dest_ro_0500.exists():
+            dest_ro_0500.chmod(0o700)
