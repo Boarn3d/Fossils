@@ -1499,6 +1499,95 @@ def test_two_step_header_fetchers_enforce_shared_monotonic_deadline(
     assert rpc_calls[0][0] == "getblockhash"
 
 
+def test_timestamp_clone_and_deep_trees_in_stamp_and_upgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Iterative Timestamp.clone preserves order/isolation and avoids RecursionError on deep trees."""
+    root_msg = hashlib.sha256(b"clone-order-and-isolation").digest()
+    op_a = OtsOp(OP_APPEND, b"a")
+    op_b = OtsOp(OP_APPEND, b"b")
+    att_1 = PendingAttestation("https://one.cal.example")
+    att_2 = UnknownAttestation(tag=b"\x01" * 8, payload=b"meta")
+    orig = Timestamp(
+        msg=root_msg,
+        attestations=[att_1, att_2],
+        ops={
+            op_b: Timestamp(msg=op_b.apply(root_msg), attestations=[PendingAttestation("https://b.cal.example")]),
+            op_a: Timestamp(msg=op_a.apply(root_msg), attestations=[PendingAttestation("https://a.cal.example")]),
+        },
+    )
+    cloned = orig.clone()
+    assert cloned == orig
+    assert cloned.attestations == [att_1, att_2]
+    assert list(cloned.ops.keys()) == [op_b, op_a]
+
+    # Mutating the clone at root and nested levels must not alias the original.
+    cloned.attestations.append(BitcoinAttestation(height=1))
+    cloned.ops[op_b].attestations.append(BitcoinAttestation(height=2))
+    cloned.ops[OtsOp(OP_SHA256)] = Timestamp(msg=hashlib.sha256(root_msg).digest())
+    assert orig.attestations == [att_1, att_2]
+    assert orig.ops[op_b].attestations == [PendingAttestation("https://b.cal.example")]
+    assert list(orig.ops.keys()) == [op_b, op_a]
+
+    # Path A: stamp() with two calendars returning valid depth-200 OP_SHA256 fragments.
+    cal1 = "https://cal1.example"
+    cal2 = "https://cal2.example"
+    depth = 200
+    deep_frag_1 = bytes([OP_SHA256]) * depth + PendingAttestation(cal1).serialize()
+    deep_frag_2 = (
+        OtsOp(OP_APPEND, b"2").serialize()
+        + bytes([OP_SHA256]) * (depth - 1)
+        + PendingAttestation(cal2).serialize()
+    )
+
+    def _mock_deep_stamp(cal_url: str, path: str, *, body: bytes | None = None, **_k: object) -> bytes:
+        assert path == "/digest" and body is not None
+        return deep_frag_1 if cal_url == cal1 else deep_frag_2
+
+    monkeypatch.setattr("fossils.ots.backend_native._calendar_request", _mock_deep_stamp)
+    signed = b"fossils-recursion-test-payload"
+    digest = hashlib.sha256(signed).digest()
+    stamp_backend = NativeOtsBackend(calendars=[cal1, cal2], min_calendars=2)
+    receipt = stamp_backend.stamp(signed)
+    parsed_receipt = parse_ots_proof(receipt, expected_signed_sha256=digest)
+    assert {att.uri for _, att in parsed_receipt.iter_pending_nodes()} == {cal1, cal2}
+
+    # Path B: upgrade() with a valid depth-200 .ots proof under Python's default recursion limit.
+    deep_ots = OTS_V1_SHA256_PREFIX + digest + deep_frag_1
+    leaf_msg = digest
+    for _ in range(depth):
+        leaf_msg = hashlib.sha256(leaf_msg).digest()
+    op_final = OtsOp(OP_SHA256)
+    merkle_root = op_final.apply(leaf_msg)
+    upgrade_frag = Timestamp(
+        msg=leaf_msg,
+        ops={op_final: Timestamp(msg=merkle_root, attestations=[BitcoinAttestation(1)])},
+    ).serialize()
+
+    monkeypatch.setattr(
+        "fossils.ots.backend_native._calendar_request",
+        lambda cal_url, path, **_k: upgrade_frag,
+    )
+    stub_headers = {
+        1: BlockHeader(
+            height=1,
+            block_hash=_BLOCK1_HASH,
+            merkle_root=merkle_root,
+            block_time=_BLOCK1_TIME,
+            source="stub verifier",
+        )
+    }
+    upgrade_backend = NativeOtsBackend(
+        verifier=_StubVerifier(stub_headers),
+        calendars=[cal1],
+        min_calendars=1,
+    )
+    upgraded = upgrade_backend.upgrade(deep_ots)
+    parsed_upgraded = parse_ots_proof(upgraded, expected_signed_sha256=digest)
+    assert parsed_upgraded.bitcoin_attestations() == [(1, merkle_root)]
+    assert upgrade_backend.verify_strict(signed, upgraded).block_height == 1
+
+
 @pytest.mark.live_ots
 @pytest.mark.skipif(
     not os.environ.get("FOSSILS_LIVE_OTS"),

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import concurrent.futures
-import copy
 import hashlib
 import secrets
 import urllib.parse
@@ -226,7 +225,7 @@ class NativeOtsBackend:
                         )
                     for _, pending in pending_nodes:
                         self._validate_whitelisted_pending_uri(pending.uri)
-                    candidate_commit = copy.deepcopy(commit_ts)
+                    candidate_commit = commit_ts.clone()
                     candidate_commit.merge(fragment_ts)
                     if len(candidate_commit.iter_pending_nodes()) > _MAX_PENDING_ATTESTATIONS:
                         raise VerificationError(
@@ -347,7 +346,7 @@ class NativeOtsBackend:
                     continue
 
             try:
-                candidate_root = copy.deepcopy(root)
+                candidate_root = root.clone()
                 candidate_changed = False
                 for idx, path in enumerate(node_paths):
                     target = candidate_root

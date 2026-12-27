@@ -304,6 +304,18 @@ class Timestamp:
     attestations: list[Attestation] = field(default_factory=list)
     ops: dict[OtsOp, Timestamp] = field(default_factory=dict)
 
+    def clone(self) -> Timestamp:
+        """Return an independent deep copy of this timestamp tree iteratively."""
+        root_copy = Timestamp(msg=self.msg, attestations=list(self.attestations))
+        stack: list[tuple[Timestamp, Timestamp]] = [(self, root_copy)]
+        while stack:
+            src, dst = stack.pop()
+            for op, child in src.ops.items():
+                child_copy = Timestamp(msg=child.msg, attestations=list(child.attestations))
+                dst.ops[op] = child_copy
+                stack.append((child, child_copy))
+        return root_copy
+
     def merge(self, other: Timestamp) -> bool:
         """Merge `other` into this timestamp node in-place; return True iff anything changed."""
         if other.msg != self.msg:
