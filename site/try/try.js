@@ -395,10 +395,6 @@ export function inclusionMetaBottomUp(index, treeSize) {
   return topDown.reverse();
 }
 
-export function inclusionSidesBottomUp(index, treeSize) {
-  return inclusionMetaBottomUp(index, treeSize).map((m) => m.side);
-}
-
 export function parseInclusionJson(inclusionBytes, expectedDigestLine) {
   let data;
   try {
@@ -426,7 +422,6 @@ export function parseInclusionJson(inclusionBytes, expectedDigestLine) {
     throw new Error("inclusion.json entry does not match README.md at index 6");
   }
   const stepMeta = inclusionMetaBottomUp(entry.index, data.tree_size);
-  const sides = stepMeta.map((m) => m.side);
   if (!Array.isArray(entry.audit_path) || entry.audit_path.length !== stepMeta.length) {
     throw new Error(`Expected ${stepMeta.length} audit_path sibling hashes`);
   }
@@ -441,7 +436,6 @@ export function parseInclusionJson(inclusionBytes, expectedDigestLine) {
     treeSize: data.tree_size,
     path: entry.path,
     index: entry.index,
-    sides,
     siblings,
   };
 }
@@ -474,7 +468,6 @@ export function buildCandidateBytes(originalReadmeBytes, editorText) {
 export async function computeMerklePath(
   candidateBytes,
   filePath,
-  sides,
   siblings,
   subtle = globalThis.crypto?.subtle,
 ) {
@@ -485,8 +478,8 @@ export async function computeMerklePath(
   const steps = [];
 
   for (let i = 0; i < siblings.length; i += 1) {
-    const side = sides[i];
     const sibling = siblings[i];
+    const side = sibling.side;
     const combined =
       side === "L"
         ? concatBytes(new Uint8Array([0x01]), sibling.bytes, node)
@@ -654,7 +647,6 @@ export async function verifyEvidenceBundle(files, subtle = globalThis.crypto?.su
       const origPath = await computeMerklePath(
         files.readme,
         result.inclusion.path,
-        result.inclusion.sides,
         result.inclusion.siblings,
         subtle,
       );
@@ -707,6 +699,8 @@ async function fetchBytes(url) {
 }
 
 function setupCopyButtons() {
+  const copyTimers = new WeakMap();
+
   document.addEventListener("click", async (event) => {
     const btn = event.target instanceof HTMLElement
       ? event.target.closest(".copy-btn, .node-chip[data-copy-value]")
@@ -722,18 +716,30 @@ function setupCopyButtons() {
 
     const hashSpan = btn.classList.contains("node-chip") ? btn.querySelector(".node-hash") : null;
     const labelTarget = hashSpan || btn;
-    const prev = labelTarget.textContent;
+    if (labelTarget.dataset.origLabel === undefined) {
+      labelTarget.dataset.origLabel = labelTarget.textContent ?? "";
+    }
+    const existingTimer = copyTimers.get(labelTarget);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+    }
     try {
       await navigator.clipboard.writeText(text);
       labelTarget.textContent = "Copied";
     } catch {
       labelTarget.textContent = "Failed";
     }
-    window.setTimeout(() => {
+    const pendingTimer = copyTimers.get(labelTarget);
+    if (pendingTimer !== undefined) {
+      window.clearTimeout(pendingTimer);
+    }
+    const timer = window.setTimeout(() => {
+      copyTimers.delete(labelTarget);
       if (labelTarget.textContent === "Copied" || labelTarget.textContent === "Failed") {
-        labelTarget.textContent = prev;
+        labelTarget.textContent = labelTarget.dataset.origLabel ?? "";
       }
     }, 900);
+    copyTimers.set(labelTarget, timer);
   });
 }
 
@@ -1024,7 +1030,7 @@ async function initPage() {
     }
   }
 
-  if (check.sigState === "error") {
+  if (check.sigState === "error" && check.sigReason) {
     setStatusPill(incStatus, "muted", "− Not verified");
     merkleDiagram.dataset.state = "muted";
     rootJunction.dataset.state = "muted";
@@ -1137,18 +1143,33 @@ async function initPage() {
     setStatusPill(incStatus, "pending", "… Computing…");
     merkleDiagram.dataset.state = "pending";
     rootJunction.dataset.state = "pending";
+    if (proofAnchor) proofAnchor.dataset.state = "pending";
     junctionLabel.textContent = "Computing…";
     computedRootEl.dataset.state = "pending";
     statusSummary.dataset.state = "muted";
     statusSummary.textContent = "Computing Merkle root…";
 
     const candidateBytes = buildCandidateBytes(files.readme, value);
-    const pathResult = await computeMerklePath(
-      candidateBytes,
-      check.inclusion.path,
-      check.inclusion.sides,
-      check.inclusion.siblings,
-    );
+    let pathResult;
+    try {
+      pathResult = await computeMerklePath(
+        candidateBytes,
+        check.inclusion.path,
+        check.inclusion.siblings,
+      );
+    } catch (err) {
+      if (seq !== computeSeq) return;
+      setStatusPill(incStatus, "error", "✕ Error");
+      merkleDiagram.dataset.state = "error";
+      rootJunction.dataset.state = "error";
+      if (proofAnchor) proofAnchor.dataset.state = "error";
+      junctionLabel.textContent = "✕ Merkle computation failed";
+      computedRootEl.dataset.state = "error";
+      computedRootEl.textContent = "—";
+      statusSummary.dataset.state = "error";
+      statusSummary.textContent = `Merkle computation failed: ${err instanceof Error ? err.message : String(err)}`;
+      return;
+    }
 
     if (seq !== computeSeq) return;
     applyComputedPath(pathResult, candidateBytes);
@@ -1176,13 +1197,15 @@ async function initPage() {
   });
 
   toggleBtn.addEventListener("click", () => {
+    isComposing = false;
     editor.value = togglePoemPunctuation(editor.value);
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    void scheduleRecompute();
   });
 
   restoreBtn.addEventListener("click", () => {
+    isComposing = false;
     editor.value = SAMPLE.originalPoem;
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    void scheduleRecompute();
   });
 
   window.addEventListener("resize", () => autoSizeTextarea(editor));

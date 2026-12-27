@@ -9,6 +9,8 @@ import subprocess
 import tarfile
 from pathlib import Path
 
+import pytest
+
 from fossils.merkle import parse_inclusion_json, verify_inclusion_proof
 from fossils.records import ProofMaterials, compute_proof_id, validate_digest_merkle_v1
 from fossils.signing import public_key_fingerprint, verify_signature
@@ -106,7 +108,7 @@ def test_try_js_vectors_tamper_and_fallback() -> None:
     """Run the actual browser module against all 6 test vectors, tamper cases, and Ed25519 fallback."""
     node = shutil.which("node")
     if node is None:
-        return
+        pytest.skip("node is not installed")
 
     script = r"""
 import assert from "node:assert/strict";
@@ -134,13 +136,15 @@ assert.equal(ok.sigState, "ok");
 assert.equal(ok.sigLabel, "Verified");
 assert.equal(ok.canEdit, true);
 assert.equal(ok.sampleError, null);
-assert.deepEqual(ok.inclusion.sides, ["R", "L", "L", "R", "R", "R", "R"]);
+assert.equal("sides" in ok.inclusion, false);
+assert.equal("inclusionSidesBottomUp" in mod, false);
+assert.deepEqual(ok.inclusion.siblings.map((s) => s.side), ["R", "L", "L", "R", "R", "R", "R"]);
 assert.deepEqual(ok.inclusion.siblings.map((s) => s.siblingCount), [1, 2, 4, 8, 16, 32, 6]);
 
 // 6 deterministic test vectors
 for (const [text, expectedRoot] of vectors) {
   const cand = mod.buildCandidateBytes(base.readme, text);
-  const res = await mod.computeMerklePath(cand, ok.inclusion.path, ok.inclusion.sides, ok.inclusion.siblings);
+  const res = await mod.computeMerklePath(cand, ok.inclusion.path, ok.inclusion.siblings);
   assert.equal(res.rootHex, expectedRoot, `vector mismatch for ${JSON.stringify(text)}`);
 }
 
@@ -208,6 +212,17 @@ assert.equal(mod.describeSinglePeriodSwap(base.readme, swapped), "1 byte changed
   assert.equal(r.sigState, "ok");
   assert.equal(r.proofIdMatches, false);
   assert.ok(r.sampleError);
+  assert.equal(r.canEdit, false);
+}
+
+// Tamper 6: malformed digest.merkle-v1
+{
+  const f = loadFiles();
+  f.digest = new TextEncoder().encode("not-a-valid-digest\n");
+  const r = await mod.verifyEvidenceBundle(f);
+  assert.equal(r.digest, null);
+  assert.equal(r.sigReason, "");
+  assert.match(r.sampleError, /^Invalid digest\.merkle-v1:/);
   assert.equal(r.canEdit, false);
 }
 
