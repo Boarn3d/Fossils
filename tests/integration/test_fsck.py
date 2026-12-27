@@ -499,3 +499,142 @@ def test_fsck_catches_corrupted_pending_ots_body(
     ots_file.write_bytes(valid_ots)
     report = run_fsck(repo, cfg, check_local=True, offline=True)
     assert report.local is not None and report.local.pending_healthy == 1
+
+
+def test_progress_reports_all_four_verification_loops(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+) -> None:
+    """`stamp --update`, `publish --all`, `epull`, and `fsck` report i/N progress and clear cleanly."""
+    from fossils.progress import progress_scope
+
+    _, identity = age_keypair
+    backend = FakeOtsBackend(block_height=880000, confirmed=False)
+    pub_bare = tmp_path / "pub.git"
+    pub_bare.mkdir()
+    _git(pub_bare, "init", "--bare")
+
+    dev = _init_repo(tmp_path / "dev")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="vault-enc",
+        age_identities=[identity],
+        publish_remote=pub_bare,
+        publish_branch="proofs",
+    )
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+
+    c1 = _commit(dev, "a.txt", b"v1\n", "c1")
+    stamp(repo, cfg, target=c1, ots_backend=backend)
+    c2 = _commit(dev, "a.txt", b"v2\n", "c2")
+    stamp(repo, cfg, target=c2, ots_backend=backend)
+
+    # 1. stamp --update
+    backend.confirmed = True
+    seen: list[str] = []
+    with progress_scope(seen.append):
+        stamp(repo, cfg, update_only=True, ots_backend=backend)
+    assert seen == ["updating pending 1/2...", "updating pending 2/2...", ""]
+
+    # 2. publish --all (2 new proofs -> reports 1/2, 2/2; repeat with 0 new -> emits nothing)
+    seen.clear()
+    with progress_scope(seen.append):
+        publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
+    assert seen == ["verifying proofs 1/2...", "verifying proofs 2/2...", ""]
+
+    seen.clear()
+    with progress_scope(seen.append):
+        publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
+    assert seen == []
+
+    # 3. epull onto fresh device (verifies 2 pulled records)
+    epush(repo, cfg)
+    dev2 = _init_repo(tmp_path / "dev2")
+    write_config(
+        dev2,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="vault-enc",
+        age_identities=[identity],
+    )
+    seen.clear()
+    with progress_scope(seen.append):
+        epull(Repo.open(dev2), Config.from_repo(Repo.open(dev2)), ots_backend=backend)
+    assert seen == ["verifying records 1/2...", "verifying records 2/2...", ""]
+
+    # 4. fsck (local + remote + publish prefixed cleanly)
+    seen.clear()
+    with progress_scope(seen.append):
+        run_fsck(repo, cfg, ots_backend=backend)
+    assert seen == [
+        "fsck local: verifying records 1/2...",
+        "fsck local: verifying records 2/2...",
+        "",
+        "fsck remote: verifying records 1/2...",
+        "fsck remote: verifying records 2/2...",
+        "",
+        "fsck publish: verifying proofs 1/2...",
+        "fsck publish: verifying proofs 2/2...",
+        "",
+    ]
+
+
+def test_cli_terminal_progress_respects_tty_and_term_dumb(
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI `_terminal_progress` renders `\\r` updates only on interactive non-dumb `stderr`."""
+    import io
+    import sys
+
+    from fossils.cli import main
+
+    class _TtyStringIO(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    dev = _init_repo(tmp_path / "dev")
+    write_config(dev, signing_key=ssh_ed25519_key, work_branch="main")
+    c1 = _commit(dev, "a.txt", b"hello\n", "c1")
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=881000, confirmed=False)
+    stamp(repo, cfg, target=c1, ots_backend=backend)
+
+    monkeypatch.setattr("fossils.stamp.build_ots_backend", lambda *_a, **_k: backend)
+    monkeypatch.chdir(dev)
+
+    # Non-TTY stderr -> zero output on stderr.
+    non_tty_err = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", non_tty_err)
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    assert main(["stamp", "--update"]) == 0
+    assert non_tty_err.getvalue() == ""
+
+    # TERM=dumb on TTY stderr -> zero output on stderr.
+    dumb_err = _TtyStringIO()
+    monkeypatch.setenv("TERM", "dumb")
+    monkeypatch.setattr(sys, "stderr", dumb_err)
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    assert main(["stamp", "--update"]) == 0
+    assert dumb_err.getvalue() == ""
+
+    # Interactive TTY stderr -> prints `\rupdating pending 1/1...` and clears the line cleanly.
+    tty_err = _TtyStringIO()
+    tty_out = io.StringIO()
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr(sys, "stderr", tty_err)
+    monkeypatch.setattr(sys, "stdout", tty_out)
+    assert main(["stamp", "--update"]) == 0
+    err_text = tty_err.getvalue()
+    assert "\rupdating pending 1/1..." in err_text
+    assert err_text.endswith("\r")
+    assert "pending: 1" in tty_out.getvalue()

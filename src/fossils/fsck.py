@@ -8,6 +8,7 @@ from fossils.config import Config
 from fossils.merkle import reject_git_lfs_pointers
 from fossils.git import Repo, VerificationError, WorkRepo
 from fossils.ots import OtsBackend, build_ots_backend, describe_ots_verification
+from fossils.progress import progress_prefix
 from fossils.publish import PublicAuditResult, audit_public_branch
 from fossils.records import RECORDS_REF, RecordsCommit
 from fossils.signing import trusted_fingerprint_set
@@ -198,26 +199,26 @@ def run_fsck(
 
     strict_ots = not offline
     backend = ots_backend if ots_backend is not None else build_ots_backend(config)
-    local_res = (
-        _check_local(repo, config, strict_ots=strict_ots, ots_backend=backend)
-        if do_local
-        else None
-    )
-    remote_res = (
-        _check_remote(repo, config, strict_ots=strict_ots, ots_backend=backend)
-        if do_remote
-        else None
-    )
-    publish_res = (
-        audit_public_branch(
-            repo,
-            config,
-            strict_ots=strict_ots,
-            ots_backend=backend,
-        )
-        if do_publish
-        else None
-    )
+    if do_local:
+        with progress_prefix("fsck local"):
+            local_res = _check_local(repo, config, strict_ots=strict_ots, ots_backend=backend)
+    else:
+        local_res = None
+    if do_remote:
+        with progress_prefix("fsck remote"):
+            remote_res = _check_remote(repo, config, strict_ots=strict_ots, ots_backend=backend)
+    else:
+        remote_res = None
+    if do_publish:
+        with progress_prefix("fsck publish"):
+            publish_res = audit_public_branch(
+                repo,
+                config,
+                strict_ots=strict_ots,
+                ots_backend=backend,
+            )
+    else:
+        publish_res = None
     return FsckReport(
         offline_ots=offline,
         local=local_res,

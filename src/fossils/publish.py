@@ -20,6 +20,7 @@ from fossils.git import (
 )
 from fossils.merkle import DIGEST_SCHEME
 from fossils.ots import OtsBackend, build_ots_backend
+from fossils.progress import report_progress
 from fossils.records import (
     RECORDS_REF,
     ProofMaterials,
@@ -99,21 +100,31 @@ def _select_all_proofs(
     _, local_proofs = read_proofs_subtree_batch(repo, proofs_tree)
     if not local_proofs:
         raise VerificationError("no formal proofs found in refs/fossils/records")
-    for (m_hex, pid), materials in sorted(local_proofs.items()):
-        if (m_hex, pid) in remote_proofs:
-            if remote_proofs[(m_hex, pid)] != materials:
+    to_verify: list[tuple[tuple[str, str], ProofMaterials]] = []
+    for key, materials in sorted(local_proofs.items()):
+        m_hex, pid = key
+        if key in remote_proofs:
+            if remote_proofs[key] != materials:
                 raise VerificationError(
                     f"immutable proof path conflict at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
                 )
             continue
-        verify_proof_materials(
-            materials,
-            trusted_fps=trusted_fps,
-            ots_backend=backend,
-            strict_ots=True,
-            expected_m=m_hex,
-            expected_pid=pid,
-        )
+        to_verify.append((key, materials))
+    if to_verify:
+        total = len(to_verify)
+        try:
+            for idx, ((m_hex, pid), materials) in enumerate(to_verify, 1):
+                report_progress(f"verifying proofs {idx}/{total}...")
+                verify_proof_materials(
+                    materials,
+                    trusted_fps=trusted_fps,
+                    ots_backend=backend,
+                    strict_ots=True,
+                    expected_m=m_hex,
+                    expected_pid=pid,
+                )
+        finally:
+            report_progress("")
     return local_proofs
 
 
@@ -373,15 +384,21 @@ def audit_public_branch(
                 )
         if tip.proofs:
             trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
-            for (m_hex, pid), materials in sorted(tip.proofs.items()):
-                verify_proof_materials(
-                    materials,
-                    trusted_fps=trusted_fps,
-                    ots_backend=backend,
-                    strict_ots=strict_ots,
-                    expected_m=m_hex,
-                    expected_pid=pid,
-                )
+            items = sorted(tip.proofs.items())
+            total = len(items)
+            try:
+                for idx, ((m_hex, pid), materials) in enumerate(items, 1):
+                    report_progress(f"verifying proofs {idx}/{total}...")
+                    verify_proof_materials(
+                        materials,
+                        trusted_fps=trusted_fps,
+                        ots_backend=backend,
+                        strict_ots=strict_ots,
+                        expected_m=m_hex,
+                        expected_pid=pid,
+                    )
+            finally:
+                report_progress("")
         return PublicAuditResult(
             remote_url=redact_url(target_url),
             branch=target_branch,

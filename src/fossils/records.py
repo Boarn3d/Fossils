@@ -37,6 +37,7 @@ from fossils.git import (
     hash_tree_entries,
 )
 from fossils.ots import MAX_OTS_BYTES, OtsBackend, OtsResult, build_ots_backend
+from fossils.progress import report_progress
 from fossils.signing import (
     normalize_public_key,
     public_key_fingerprint,
@@ -1044,15 +1045,20 @@ class RecordsCommit:
             self.tree.proof_blobs,
             proof_keys,
         )
-        for m_hex, pid in proof_keys:
-            verify_proof_materials(
-                materials_by_key[(m_hex, pid)],
-                trusted_fps=trusted_fps,
-                ots_backend=ots_backend,
-                strict_ots=strict_ots,
-                expected_m=m_hex,
-                expected_pid=pid,
-            )
+        total = len(proof_keys)
+        try:
+            for idx, (m_hex, pid) in enumerate(proof_keys, 1):
+                report_progress(f"verifying records {idx}/{total}...")
+                verify_proof_materials(
+                    materials_by_key[(m_hex, pid)],
+                    trusted_fps=trusted_fps,
+                    ots_backend=ots_backend,
+                    strict_ots=strict_ots,
+                    expected_m=m_hex,
+                    expected_pid=pid,
+                )
+        finally:
+            report_progress("")
 
     def validate_proofs(
         self,

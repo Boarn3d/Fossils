@@ -34,6 +34,7 @@ from fossils.ots import (
     build_ots_backend,
     parse_ots_proof,
 )
+from fossils.progress import report_progress
 from fossils.records import (
     PROOF_MAX_SIZES,
     RECORDS_REF,
@@ -429,24 +430,29 @@ def stamp(
         if pending_paths:
             trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
             pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
-            for req_dir in pending_paths:
-                outcome = _advance_pending_item(
-                    repo,
-                    req_dir,
-                    pending_refs=pending_refs,
-                    trusted_fps=trusted_fps,
-                    backend=backend,
-                )
-                if outcome.admitted is not None:
-                    admitted.append(outcome.admitted)
-                    continue
-                pending_remaining.append(req_dir.name)
-                if outcome.receipt is not None:
-                    pending_keys[
-                        (outcome.receipt.digest_hex, outcome.receipt.signer_fingerprint)
-                    ] = outcome.receipt.request_id
-                if outcome.error is not None:
-                    upgrade_errors.append(outcome.error)
+            total = len(pending_paths)
+            try:
+                for idx, req_dir in enumerate(pending_paths, 1):
+                    report_progress(f"updating pending {idx}/{total}...")
+                    outcome = _advance_pending_item(
+                        repo,
+                        req_dir,
+                        pending_refs=pending_refs,
+                        trusted_fps=trusted_fps,
+                        backend=backend,
+                    )
+                    if outcome.admitted is not None:
+                        admitted.append(outcome.admitted)
+                        continue
+                    pending_remaining.append(req_dir.name)
+                    if outcome.receipt is not None:
+                        pending_keys[
+                            (outcome.receipt.digest_hex, outcome.receipt.signer_fingerprint)
+                        ] = outcome.receipt.request_id
+                    if outcome.error is not None:
+                        upgrade_errors.append(outcome.error)
+            finally:
+                report_progress("")
 
         if update_only:
             return StampReport(

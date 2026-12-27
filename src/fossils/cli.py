@@ -8,6 +8,7 @@ import datetime
 import io
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ from fossils.fsck import format_fsck, run_fsck
 from fossils.git import CommitSummary, ConfigError, FossilsError, Repo, redact_url
 from fossils.init import run_init
 from fossils.ots import build_ots_backend
+from fossils.progress import progress_scope
 from fossils.publish import publish_proofs
 from fossils.records import format_aligned_commit
 from fossils.search import format_search_report, search_repo, write_search_csv
@@ -752,6 +754,37 @@ def _configure_safe_stdio() -> None:
                 reconfigure(errors="replace")
 
 
+@contextlib.contextmanager
+def _terminal_progress() -> Iterator[None]:
+    """Render single-line `\\r` progress on interactive `stderr`, clearing cleanly on exit."""
+    if not sys.stderr.isatty() or os.environ.get("TERM") == "dumb":
+        yield
+        return
+
+    width = 0
+
+    def _update(msg: str) -> None:
+        nonlocal width
+        if not msg:
+            if width:
+                sys.stderr.write(f"\r{' ' * width}\r")
+                sys.stderr.flush()
+                width = 0
+            return
+        cols = shutil.get_terminal_size(fallback=(80, 24)).columns
+        text = msg[: max(cols - 1, 1)]
+        pad = max(width - len(text), 0)
+        sys.stderr.write(f"\r{text}{' ' * pad}")
+        sys.stderr.flush()
+        width = len(text)
+
+    with progress_scope(_update):
+        try:
+            yield
+        finally:
+            _update("")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the Fossils CLI and return the process exit code."""
     _configure_safe_stdio()
@@ -766,30 +799,31 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        match args.command:
-            case "init":
-                return run_init()
-            case "status":
-                print(format_status(collect_status()))
-                return 0
-            case "config":
-                return _cmd_config(args)
-            case "stamp":
-                return _cmd_stamp(args)
-            case "epush":
-                return _cmd_epush(args)
-            case "epull":
-                return _cmd_epull(args)
-            case "publish":
-                return _cmd_publish(args)
-            case "export":
-                return _cmd_export(args)
-            case "verify":
-                return _cmd_verify(args)
-            case "fsck":
-                return _cmd_fsck(args)
-            case "search":
-                return _cmd_search(args)
+        with _terminal_progress():
+            match args.command:
+                case "init":
+                    return run_init()
+                case "status":
+                    print(format_status(collect_status()))
+                    return 0
+                case "config":
+                    return _cmd_config(args)
+                case "stamp":
+                    return _cmd_stamp(args)
+                case "epush":
+                    return _cmd_epush(args)
+                case "epull":
+                    return _cmd_epull(args)
+                case "publish":
+                    return _cmd_publish(args)
+                case "export":
+                    return _cmd_export(args)
+                case "verify":
+                    return _cmd_verify(args)
+                case "fsck":
+                    return _cmd_fsck(args)
+                case "search":
+                    return _cmd_search(args)
     except FossilsError as err:
         print(f"error: {err}", file=sys.stderr)
         return err.exit_code
