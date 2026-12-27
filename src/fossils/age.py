@@ -97,6 +97,12 @@ def _derive_recipients_cached(
     return tuple(recipients)
 
 
+def resolve_age_identity_path(repo: Repo, identity_path: str) -> Path:
+    """Resolve a `[keys].age_identities` entry relative to the repository root if not absolute."""
+    candidate = Path(identity_path).expanduser()
+    return candidate if candidate.is_absolute() else (repo.toplevel / candidate)
+
+
 def derive_age_recipients(path_str: str, *, age_bin: str = "age") -> tuple[str, ...]:
     """Validate a native `age` identity file via `age-keygen -y` and return its recipients."""
     id_path = Path(path_str).expanduser()

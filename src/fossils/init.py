@@ -9,9 +9,10 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from fossils.age import derive_age_recipients, generate_age_key
+from fossils.age import derive_age_recipients, generate_age_key, resolve_age_identity_path
 from fossils.config import Config, annotate_config
 from fossils.git import ConfigError, FossilsError, Repo, redact_url
+from fossils.publish import guard_publish_target
 from fossils.signing import (
     derive_public_key,
     generate_signing_key,
@@ -53,48 +54,53 @@ def _prompt_value(
         print("Value cannot be empty.")
 
 
+@dataclasses.dataclass(frozen=True)
+class _KeySpec:
+    kind: str
+    path_label: str
+    gen_label: str
+    resolve_path: Callable[[str], Path]
+    validate_existing: Callable[[Path], str]
+    generate_new: Callable[[Path], str]
+    reject_pub: bool = False
+
+
 def _prompt_key_setup(
-    *,
-    kind: str,
-    path_label: str,
-    gen_label: str,
+    spec: _KeySpec,
     default_path: str,
-    resolve_path: Callable[[str], Path],
-    validate_existing: Callable[[Path], str],
-    generate_new: Callable[[Path], str],
-    reject_pub: bool = False,
+    *,
     is_current: bool = False,
 ) -> tuple[str, str, bool]:
     """Prompt to reuse an existing key, pick another key, or generate a new one.
 
     Returns `(path_str, display_label, reused_default)`.
     """
-    default_resolved = resolve_path(default_path)
+    default_resolved = spec.resolve_path(default_path)
     path_default: str | None = default_path
     if default_resolved.exists() and not default_resolved.is_dir():
         try:
-            label = validate_existing(default_resolved)
+            label = spec.validate_existing(default_resolved)
         except FossilsError as exc:
-            print(f"Note: {default_path} exists but is not a valid {kind} ({exc}).")
+            print(f"Note: {default_path} exists but is not a valid {spec.kind} ({exc}).")
             path_default = None
         else:
             prefix = "Current" if is_current else "Found existing"
-            print(f"{prefix} {kind}: {default_path} ({label})")
-            if not _prompt_yes_no(f"Use a different or new {kind}?", default=False):
+            print(f"{prefix} {spec.kind}: {default_path} ({label})")
+            if not _prompt_yes_no(f"Use a different or new {spec.kind}?", default=False):
                 return default_path, label, True
             path_default = None
     elif default_resolved.is_dir():
         print(f"Note: {default_path} is a directory.")
         path_default = None
     elif is_current:
-        print(f"Note: configured {kind} not found at {default_path}.")
+        print(f"Note: configured {spec.kind} not found at {default_path}.")
     else:
-        print(f"No default {kind} found at {default_path}.")
+        print(f"No default {spec.kind} found at {default_path}.")
 
     while True:
-        raw_path = _prompt_value(path_label, default=path_default)
-        resolved = resolve_path(raw_path)
-        if reject_pub and resolved.name.endswith(".pub"):
+        raw_path = _prompt_value(spec.path_label, default=path_default)
+        resolved = spec.resolve_path(raw_path)
+        if spec.reject_pub and resolved.name.endswith(".pub"):
             print("Pass the private key path, not the .pub file.")
             continue
         if resolved.is_dir():
@@ -102,18 +108,22 @@ def _prompt_key_setup(
             continue
         if resolved.exists() or resolved.is_symlink():
             try:
-                label = validate_existing(resolved)
+                label = spec.validate_existing(resolved)
             except FossilsError as exc:
-                print(f"Invalid {kind}: {exc}")
+                print(f"Invalid {spec.kind}: {exc}")
                 continue
-            print(f"Using {kind}: {raw_path} ({label})")
+            print(f"Using {spec.kind}: {raw_path} ({label})")
             return raw_path, label, False
         if _prompt_yes_no(
-            f"Key not found at {raw_path}. Generate a new {gen_label}?",
+            f"Key not found at {raw_path}. Generate a new {spec.gen_label}?",
             default=True,
         ):
-            label = generate_new(resolved)
-            print(f"Generated {kind}: {raw_path} ({label})")
+            try:
+                label = spec.generate_new(resolved)
+            except (FossilsError, OSError) as exc:
+                print(f"Failed to generate {spec.kind}: {exc}")
+                continue
+            print(f"Generated {spec.kind}: {raw_path} ({label})")
             return raw_path, label, False
 
 
@@ -165,14 +175,16 @@ def run_init() -> int:
 
         signing_default = existing_cfg.signing_key or _DEFAULT_SIGNING_KEY
         signing_key, signing_fp, _ = _prompt_key_setup(
-            kind="signing key",
-            path_label="Signing key path",
-            gen_label="Ed25519 key with ssh-keygen",
-            default_path=signing_default,
-            resolve_path=lambda raw: resolve_signing_key_path(repo, raw),
-            validate_existing=lambda p: public_key_fingerprint(derive_public_key(p)),
-            generate_new=lambda p: public_key_fingerprint(generate_signing_key(p)),
-            reject_pub=True,
+            _KeySpec(
+                kind="signing key",
+                path_label="Signing key path",
+                gen_label="Ed25519 key with ssh-keygen",
+                resolve_path=lambda raw: resolve_signing_key_path(repo, raw),
+                validate_existing=lambda p: public_key_fingerprint(derive_public_key(p)),
+                generate_new=lambda p: public_key_fingerprint(generate_signing_key(p)),
+                reject_pub=True,
+            ),
+            signing_default,
             is_current=existing_cfg.signing_key is not None,
         )
 
@@ -187,7 +199,6 @@ def run_init() -> int:
         work_branch: str | None = None
         sync_remote: str | None = None
         sync_remote_branch: str | None = None
-        sync_url: str | None = None
 
         print()
         if _prompt_yes_no("Configure encrypted sync (epush/epull)?", default=had_sync):
@@ -197,15 +208,17 @@ def run_init() -> int:
                 else _DEFAULT_AGE_KEY
             )
             age_key, _age_recipient, reused_age = _prompt_key_setup(
-                kind="age key",
-                path_label="Age identity path",
-                gen_label="age key with age-keygen",
-                default_path=age_default,
-                resolve_path=lambda raw: Path(raw).expanduser(),
-                validate_existing=lambda p: derive_age_recipients(
-                    str(p), age_bin=existing_cfg.age_bin
-                )[0],
-                generate_new=lambda p: generate_age_key(p, age_bin=existing_cfg.age_bin)[0],
+                _KeySpec(
+                    kind="age key",
+                    path_label="Age identity path",
+                    gen_label="age key with age-keygen",
+                    resolve_path=lambda raw: resolve_age_identity_path(repo, raw),
+                    validate_existing=lambda p: derive_age_recipients(
+                        str(p), age_bin=existing_cfg.age_bin
+                    )[0],
+                    generate_new=lambda p: generate_age_key(p, age_bin=existing_cfg.age_bin)[0],
+                ),
+                age_default,
                 is_current=bool(existing_cfg.age_identities),
             )
             age_identities = (
@@ -242,7 +255,7 @@ def run_init() -> int:
                     ),
                 )
                 try:
-                    sync_url = repo.resolve_sync_remote_url(candidate)
+                    repo.resolve_sync_remote_url(candidate)
                     sync_remote = candidate
                     break
                 except ConfigError as exc:
@@ -291,6 +304,12 @@ def run_init() -> int:
                     print(f"Invalid publish remote: {exc}")
 
             default_pub_branch = existing_cfg.publish_branch or "proofs"
+            candidate_cfg = dataclasses.replace(
+                existing_cfg,
+                work_branch=work_branch,
+                remote=sync_remote,
+                remote_branch=sync_remote_branch,
+            )
             while True:
                 candidate = _prompt_value("Public proofs branch", default=default_pub_branch)
                 try:
@@ -298,15 +317,10 @@ def run_init() -> int:
                 except ConfigError as exc:
                     print(f"Invalid branch name: {exc}")
                     continue
-                if (
-                    sync_url is not None
-                    and sync_remote_branch is not None
-                    and pub_url == sync_url
-                    and valid_branch == sync_remote_branch
-                ):
-                    print(
-                        "Publish target cannot use the same remote and branch as encrypted sync."
-                    )
+                try:
+                    guard_publish_target(repo, candidate_cfg, pub_url, valid_branch)
+                except ConfigError as exc:
+                    print(exc)
                     continue
                 publish_branch = valid_branch
                 break

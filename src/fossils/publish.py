@@ -152,7 +152,7 @@ def _resolve_publish_target(
     return repo.resolve_remote_url(target_remote, push=push), target_branch
 
 
-def _guard_publish_target(repo: WorkRepo, config: Config, target_url: str, branch: str) -> None:
+def guard_publish_target(repo: WorkRepo, config: Config, target_url: str, branch: str) -> None:
     target_key = _normalize_url_key(target_url)
 
     if (
@@ -349,7 +349,7 @@ def publish_proofs(
     target_url, target_branch = _resolve_publish_target(
         repo, config, remote=remote, branch=branch, push=True
     )
-    _guard_publish_target(repo, config, target_url, target_branch)
+    guard_publish_target(repo, config, target_url, target_branch)
 
     trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
 

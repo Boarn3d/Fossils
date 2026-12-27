@@ -17,6 +17,7 @@ from fossils.age import (
     decrypt_git_blobs_to_file,
     encrypt_stream_to_tree,
     ordered_part_items,
+    resolve_age_identity_path,
 )
 from fossils.config import Config
 from fossils.merkle import reject_git_lfs_pointers, validate_tree_paths
@@ -569,9 +570,7 @@ def _resolve_identity_paths(
         return []
     resolved: list[str] = []
     for raw in identities:
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            path = repo.toplevel / path
+        path = resolve_age_identity_path(repo, raw)
         if not path.is_file():
             raise ConfigError(f"age identity file not found: {path}")
         resolved.append(str(path))

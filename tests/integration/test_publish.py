@@ -382,7 +382,7 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
     assert exc_alias.value.exit_code == 2
 
     # 1b. Same HTTPS/SSH remote with differing userinfo credentials must also be blocked!
-    from fossils.publish import _guard_publish_target, _normalize_url_key
+    from fossils.publish import _normalize_url_key, guard_publish_target
 
     assert _normalize_url_key("https://alice:tok@example.com/org/repo.git") == _normalize_url_key(
         "https://example.com/org/repo"
@@ -408,7 +408,7 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
             bare_git_repo.as_uri(),
         ):
             with pytest.raises(ConfigError, match="encrypted sync branch"):
-                _guard_publish_target(repo, cfg, alt_local, "main")
+                guard_publish_target(repo, cfg, alt_local, "main")
     assert not _normalize_url_key(r"C:\Users\alice\vault.git").startswith("net://")
     assert _normalize_url_key("g:org/repo.git") == _normalize_url_key("ssh://g/org/repo")
     with pytest.raises(ConfigError):
@@ -431,7 +431,7 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
         "git@example.com:org/repo.git",
     ):
         with pytest.raises(ConfigError, match="encrypted sync branch"):
-            _guard_publish_target(repo, Config.from_repo(repo), alt_url, "main")
+            guard_publish_target(repo, Config.from_repo(repo), alt_url, "main")
 
     # IPv6 cross-protocol guard + malformed IPv6 URL error handling.
     write_config(
@@ -443,7 +443,7 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
         age_recipients=[recipient],
     )
     with pytest.raises(ConfigError, match="encrypted sync branch"):
-        _guard_publish_target(
+        guard_publish_target(
             repo, Config.from_repo(repo), "ssh://git@[2001:db8::1]/org/vault.git", "main"
         )
     # Different custom ports on the same host must NOT false-positive.
@@ -455,7 +455,7 @@ def test_publish_guards_encrypted_alias_code_branch_untrusted_and_no_node(
         remote_branch="main",
         age_recipients=[recipient],
     )
-    _guard_publish_target(repo, Config.from_repo(repo), "https://example.com:9443/org/vault.git", "main")
+    guard_publish_target(repo, Config.from_repo(repo), "https://example.com:9443/org/vault.git", "main")
 
     for malformed in ("https://example.com:abc/org/repo.git", "https://[::1/org/repo.git"):
         with pytest.raises(ConfigError, match="invalid URL"):

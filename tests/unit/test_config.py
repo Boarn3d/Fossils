@@ -560,7 +560,7 @@ def test_fossils_init_generates_keys_and_configures_sync_and_publish(
     )
     assert main(["init"]) == 0
     out = capsys.readouterr().out
-    assert "cannot use the same remote and branch as encrypted sync" in out
+    assert "refusing to publish onto encrypted sync branch" in out
     assert (fake_home / ".ssh" / "fossils_ed25519").is_file()
     assert (fake_home / ".config" / "fossils" / "age.key").is_file()
 
@@ -614,3 +614,186 @@ def test_fossils_init_generates_keys_and_configures_sync_and_publish(
     assert cfg3.age_identities == ()
     assert cfg3.publish_remote == "origin"
     assert cfg3.publish_branch == "proofs"
+
+
+def test_fossils_init_resolves_relative_age_identity_from_repo_root(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import fossils.init as init_mod
+    from fossils.age import resolve_age_identity_path
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    repo_key = tmp_git_repo / "keys" / "age.key"
+    repo_key.parent.mkdir(parents=True)
+    repo_key.write_text("# fake age key\nAGE-SECRET-KEY-1FAKE\n", encoding="utf-8")
+
+    nested = tmp_git_repo / "nested" / "dir"
+    nested.mkdir(parents=True)
+    monkeypatch.chdir(nested)
+
+    seen_paths: list[Path] = []
+
+    def _stub_derive(path_str: str, **_kw: object) -> tuple[str, ...]:
+        seen_paths.append(Path(path_str))
+        return ("age1fakeexamplepublickey000000000000000000000000000000000000000",)
+
+    monkeypatch.setattr(init_mod, "derive_age_recipients", _stub_derive)
+
+    vault_url = str(tmp_path / "vault.git")
+    _patch_tty_inputs(
+        monkeypatch,
+        [
+            str(ssh_ed25519_key),  # signing key
+            "y",                   # configure encrypted sync
+            "keys/age.key",        # repo-relative age identity
+            "",                    # work branch default
+            vault_url,             # sync remote
+            "",                    # sync remote branch default
+            "n",                   # skip publish
+        ],
+    )
+    assert main(["init"]) == 0
+    out = capsys.readouterr().out
+    assert "Using age key: keys/age.key" in out
+    assert seen_paths == [repo_key]
+    assert not (nested / "keys" / "age.key").exists()
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    assert cfg.age_identities == ("keys/age.key",)
+    assert resolve_age_identity_path(repo, cfg.age_identities[0]) == repo_key
+
+
+def test_fossils_init_guards_scheme_equivalent_sync_and_local_work_branch(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import fossils.init as init_mod
+
+    monkeypatch.chdir(tmp_git_repo)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    age_key = tmp_path / "age.key"
+    age_key.write_text("# fake age key\nAGE-SECRET-KEY-1FAKE\n", encoding="utf-8")
+    monkeypatch.setattr(
+        init_mod,
+        "derive_age_recipients",
+        lambda _p, **_kw: ("age1fakeexamplepublickey000000000000000000000000000000000000000",),
+    )
+
+    vault_dir = tmp_path / "vault.git"
+    vault_dir.mkdir()
+
+    # 1. Sync uses file:// URI while publish uses equivalent bare local path on the same branch.
+    _patch_tty_inputs(
+        monkeypatch,
+        [
+            str(ssh_ed25519_key),  # signing key
+            "y",                   # configure sync
+            str(age_key),          # age key
+            "main",                # work branch
+            vault_dir.as_uri(),    # sync remote as file:// URI
+            "main",                # sync remote branch
+            "y",                   # configure publish
+            str(vault_dir),        # scheme-equivalent bare local path
+            "main",                # colliding branch (rejected)
+            "proofs",              # safe branch (accepted)
+        ],
+    )
+    assert main(["init"]) == 0
+    out = capsys.readouterr().out
+    assert "refusing to publish onto encrypted sync branch" in out
+
+    # 2. Publishing onto the local repository's work branch is rejected and reprompted.
+    _patch_tty_inputs(
+        monkeypatch,
+        [
+            "",                    # keep signing key
+            "n",                   # disable sync
+            "y",                   # configure publish
+            str(tmp_git_repo),     # local repo itself
+            "main",                # local work branch (rejected)
+            "proofs",              # safe branch (accepted)
+        ],
+    )
+    assert main(["init"]) == 0
+    out = capsys.readouterr().out
+    assert "refusing to publish onto local work branch" in out
+    cfg = Config.from_repo(Repo.open(tmp_git_repo))
+    assert cfg.publish_remote == str(tmp_git_repo)
+    assert cfg.publish_branch == "proofs"
+
+
+def test_fossils_init_reprompts_on_recoverable_key_generation_errors(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import fossils.init as init_mod
+
+    monkeypatch.chdir(tmp_git_repo)
+    fake_home = tmp_path / "home"
+    ssh_dir = fake_home / ".ssh"
+    ssh_dir.mkdir(parents=True)
+    # Orphan .pub causes real generate_signing_key to raise ConfigError.
+    (ssh_dir / "fossils_ed25519.pub").write_text("ssh-ed25519 AAAA orphan\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    alt_signing = fake_home / ".ssh" / "alt_ed25519"
+    bad_age = tmp_path / "blocked" / "age.key"
+    good_age = tmp_path / "ok" / "age.key"
+
+    def _flaky_gen_age(path: Path, **_kw: object) -> tuple[str, ...]:
+        if path == bad_age:
+            raise OSError("permission denied")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# fake age key\nAGE-SECRET-KEY-1FAKE\n", encoding="utf-8")
+        return ("age1fakeexamplepublickey000000000000000000000000000000000000000",)
+
+    monkeypatch.setattr(init_mod, "generate_age_key", _flaky_gen_age)
+
+    vault_url = str(tmp_path / "vault.git")
+    _patch_tty_inputs(
+        monkeypatch,
+        [
+            "",                 # default ~/.ssh/fossils_ed25519 (missing private key)
+            "y",                # confirm generate -> fails with ConfigError (orphan .pub)
+            str(alt_signing),   # reprompted: pick fresh signing key path
+            "y",                # confirm generate -> succeeds
+            "y",                # configure sync
+            str(bad_age),       # age key path that raises OSError
+            "y",                # confirm generate -> fails with OSError
+            str(good_age),      # reprompted: pick working age key path
+            "y",                # confirm generate -> succeeds
+            "",                 # work branch default
+            vault_url,          # sync remote
+            "",                 # sync remote branch default
+            "n",                # skip publish
+        ],
+    )
+    assert main(["init"]) == 0
+    out = capsys.readouterr().out
+    assert "Failed to generate signing key:" in out
+    assert "Failed to generate age key: permission denied" in out
+    assert alt_signing.is_file()
+    assert good_age.is_file()
+    cfg = Config.from_repo(Repo.open(tmp_git_repo))
+    assert cfg.signing_key == str(alt_signing)
+    assert cfg.age_identities == (str(good_age),)
+
