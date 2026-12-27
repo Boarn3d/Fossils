@@ -449,7 +449,8 @@ def test_fossils_init_reuses_default_key_and_handles_overwrite_and_non_tty(
     assert main(["init"]) == 0
     out = capsys.readouterr().out
     assert fp in out
-    assert "Use a different or new signing key?" in out
+    assert "[1/3] Signing key" in out
+    assert "Reuse this signing key?" in out
     cfg = Config.from_repo(repo)
     assert cfg.signing_key == "~/.ssh/fossils_ed25519"
     assert cfg.remote is None
@@ -469,15 +470,29 @@ def test_fossils_init_reuses_default_key_and_handles_overwrite_and_non_tty(
     assert "init cancelled" in capsys.readouterr().err
     assert cfg_path.read_text(encoding="utf-8") == orig_text
 
-    # Re-running init lets the user switch signing key (rejecting .pub first) while preserving
-    # untouched advanced settings (`trusted_fingerprints`, `chunk_size_mib`).
+    # Re-running init lets the user switch signing key (declining keep -> declining generate ->
+    # rejecting .pub and missing path first) while preserving untouched advanced settings.
     other_pub = ssh_ed25519_key.with_name(f"{ssh_ed25519_key.name}.pub")
-    _patch_tty_inputs(monkeypatch, ["y", str(other_pub), str(ssh_ed25519_key), "", ""])
+    missing_key = tmp_path / "does_not_exist_key"
+    _patch_tty_inputs(
+        monkeypatch,
+        [
+            "n",                  # do not keep current signing key
+            "",                   # do not generate new (default N when switching)
+            str(other_pub),       # rejected (.pub)
+            str(missing_key),     # rejected (not found)
+            str(ssh_ed25519_key), # accepted existing key
+            "",                   # skip sync
+            "",                   # skip publish
+        ],
+    )
     assert main(["init"]) == 0
     out = capsys.readouterr().out
     assert "Updating existing config" in out
     assert "Current signing key: ~/.ssh/fossils_ed25519" in out
+    assert "Keep this signing key?" in out
     assert "not the .pub file" in out
+    assert f"Key not found at {missing_key}." in out
     updated = Config.from_repo(repo)
     assert updated.signing_key == str(ssh_ed25519_key)
     assert updated.trusted_fingerprints == ("SHA256:extra-device",)
@@ -537,9 +552,9 @@ def test_fossils_init_generates_keys_and_configures_sync_and_publish(
     monkeypatch.setattr(init_mod, "generate_age_key", _stub_gen_age)
 
     # Flow:
-    # 1. Signing key missing -> accept default ~/.ssh/fossils_ed25519 -> confirm generate (Y)
-    # 2. Configure sync -> y -> age key missing -> accept default ~/.config/fossils/age.key ->
-    #    confirm generate (Y) -> work_branch default -> remote "vault" -> remote_branch default
+    # 1. Signing key missing -> confirm generate (Y) -> accept default ~/.ssh/fossils_ed25519
+    # 2. Configure sync -> y -> remote "vault" -> age key missing -> confirm generate (Y) ->
+    #    accept default ~/.config/fossils/age.key -> work_branch default -> remote_branch default
     # 3. Configure publish -> y -> try colliding vault/main (rejected), then "proofs" accepted!
     _patch_tty_inputs(
         monkeypatch,
@@ -547,10 +562,10 @@ def test_fossils_init_generates_keys_and_configures_sync_and_publish(
             "",
             "",
             "y",
-            "",
-            "",
-            "",
             "vault",
+            "",
+            "",
+            "",
             "",
             "y",
             "vault",
@@ -560,6 +575,9 @@ def test_fossils_init_generates_keys_and_configures_sync_and_publish(
     )
     assert main(["init"]) == 0
     out = capsys.readouterr().out
+    assert "Generate a new Ed25519 key with ssh-keygen (n to use an existing key)?" in out
+    assert "Save new signing key to" in out
+    assert "Generate a new age key with age-keygen (n to use an existing key)?" in out
     assert "refusing to publish onto encrypted sync branch" in out
     assert (fake_home / ".ssh" / "fossils_ed25519").is_file()
     assert (fake_home / ".config" / "fossils" / "age.key").is_file()
@@ -587,9 +605,9 @@ def test_fossils_init_generates_keys_and_configures_sync_and_publish(
         [
             "",        # keep current signing key
             "",        # keep encrypted sync enabled (default Y!)
+            "",        # keep current sync target `vault`
             "",        # keep current age key
             "",        # keep current work branch
-            "",        # keep current sync remote `vault`
             "",        # keep current sync remote branch `main`
             "",        # keep public publish enabled (default Y!)
             "origin",  # update publish remote to `origin`
@@ -599,7 +617,7 @@ def test_fossils_init_generates_keys_and_configures_sync_and_publish(
     assert main(["init"]) == 0
     out = capsys.readouterr().out
     assert "Current age key: ~/.config/fossils/age.key" in out
-    assert "Use a different or new age key?" in out
+    assert "Keep this age key?" in out
     cfg2 = Config.from_repo(repo)
     assert cfg2.remote == "vault"
     assert cfg2.remote_branch == "main"
@@ -667,13 +685,18 @@ def test_fossils_init_subdir_age_path_publish_guards_and_key_gen_retry(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """`fossils init` anchors relative age paths to repo root, guards publish targets, and retries keygen."""
+    """`fossils init` supports blank-target skip, local bare init, repo-relative paths, and keygen retry."""
+    import subprocess
+
     import fossils.init as init_mod
+    from fossils.signing import derive_public_key
 
     fake_home = tmp_path / "home"
     (fake_home / ".ssh").mkdir(parents=True)
-    # Orphan .pub causes real generate_signing_key to fail with ConfigError.
-    (fake_home / ".ssh" / "fossils_ed25519.pub").write_text("ssh-ed25519 AAAA orphan\n", encoding="utf-8")
+    # Orphan .pub causes generate_signing_key to fail on the default path.
+    (fake_home / ".ssh" / "fossils_ed25519.pub").write_text(
+        "ssh-ed25519 AAAA orphan\n", encoding="utf-8"
+    )
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("USERPROFILE", str(fake_home))
 
@@ -684,49 +707,89 @@ def test_fossils_init_subdir_age_path_publish_guards_and_key_gen_retry(
     subdir.mkdir(parents=True)
     monkeypatch.chdir(subdir)
 
+    real_gen_signing = init_mod.generate_signing_key
+
+    def _gen_signing_or_fail(path: Path) -> bytes:
+        if path == fake_home / ".ssh" / "fossils_ed25519":
+            return real_gen_signing(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(path), "-q"],
+            check=True,
+            capture_output=True,
+        )
+        return derive_public_key(path)
+
+    monkeypatch.setattr(init_mod, "generate_signing_key", _gen_signing_or_fail)
+
     seen_age_paths: list[str] = []
     monkeypatch.setattr(
         init_mod,
         "derive_age_recipients",
-        lambda p, **_kw: (seen_age_paths.append(p) or ("age1fakeexamplepublickey000000000000000000000000000000000000000",)),
+        lambda p, **_kw: (
+            seen_age_paths.append(p)
+            or ("age1fakeexamplepublickey000000000000000000000000000000000000000",)
+        ),
     )
 
-    bad_age = tmp_path / "blocked" / "age.key"
-    monkeypatch.setattr(
-        init_mod,
-        "generate_age_key",
-        lambda _p, **_kw: (_ for _ in ()).throw(OSError("permission denied")),
-    )
-
-    vault = tmp_path / "vault.git"
-    vault.mkdir()
+    alt_signing = fake_home / ".ssh" / "fossils_ed25519_2"
+    # 1. Entering `y` to sync/publish and leaving targets blank skips cleanly without losing signing key.
     _patch_tty_inputs(
         monkeypatch,
         [
-            "",                       # default ~/.ssh/fossils_ed25519 -> orphan .pub error
-            "y",                      # attempt generate -> reprompted
-            str(ssh_ed25519_key),     # pick valid existing signing key
-            "y",                      # configure sync
-            str(bad_age),             # nonexistent age key -> OSError on generate
-            "y",                      # attempt generate -> reprompted
-            "keys/age.key",           # repo-relative path entered from nested subdir
-            "main",                   # work branch
-            vault.as_uri(),           # sync remote as file:// URI
-            "main",                   # sync remote branch
-            "y",                      # configure publish
-            str(vault),               # scheme-equivalent bare local path
-            "main",                   # collides with sync (rejected)
-            "proofs",                 # accepted
+            "y",                  # generate new signing key
+            "",                   # default ~/.ssh/fossils_ed25519 -> orphan .pub error
+            str(ssh_ed25519_key), # existing file rejected in generate mode
+            str(alt_signing),     # retry with free path -> succeeds
+            "y",                  # enter sync
+            "",                   # blank target -> skips sync cleanly
+            "y",                  # enter publish
+            "",                   # blank target -> skips publish cleanly
         ],
     )
     assert main(["init"]) == 0
     out = capsys.readouterr().out
     assert "Failed to generate signing key:" in out
-    assert "Failed to generate age key: permission denied" in out
+    assert f"File already exists at {ssh_ed25519_key}" in out
+    assert "Skipped encrypted sync" in out
+    assert "Skipped public proof publishing" in out
+    cfg0 = Config.from_repo(Repo.open(tmp_git_repo))
+    assert cfg0.signing_key == str(alt_signing)
+    assert cfg0.remote is None
+    assert cfg0.publish_remote is None
+
+    # 2. Local bare repo init (declining typo first, then creating real bare repo),
+    # repo-relative age path from nested subdir, and publish collision guard.
+    typo_path = tmp_path / "typo_remote"
+    bare_vault = tmp_path / "local_vault.git"
+    _patch_tty_inputs(
+        monkeypatch,
+        [
+            "",                   # keep current signing key
+            "y",                  # configure sync
+            str(typo_path),       # nonexistent local path (typo)
+            "n",                  # decline creating bare repo -> re-prompted
+            str(bare_vault),      # intended local bare repo path
+            "y",                  # initialize bare Git repo there
+            "n",                  # do not generate new age key; use existing
+            "keys/age.key",       # repo-relative path entered from nested subdir
+            "main",               # work branch
+            "main",               # sync remote branch
+            "y",                  # configure publish
+            bare_vault.as_uri(),  # scheme-equivalent URI for same bare repo
+            "main",               # collides with sync (rejected)
+            "proofs",             # accepted
+        ],
+    )
+    assert main(["init"]) == 0
+    out = capsys.readouterr().out
+    assert not typo_path.exists()
+    assert (bare_vault / "HEAD").is_file()
+    assert f"Initialized bare Git repo: {bare_vault}" in out
     assert "refusing to publish onto encrypted sync branch" in out
     assert seen_age_paths == [str(rel_age)]
 
-    # Disabling sync still guards against publishing onto the local repository's current HEAD branch.
+    # 3. Disabling sync still guards against publishing onto the local repository's current HEAD branch.
     monkeypatch.chdir(tmp_git_repo)
     _patch_tty_inputs(
         monkeypatch,
