@@ -37,12 +37,37 @@ Suppose you've finished a derivation in `paper/derivation.tex` and want a record
 
 ### Setup
 
-Fossils runs on Linux and Windows with Python 3.12+, Git, and OpenSSH (`ssh-keygen`). Only encrypted sync requires `age`.
+Fossils runs on Linux and Windows with Git and OpenSSH 8.1+ (`ssh-keygen`). Only encrypted sync requires `age`.
+
+**Recommended (no Python setup needed):**
 
 ```sh
-pipx install fossils
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/Boarn3d/Fossils/main/install/install.sh | sh
+```
 
-# Inside your Git repository
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/Boarn3d/Fossils/main/install/install.ps1 | iex
+```
+
+Before running the installer, keep a few things in mind:
+
+- **Prerequisites stay on your `PATH`.** Git and OpenSSH (`ssh-keygen`) must be installed first and available on your `PATH` wherever you use Fossils (not only inside a temporary environment).
+- **Your existing Python stays untouched.** The script uses [`uv`](https://docs.astral.sh/uv/) to install Fossils with its own isolated Python 3.12 for the current user (no `sudo` or admin rights). If `uv` is not installed yet, the script will ask before downloading it.
+- **Reopen your terminal if prompted.** After installation finishes, open a new terminal window if the installer asks you to so `fossils` is picked up. To upgrade later, run `uv tool upgrade fossils`.
+
+If you already manage Python tools yourself, you can install directly instead:
+
+```sh
+uv tool install --python 3.12 --managed-python fossils
+# or, with Python 3.12+ already installed:
+pipx install fossils
+```
+
+Then initialize Fossils inside your Git repository:
+
+```sh
 fossils init
 ```
 

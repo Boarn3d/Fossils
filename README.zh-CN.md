@@ -37,12 +37,37 @@ Fossils 对已提交的快照签名，再通过 [OpenTimestamps](https://opentim
 
 ### 安装与初始化
 
-Fossils 可在 Linux 和 Windows 上运行，需要 Python 3.12 或更高版本、Git 和 OpenSSH（`ssh-keygen`）。只有加密同步需要额外安装 `age`。
+Fossils 可在 Linux 和 Windows 上运行，需要先安装 Git 和 OpenSSH 8.1+（`ssh-keygen`）。只有加密同步需要额外安装 `age`。
+
+**推荐方式（无需自己配置 Python）：**
 
 ```sh
-pipx install fossils
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/Boarn3d/Fossils/main/install/install.sh | sh
+```
 
-# 在你的 Git 仓库中运行
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/Boarn3d/Fossils/main/install/install.ps1 | iex
+```
+
+使用安装脚本前，有几点需要注意：
+
+- **请先装好 Git 和 OpenSSH。** 无论在哪个终端里使用 Fossils，Git 和 OpenSSH（`ssh-keygen`）都必须能在 `PATH` 中找到（不要只装在某个临时环境里）。
+- **不会改动你原有的 Python 环境。** 脚本会通过 [`uv`](https://docs.astral.sh/uv/) 为当前用户单独安装隔离的 Python 3.12 和 Fossils（不需要管理员权限或 `sudo`）。如果电脑上还没有 `uv`，脚本会先征得你同意再下载安装。
+- **按提示重开终端。** 安装结束后，如果脚本提示打开新终端，请照做后再运行 `fossils`。以后升级只需运行 `uv tool upgrade fossils`。
+
+如果你平时自己管理 Python 工具，也可以直接安装：
+
+```sh
+uv tool install --python 3.12 --managed-python fossils
+# 如果本机已有 Python 3.12+，也可以：
+pipx install fossils
+```
+
+安装完成后，进入你的 Git 仓库初始化：
+
+```sh
 fossils init
 ```
 
