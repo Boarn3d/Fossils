@@ -150,6 +150,27 @@ def derive_public_key(signing_key: Path) -> bytes:
     raise ConfigError(f"failed to derive public key from {signing_key}: {stderr}")
 
 
+def generate_signing_key(key_path: Path) -> bytes:
+    """Interactively generate a new Ed25519 SSH signing key via `ssh-keygen` and return its pubkey."""
+    pub_path = key_path.with_name(f"{key_path.name}.pub")
+    if key_path.exists() or key_path.is_symlink():
+        raise ConfigError(f"refusing to overwrite existing signing key: {key_path}")
+    if pub_path.exists() or pub_path.is_symlink():
+        raise ConfigError(f"refusing to overwrite existing public key: {pub_path}")
+    if not key_path.parent.exists():
+        key_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        proc = subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-f", str(key_path), "-C", "fossils-signing"],
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise FossilsError("ssh-keygen executable not found in PATH") from exc
+    if proc.returncode != 0:
+        raise FossilsError(f"ssh-keygen failed with exit status {proc.returncode}")
+    return derive_public_key(key_path)
+
+
 def trusted_fingerprint_set(
     repo: Repo,
     config: Config,

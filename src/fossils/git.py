@@ -1220,6 +1220,17 @@ class WorkRepo(Repo):
 
     # -- Remote alias resolution --
 
+    def list_remotes(self) -> tuple[str, ...]:
+        """Return configured Git remote names for this repository."""
+        proc = self._git(["remote"], check=False)
+        if proc.returncode != 0:
+            return ()
+        return tuple(
+            line.strip()
+            for line in proc.stdout.decode("utf-8", errors="surrogateescape").splitlines()
+            if line.strip()
+        )
+
     def _normalize_local_target(self, target: str) -> str:
         _validate_remote_url(target)
         if is_local_path(target):

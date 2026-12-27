@@ -15,10 +15,11 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 from fossils import __version__
-from fossils.config import Config, annotate_blank_config, format_config
+from fossils.config import Config, annotate_config, format_config
 from fossils.export import export_proof, export_proof_from_dir, verify_proof_dir
 from fossils.fsck import format_fsck, run_fsck
 from fossils.git import CommitSummary, ConfigError, FossilsError, Repo, redact_url
+from fossils.init import run_init
 from fossils.ots import build_ots_backend
 from fossils.publish import publish_proofs
 from fossils.records import format_aligned_commit
@@ -47,6 +48,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"fossils {__version__}")
     subparsers = parser.add_subparsers(dest="command")
+
+    subparsers.add_parser(
+        "init",
+        help="Interactively initialize .git/fossils/config.toml for this repository.",
+    )
 
     subparsers.add_parser(
         "status",
@@ -364,7 +370,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with cfg_path.open("x", encoding="utf-8", newline="\n") as handle:
-                handle.write(annotate_blank_config(Config.blank().to_toml()))
+                handle.write(annotate_config(Config.blank().to_toml()))
         except FileExistsError as exc:
             raise ConfigError(f"config already exists: {cfg_path}") from exc
         print(
@@ -393,7 +399,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
             except (OSError, UnicodeDecodeError) as exc:
                 raise ConfigError(f"cannot read config {cfg_path}: {exc}") from exc
         else:
-            initial_text = annotate_blank_config(Config.blank().to_toml())
+            initial_text = annotate_config(Config.blank().to_toml())
         with _atomic_text_stage(cfg_path, prefix=".tmp-config-", suffix=".toml") as tmp_path:
             tmp_path.write_text(initial_text, encoding="utf-8", newline="\n")
             try:
@@ -409,7 +415,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
     if not cfg_path.exists():
         print(
             f"config not initialized: {cfg_path}\n"
-            "run `fossils config init` to create a template."
+            "run `fossils init` (or `fossils config init` for a blank template)."
         )
         return 0
 
@@ -762,6 +768,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         match args.command:
+            case "init":
+                return run_init()
             case "status":
                 print(format_status(collect_status()))
                 return 0

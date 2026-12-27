@@ -40,19 +40,11 @@ Fossils runs on Linux and Windows with Python 3.12+, Git, and OpenSSH (`ssh-keyg
 ```sh
 pipx install git+https://github.com/Boarn3d/Fossils.git
 
-# Skip this step if you already have a dedicated Ed25519 key.
-ssh-keygen -t ed25519 -f "$HOME/.ssh/fossils_ed25519" -C fossils-signing
-
 # Inside your Git repository
-fossils config init
-fossils config edit
+fossils init
 ```
 
-Set the private key path in the existing `[keys]` section of `.git/fossils/config.toml`.
-
-```toml
-signing_key = "~/.ssh/fossils_ed25519"
-```
+`fossils init` sets up your Ed25519 signing key (creating `~/.ssh/fossils_ed25519` if needed, or reusing it in other repositories), optionally configures encrypted sync or public proof publishing, and writes `.git/fossils/config.toml`. Re-run `fossils init` (or `fossils config edit`) anytime to update settings.
 
 ### 1. Commit and stamp
 

@@ -52,7 +52,7 @@ def _derive_recipients_cached(
     mtime_ns: int,
     size: int,
     age_keygen_bin: str,
-) -> tuple[bytes, ...]:
+) -> tuple[str, ...]:
     del mtime_ns, size
     try:
         raw = Path(resolved_path).read_bytes()
@@ -94,10 +94,11 @@ def _derive_recipients_cached(
         raise ConfigError(
             f"no age recipients derived from identity file {resolved_path} via {age_keygen_bin} -y"
         )
-    return tuple(_canonical_recipient_token(r) for r in recipients)
+    return tuple(recipients)
 
 
-def _derive_recipients_from_identity(path_str: str, *, age_bin: str) -> tuple[bytes, ...]:
+def derive_age_recipients(path_str: str, *, age_bin: str = "age") -> tuple[str, ...]:
+    """Validate a native `age` identity file via `age-keygen -y` and return its recipients."""
     id_path = Path(path_str).expanduser()
     try:
         st = id_path.stat()
@@ -111,6 +112,33 @@ def _derive_recipients_from_identity(path_str: str, *, age_bin: str) -> tuple[by
     )
 
 
+def generate_age_key(key_path: Path, *, age_bin: str = "age") -> tuple[str, ...]:
+    """Generate a new native `age` identity file via `age-keygen -o` and return its recipients."""
+    if key_path.exists() or key_path.is_symlink():
+        raise ConfigError(f"refusing to overwrite existing age identity file: {key_path}")
+    if not key_path.parent.exists():
+        key_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    age_keygen_bin = _resolve_age_keygen_bin(age_bin)
+    try:
+        proc = subprocess.run(
+            [age_keygen_bin, "-o", str(key_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            **non_interactive_popen_kwargs(),
+        )
+    except FileNotFoundError as exc:
+        raise FossilsError(
+            f"age-keygen executable not found ({age_keygen_bin!r}); install `age` first"
+        ) from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit {proc.returncode}"
+        raise FossilsError(f"age-keygen failed: {detail}")
+    with contextlib.suppress(OSError):
+        key_path.chmod(0o600)
+    return derive_age_recipients(str(key_path), age_bin=age_bin)
+
+
 def age_recipient_targets_digest(
     recipients: Sequence[str],
     identity_paths: Sequence[str],
@@ -120,7 +148,10 @@ def age_recipient_targets_digest(
     """Return a cross-device SHA-256 digest of the canonical effective `age` recipient set."""
     items: set[bytes] = {_canonical_recipient_token(r) for r in recipients}
     for path_str in identity_paths:
-        items.update(_derive_recipients_from_identity(path_str, age_bin=age_bin))
+        items.update(
+            _canonical_recipient_token(r)
+            for r in derive_age_recipients(path_str, age_bin=age_bin)
+        )
     hasher = hashlib.sha256(b"fossils-age-targets-v2\n")
     for item in sorted(items):
         hasher.update(str(len(item)).encode("ascii") + b"\x00" + item + b"\n")

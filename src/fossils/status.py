@@ -307,7 +307,7 @@ def format_status(report: StatusReport) -> str:
     cfg_label = (
         str(report.config_path)
         if report.config_exists
-        else f"{report.config_path} (not initialized; run `fossils config init`)"
+        else f"{report.config_path} (not initialized; run `fossils init`)"
     )
     lines.extend(
         [

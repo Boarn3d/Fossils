@@ -16,9 +16,9 @@ signing_key = ""
 # trusted_fingerprints = ["SHA256:..."]
 
 # Dedicated age private key(s) for encrypted sync (epush / epull).
-# Tip: create a dedicated key (e.g. `age-keygen -o ~/.config/fossils/your-fossils-age.key`).
+# Tip: create a dedicated key (e.g. `age-keygen -o ~/.config/fossils/age.key`).
 # Their public keys are automatically included when encrypting.
-# age_identities = ["/path/to/your-fossils-age.key"]
+# age_identities = ["~/.config/fossils/age.key"]
 
 # Optional: extra age public keys to encrypt to (other devices / backup key / collaborators).
 # If devices use separate age private keys, every writing device must list the other
@@ -26,17 +26,16 @@ signing_key = ""
 # age_recipients = ["age1..."]
 
 [sync]
-# Required for `fossils epush` and `fossils epull`.
-# Comment out or delete the empty lines below if you do not use encrypted sync.
-work_branch = ""
-remote = ""
-remote_branch = ""
+# Optional: required only for `fossils epush` and `fossils epull`.
+# work_branch = "main"
+# remote = "<remote-name-or-url>"
+# remote_branch = "main"
 chunk_size_mib = 32
 
 [publish]
 # Optional: default target for `fossils publish` (otherwise pass --remote and --branch).
 # remote = "<remote-name-or-url>"
-# branch = "<public-proofs-branch>"
+# branch = "proofs"
 
 [ots]
 # Built-in pure-Python OTS v1 backend (default: 3-of-4 independent public Bitcoin APIs).

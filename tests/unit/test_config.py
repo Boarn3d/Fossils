@@ -9,7 +9,7 @@ import pytest
 from conftest import write_config
 
 from fossils.cli import main
-from fossils.config import Config, annotate_blank_config
+from fossils.config import Config, annotate_config
 from fossils.git import ConfigError, Repo
 
 
@@ -80,13 +80,11 @@ def test_load_config_full_toml_and_list_order(tmp_git_repo: Path) -> None:
     # (decoration may include empty optional section headers like `[publish]`).
     pure_blank = Config.blank().to_toml()
     assert "#" not in pure_blank
-    annotated = annotate_blank_config(pure_blank)
+    annotated = annotate_config(pure_blank)
     assert {k: v for k, v in tomllib.loads(annotated).items() if v} == tomllib.loads(pure_blank)
     assert tomllib.loads(annotated)["publish"] == {}
-    alt_blank = Config(
-        signing_key="", work_branch="", remote="", remote_branch="", chunk_size_mib=64
-    ).to_toml()
-    alt_annotated = annotate_blank_config(alt_blank)
+    alt_blank = Config(signing_key="", chunk_size_mib=64).to_toml()
+    alt_annotated = annotate_config(alt_blank)
     assert "\n[publish]\n" in alt_annotated
     assert {k: v for k, v in tomllib.loads(alt_annotated).items() if v} == tomllib.loads(alt_blank)
 
@@ -153,10 +151,10 @@ def test_config_cli_init_path_show_and_template_unconfigured(
     assert cfg_path.is_file()
     raw = cfg_path.read_text(encoding="utf-8")
     assert "id_ed25519" not in raw
-    assert "your-fossils-age.key" in raw
+    assert "~/.config/fossils/age.key" in raw
     parsed = tomllib.loads(raw)
     assert parsed["keys"]["signing_key"] == ""
-    assert parsed["sync"]["work_branch"] == ""
+    assert "work_branch" not in parsed["sync"]
     assert parsed["sync"]["chunk_size_mib"] == 32
     assert parsed["tools"] == {"age_bin": "age"}
     assert '# ots_bin = "ots"' in raw
@@ -369,11 +367,11 @@ def test_find_repo_outside_git_raises_config_error(tmp_path: Path) -> None:
 
 
 def test_docs_config_example_matches_generated_template_and_schema() -> None:
-    from fossils.config import _SCHEMA, annotate_blank_config
+    from fossils.config import _SCHEMA
 
     example_path = Path(__file__).resolve().parents[2] / "docs" / "config.example.toml"
     raw = example_path.read_text(encoding="utf-8")
-    expected = annotate_blank_config(Config.blank().to_toml())
+    expected = annotate_config(Config.blank().to_toml())
     assert raw == expected, (
         "docs/config.example.toml is out of sync with fossils.config; "
         "regenerate with: PYTHONPATH=src python3 -m fossils.config > docs/config.example.toml"
@@ -382,3 +380,237 @@ def test_docs_config_example_matches_generated_template_and_schema() -> None:
         assert f"[{section}]" in raw
         for _, key, _ in fields:
             assert key in raw, f"missing [{section}].{key} in docs/config.example.toml"
+
+
+def _patch_tty_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+    answers: list[str],
+) -> None:
+    import fossils.init as init_mod
+
+    it = iter(answers)
+
+    class _FakeStdin:
+        def isatty(self) -> bool:
+            return True
+
+    def _fake_input(prompt: str = "") -> str:
+        print(prompt, end="")
+        try:
+            return next(it)
+        except StopIteration as exc:
+            raise EOFError from exc
+
+    monkeypatch.setattr(init_mod.sys, "stdin", _FakeStdin())
+    monkeypatch.setattr("builtins.input", _fake_input)
+
+
+def test_fossils_init_reuses_default_key_and_handles_overwrite_and_non_tty(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess
+
+    import fossils.init as init_mod
+    from fossils.signing import derive_public_key, public_key_fingerprint
+
+    monkeypatch.chdir(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
+    cfg_path = Config.path_for(repo)
+
+    # Non-interactive stdin fails closed cleanly.
+    class _NonTty:
+        def isatty(self) -> bool:
+            return False
+
+    monkeypatch.setattr(init_mod.sys, "stdin", _NonTty())
+    assert main(["init"]) == 2
+    assert "interactive terminal" in capsys.readouterr().err
+    assert not cfg_path.exists()
+
+    # Generate an existing default Ed25519 key under a fake HOME (keeps proper OS permissions).
+    fake_home = tmp_path / "home"
+    default_key = fake_home / ".ssh" / "fossils_ed25519"
+    default_key.parent.mkdir(parents=True)
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(default_key), "-q"],
+        check=True,
+        capture_output=True,
+    )
+    fp = public_key_fingerprint(derive_public_key(default_key))
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    # Three Enters: reuse existing default signing key, skip sync, skip publish.
+    _patch_tty_inputs(monkeypatch, ["", "", ""])
+    assert main(["init"]) == 0
+    out = capsys.readouterr().out
+    assert fp in out
+    assert "Use a different or new signing key?" in out
+    cfg = Config.from_repo(repo)
+    assert cfg.signing_key == "~/.ssh/fossils_ed25519"
+    assert cfg.remote is None
+    assert cfg.publish_remote is None
+
+    # Re-running init on a valid existing config loads it for incremental editing:
+    # hitting EOF mid-way leaves the original config untouched.
+    write_config(
+        tmp_git_repo,
+        signing_key="~/.ssh/fossils_ed25519",
+        trusted_fingerprints=["SHA256:extra-device"],
+        chunk_size_mib=64,
+    )
+    orig_text = cfg_path.read_text(encoding="utf-8")
+    _patch_tty_inputs(monkeypatch, [])
+    assert main(["init"]) == 1
+    assert "init cancelled" in capsys.readouterr().err
+    assert cfg_path.read_text(encoding="utf-8") == orig_text
+
+    # Re-running init lets the user switch signing key (rejecting .pub first) while preserving
+    # untouched advanced settings (`trusted_fingerprints`, `chunk_size_mib`).
+    other_pub = ssh_ed25519_key.with_name(f"{ssh_ed25519_key.name}.pub")
+    _patch_tty_inputs(monkeypatch, ["y", str(other_pub), str(ssh_ed25519_key), "", ""])
+    assert main(["init"]) == 0
+    out = capsys.readouterr().out
+    assert "Updating existing config" in out
+    assert "Current signing key: ~/.ssh/fossils_ed25519" in out
+    assert "not the .pub file" in out
+    updated = Config.from_repo(repo)
+    assert updated.signing_key == str(ssh_ed25519_key)
+    assert updated.trusted_fingerprints == ("SHA256:extra-device",)
+    assert updated.chunk_size_mib == 64
+
+    # If existing config is invalid/incomplete, init warns and asks before starting fresh.
+    cfg_path.write_text("not = [valid toml\n", encoding="utf-8")
+    _patch_tty_inputs(monkeypatch, ["n"])
+    assert main(["init"]) == 0
+    assert "Start fresh and overwrite it?" in capsys.readouterr().out
+    assert cfg_path.read_text(encoding="utf-8") == "not = [valid toml\n"
+
+    _patch_tty_inputs(monkeypatch, ["y", "", "", ""])
+    assert main(["init"]) == 0
+    assert Config.from_repo(repo).signing_key == "~/.ssh/fossils_ed25519"
+
+
+def test_fossils_init_generates_keys_and_configures_sync_and_publish(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess
+
+    import fossils.init as init_mod
+    from fossils.signing import derive_public_key
+
+    monkeypatch.chdir(tmp_git_repo)
+    fake_home = tmp_path / "fresh_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    # Add two remotes so init shows remote hints and defaults publish remote to `origin`.
+    vault_url = str(tmp_path / "vault.git")
+    origin_url = str(tmp_path / "origin.git")
+    subprocess.run(["git", "remote", "add", "origin", origin_url], cwd=tmp_git_repo, check=True)
+    subprocess.run(["git", "remote", "add", "vault", vault_url], cwd=tmp_git_repo, check=True)
+
+    # Stub non-interactive key generation so the test never waits on ssh-keygen/age prompts.
+    def _stub_gen_signing(path: Path) -> bytes:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(path), "-q"],
+            check=True,
+            capture_output=True,
+        )
+        return derive_public_key(path)
+
+    def _stub_gen_age(path: Path, **_kw: object) -> tuple[str, ...]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# fake age key\nAGE-SECRET-KEY-1FAKE\n", encoding="utf-8")
+        return ("age1fakeexamplepublickey000000000000000000000000000000000000000",)
+
+    monkeypatch.setattr(init_mod, "generate_signing_key", _stub_gen_signing)
+    monkeypatch.setattr(init_mod, "generate_age_key", _stub_gen_age)
+
+    # Flow:
+    # 1. Signing key missing -> accept default ~/.ssh/fossils_ed25519 -> confirm generate (Y)
+    # 2. Configure sync -> y -> age key missing -> accept default ~/.config/fossils/age.key ->
+    #    confirm generate (Y) -> work_branch default -> remote "vault" -> remote_branch default
+    # 3. Configure publish -> y -> try colliding vault/main (rejected), then "proofs" accepted!
+    _patch_tty_inputs(
+        monkeypatch,
+        [
+            "",
+            "",
+            "y",
+            "",
+            "",
+            "",
+            "vault",
+            "",
+            "y",
+            "vault",
+            "main",
+            "proofs",
+        ],
+    )
+    assert main(["init"]) == 0
+    out = capsys.readouterr().out
+    assert "cannot use the same remote and branch as encrypted sync" in out
+    assert (fake_home / ".ssh" / "fossils_ed25519").is_file()
+    assert (fake_home / ".config" / "fossils" / "age.key").is_file()
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    assert cfg.signing_key == "~/.ssh/fossils_ed25519"
+    assert cfg.age_identities == ("~/.config/fossils/age.key",)
+    assert cfg.work_branch is not None
+    assert cfg.remote == "vault"
+    assert cfg.remote_branch == "main"
+    assert cfg.publish_remote == "vault"
+    assert cfg.publish_branch == "proofs"
+
+    # Re-running init on the existing config keeps current values as defaults:
+    # keep signing key, keep sync (press Enter on every sync default), change publish remote
+    # to `origin` while keeping branch `proofs`.
+    monkeypatch.setattr(
+        init_mod,
+        "derive_age_recipients",
+        lambda _p, **_kw: ("age1fakeexamplepublickey000000000000000000000000000000000000000",),
+    )
+    _patch_tty_inputs(
+        monkeypatch,
+        [
+            "",        # keep current signing key
+            "",        # keep encrypted sync enabled (default Y!)
+            "",        # keep current age key
+            "",        # keep current work branch
+            "",        # keep current sync remote `vault`
+            "",        # keep current sync remote branch `main`
+            "",        # keep public publish enabled (default Y!)
+            "origin",  # update publish remote to `origin`
+            "",        # keep current publish branch `proofs`
+        ],
+    )
+    assert main(["init"]) == 0
+    out = capsys.readouterr().out
+    assert "Current age key: ~/.config/fossils/age.key" in out
+    assert "Use a different or new age key?" in out
+    cfg2 = Config.from_repo(repo)
+    assert cfg2.remote == "vault"
+    assert cfg2.remote_branch == "main"
+    assert cfg2.publish_remote == "origin"
+    assert cfg2.publish_branch == "proofs"
+
+    # Re-running init and answering `n` to sync disables sync while keeping publish intact.
+    _patch_tty_inputs(monkeypatch, ["", "n", "", "", ""])
+    assert main(["init"]) == 0
+    cfg3 = Config.from_repo(repo)
+    assert cfg3.remote is None
+    assert cfg3.age_identities == ()
+    assert cfg3.publish_remote == "origin"
+    assert cfg3.publish_branch == "proofs"

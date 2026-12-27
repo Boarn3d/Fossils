@@ -142,8 +142,8 @@ class Config:
 
     @classmethod
     def blank(cls) -> Config:
-        """Return an unconfigured blank Config with empty required placeholders."""
-        return cls(signing_key="", work_branch="", remote="", remote_branch="")
+        """Return an unconfigured blank Config with empty signing_key placeholder."""
+        return cls(signing_key="")
 
     def to_dict(self) -> dict[str, dict[str, object]]:
         """Convert this Config into a nested `{section: {key: value}}` dict for TOML output."""
@@ -276,7 +276,7 @@ _BEFORE_SECTION: dict[str, str] = {
         "[publish]\n"
         "# Optional: default target for `fossils publish` (otherwise pass --remote and --branch).\n"
         '# remote = "<remote-name-or-url>"\n'
-        '# branch = "<public-proofs-branch>"\n'
+        '# branch = "proofs"\n'
     ),
 }
 
@@ -286,9 +286,9 @@ _AFTER_SECTION: dict[str, str] = {
         "# Tip: create a dedicated key (e.g. `ssh-keygen -t ed25519 -f ~/.ssh/fossils_ed25519`)\n"
         "# rather than reusing your default SSH login key. Its fingerprint is auto-trusted."
     ),
-    "[sync]": (
-        "# Required for `fossils epush` and `fossils epull`.\n"
-        "# Comment out or delete the empty lines below if you do not use encrypted sync."
+    "[sync]": "# Required for `fossils epush` and `fossils epull`.",
+    "[publish]": (
+        "# Optional: default target for `fossils publish` (otherwise pass --remote and --branch)."
     ),
     "[ots]": (
         "# Built-in pure-Python OTS v1 backend (default: 3-of-4 independent public Bitcoin APIs)."
@@ -296,19 +296,34 @@ _AFTER_SECTION: dict[str, str] = {
     "[tools]": "# Executable names or paths (resolved via PATH by default).",
 }
 
+_SYNC_OPTIONAL_HINT = (
+    "# Optional: required only for `fossils epush` and `fossils epull`.\n"
+    '# work_branch = "main"\n'
+    '# remote = "<remote-name-or-url>"\n'
+    '# remote_branch = "main"'
+)
+
+_TRUSTED_FP_HINT = (
+    "\n# Optional: extra trusted Ed25519 public key fingerprints (other devices / rotated keys).\n"
+    '# trusted_fingerprints = ["SHA256:..."]'
+)
+
+_AGE_IDENTITIES_HEADER = (
+    "\n# Dedicated age private key(s) for encrypted sync (epush / epull).\n"
+    "# Tip: create a dedicated key (e.g. `age-keygen -o ~/.config/fossils/age.key`).\n"
+    "# Their public keys are automatically included when encrypting."
+)
+
+_AGE_IDENTITIES_COMMENTED = '# age_identities = ["~/.config/fossils/age.key"]'
+
+_AGE_RECIPIENTS_HINT = (
+    "\n# Optional: extra age public keys to encrypt to (other devices / backup key / collaborators).\n"
+    "# If devices use separate age private keys, every writing device must list the other\n"
+    "# devices' public keys here; after adding a recipient, run `fossils epush --full`.\n"
+    '# age_recipients = ["age1..."]'
+)
+
 _AFTER_KEY: dict[str, str] = {
-    "signing_key": (
-        "\n# Optional: extra trusted Ed25519 public key fingerprints (other devices / rotated keys).\n"
-        '# trusted_fingerprints = ["SHA256:..."]\n'
-        "\n# Dedicated age private key(s) for encrypted sync (epush / epull).\n"
-        "# Tip: create a dedicated key (e.g. `age-keygen -o ~/.config/fossils/your-fossils-age.key`).\n"
-        "# Their public keys are automatically included when encrypting.\n"
-        '# age_identities = ["/path/to/your-fossils-age.key"]\n'
-        "\n# Optional: extra age public keys to encrypt to (other devices / backup key / collaborators).\n"
-        "# If devices use separate age private keys, every writing device must list the other\n"
-        "# devices' public keys here; after adding a recipient, run `fossils epush --full`.\n"
-        '# age_recipients = ["age1..."]'
-    ),
     "quorum": (
         "\n# Optional: override public Bitcoin API sources (built-ins or HTTPS Esplora API base URLs).\n"
         '# public_sources = ["mempool.space", "blockstream.info", "mempool.emzy.de", "blockcypher.com"]\n'
@@ -334,21 +349,45 @@ _AFTER_KEY: dict[str, str] = {
 }
 
 
-def annotate_blank_config(raw_toml: str) -> str:
-    """Attach user-facing comments and optional hints to pure `Config.blank().to_toml()`."""
+def annotate_config(raw_toml: str) -> str:
+    """Attach user-facing comments and unset optional hints to `Config.to_toml()`."""
+    data = tomllib.loads(raw_toml)
+    keys_sec = data.get("keys") if isinstance(data.get("keys"), dict) else {}
+    sync_sec = data.get("sync") if isinstance(data.get("sync"), dict) else {}
+    tools_sec = data.get("tools") if isinstance(data.get("tools"), dict) else {}
+    has_publish = "publish" in data
+    has_sync_targets = any(k in sync_sec for k in ("work_branch", "remote", "remote_branch"))
+
     out = [_HEADER_COMMENT]
     for line in raw_toml.splitlines():
-        if before := _BEFORE_SECTION.get(line):
-            out.append(before)
+        if line == "[ots]" and not has_publish:
+            out.append(_BEFORE_SECTION["[ots]"])
+        elif line.startswith("age_identities ="):
+            out.append(_AGE_IDENTITIES_HEADER)
         out.append(line)
-        if after_sec := _AFTER_SECTION.get(line):
+        if line == "[sync]":
+            out.append(_AFTER_SECTION["[sync]"] if has_sync_targets else _SYNC_OPTIONAL_HINT)
+        elif after_sec := _AFTER_SECTION.get(line):
             out.append(after_sec)
         elif "=" in line:
             key = line.split("=", 1)[0].strip()
-            if after_key := _AFTER_KEY.get(key):
+            if key == "signing_key":
+                if "trusted_fingerprints" not in keys_sec:
+                    out.append(_TRUSTED_FP_HINT)
+                if "age_identities" not in keys_sec:
+                    out.append(f"{_AGE_IDENTITIES_HEADER}\n{_AGE_IDENTITIES_COMMENTED}")
+                    if "age_recipients" not in keys_sec:
+                        out.append(_AGE_RECIPIENTS_HINT)
+            elif key == "age_identities":
+                if "age_recipients" not in keys_sec:
+                    out.append(_AGE_RECIPIENTS_HINT)
+            elif key == "age_bin":
+                if "ots_bin" not in tools_sec:
+                    out.append(_AFTER_KEY["age_bin"])
+            elif after_key := _AFTER_KEY.get(key):
                 out.append(after_key)
     return "\n".join(out).rstrip() + "\n"
 
 
 if __name__ == "__main__":
-    print(annotate_blank_config(Config.blank().to_toml()), end="")
+    print(annotate_config(Config.blank().to_toml()), end="")
