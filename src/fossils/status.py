@@ -17,7 +17,7 @@ from fossils.records import (
     count_record_proofs,
     format_aligned_commit,
 )
-from fossils.signing import derive_public_key, public_key_fingerprint, resolve_signing_key_path
+from fossils.signing import derive_public_key, public_key_fingerprint
 from fossils.stamp import list_pending_entries
 from fossils.sync import REMOTE_RECORDS_REF, REMOTE_WORK_REF
 
@@ -214,7 +214,7 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
     signing_key_exists = False
     signing_key_fp: str | None = None
     if config.signing_key is not None:
-        key_path = resolve_signing_key_path(repo, config.signing_key)
+        key_path = repo.resolve_path(config.signing_key)
         signing_key_exists = key_path.is_file()
         if signing_key_exists and ssh_ok:
             try:

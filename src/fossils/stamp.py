@@ -49,7 +49,6 @@ from fossils.signing import (
     derive_public_key,
     normalize_public_key,
     public_key_fingerprint,
-    resolve_signing_key_path,
     sign_digest,
     trusted_fingerprint_set,
     verify_signature,
@@ -469,7 +468,7 @@ def stamp(
             raise ConfigError(
                 "[keys].signing_key is not configured (edit .git/fossils/config.toml)"
             )
-        signing_key_path = resolve_signing_key_path(repo, config.signing_key)
+        signing_key_path = repo.resolve_path(config.signing_key)
         author_pub = derive_public_key(signing_key_path)
         current_fp = public_key_fingerprint(author_pub)
 

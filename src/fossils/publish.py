@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from types import MappingProxyType
-from urllib.parse import unquote, urlsplit
-from urllib.request import url2pathname
 
 from fossils.config import Config
 from fossils.git import (
@@ -19,7 +15,6 @@ from fossils.git import (
     VerificationError,
     WorkRepo,
     detect_remote_object_format,
-    is_local_path,
     ls_remote_head,
     redact_url,
 )
@@ -40,7 +35,6 @@ from fossils.records import (
 from fossils.signing import trusted_fingerprint_set
 from fossils.templates import PUBLISH_README_MD, VERIFY_MD
 
-_DEFAULT_PORTS = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
 _PUBLIC_REQUIRED_ROOT = frozenset({b"README.md", b"VERIFY.md", b"proofs"})
 _PUBLIC_ALLOWED_ROOT = _PUBLIC_REQUIRED_ROOT | {b".gitattributes"}
 _PUBLISH_GITATTRIBUTES = b"* -text\n"
@@ -68,68 +62,6 @@ class PublicAuditResult:
     proof_count: int
 
 
-def _strip_git_suffix(path: str) -> str:
-    path = path.rstrip("/\\")
-    if path.endswith(("/.git", "\\.git")):
-        return path[: -len("/.git")]
-    if path.endswith(".git"):
-        return path[: -len(".git")]
-    return path
-
-
-def _parse_network_url(url: str) -> tuple[str, int | None, str]:
-    """Parse network URL (`scheme://...` or SCP `host:path`) into `(host, port, path)`."""
-    text = url.strip()
-    if "://" in text:
-        try:
-            parsed = urlsplit(text)
-            scheme = parsed.scheme.lower()
-            host = (parsed.hostname or "").lower().rstrip(".")
-            raw_port = parsed.port
-        except ValueError as exc:
-            raise ConfigError(f"invalid URL: {redact_url(url)!r}") from exc
-        if not host:
-            raise ConfigError(f"missing host in URL: {redact_url(url)!r}")
-        port = None if raw_port == _DEFAULT_PORTS.get(scheme) else raw_port
-        path = _strip_git_suffix(unquote(parsed.path)).lstrip("/")
-        return host, port, path
-
-    host_part, path_part = text.split(":", 1)
-    host = host_part.rsplit("@", 1)[-1].lower().rstrip(".")
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1].rstrip(".")
-    if not host:
-        raise ConfigError(f"missing host in URL: {redact_url(url)!r}")
-    path = _strip_git_suffix(unquote(path_part)).lstrip("/")
-    return host, None, path
-
-
-def _normalize_url_key(url: str) -> str:
-    """Normalize local, `file://`, HTTP(S), and SSH URLs into a scheme-independent key."""
-    text = url.strip()
-    if text.lower().startswith("file://"):
-        try:
-            parsed = urlsplit(text)
-            raw_path = (
-                f"//{parsed.netloc}{parsed.path}"
-                if parsed.netloc and parsed.netloc.lower() != "localhost"
-                else parsed.path
-            )
-            local_path = url2pathname(raw_path)
-            return _strip_git_suffix(os.path.normcase(str(Path(local_path).resolve())))
-        except (ValueError, OSError) as exc:
-            raise ConfigError(f"invalid URL: {redact_url(url)!r}") from exc
-    if not is_local_path(text):
-        host, port, path = _parse_network_url(text)
-        host_fmt = f"[{host}]" if ":" in host else host
-        netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
-        return f"net://{netloc}/{path}"
-    try:
-        return _strip_git_suffix(os.path.normcase(str(Path(text).expanduser().resolve())))
-    except (ValueError, OSError) as exc:
-        raise ConfigError(f"invalid path: {redact_url(url)!r}") from exc
-
-
 def _resolve_publish_target(
     repo: WorkRepo,
     config: Config,
@@ -150,35 +82,6 @@ def _resolve_publish_target(
         )
     repo.validate_branch_name(target_branch, "publish branch")
     return repo.resolve_remote_url(target_remote, push=push), target_branch
-
-
-def _guard_publish_target(repo: WorkRepo, config: Config, target_url: str, branch: str) -> None:
-    target_key = _normalize_url_key(target_url)
-
-    if (
-        config.remote is not None
-        and config.remote_branch is not None
-        and branch == config.remote_branch
-    ):
-        enc_urls = (
-            repo.resolve_remote_url(config.remote, push=False),
-            repo.resolve_remote_url(config.remote, push=True),
-        )
-        enc_keys = {_normalize_url_key(u) for u in enc_urls}
-        if target_key in enc_keys:
-            raise ConfigError(
-                f"refusing to publish onto encrypted sync branch {branch!r} of "
-                f"{redact_url(target_url)}"
-            )
-
-    local_keys = {
-        _normalize_url_key(str(repo.toplevel)),
-        _normalize_url_key(str(repo.common_dir)),
-    }
-    if target_key in local_keys and (
-        branch == config.work_branch or repo.current_branch_ref() == f"refs/heads/{branch}"
-    ):
-        raise ConfigError(f"refusing to publish onto local work branch {branch!r}")
 
 
 def _select_all_proofs(
@@ -349,7 +252,9 @@ def publish_proofs(
     target_url, target_branch = _resolve_publish_target(
         repo, config, remote=remote, branch=branch, push=True
     )
-    _guard_publish_target(repo, config, target_url, target_branch)
+    config.validate_publish_target(repo, target_url, target_branch)
+    if repo.is_self_url(target_url) and repo.current_branch_ref() == f"refs/heads/{target_branch}":
+        raise ConfigError(f"refusing to publish onto local work branch {target_branch!r}")
 
     trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
 

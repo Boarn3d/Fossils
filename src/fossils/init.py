@@ -16,7 +16,6 @@ from fossils.signing import (
     derive_public_key,
     generate_signing_key,
     public_key_fingerprint,
-    resolve_signing_key_path,
 )
 
 _DEFAULT_SIGNING_KEY = "~/.ssh/fossils_ed25519"
@@ -54,12 +53,12 @@ def _prompt_value(
 
 
 def _prompt_key_setup(
+    repo: Repo,
     *,
     kind: str,
     path_label: str,
     gen_label: str,
     default_path: str,
-    resolve_path: Callable[[str], Path],
     validate_existing: Callable[[Path], str],
     generate_new: Callable[[Path], str],
     reject_pub: bool = False,
@@ -69,7 +68,7 @@ def _prompt_key_setup(
 
     Returns `(path_str, display_label, reused_default)`.
     """
-    default_resolved = resolve_path(default_path)
+    default_resolved = repo.resolve_path(default_path)
     path_default: str | None = default_path
     if default_resolved.exists() and not default_resolved.is_dir():
         try:
@@ -93,7 +92,7 @@ def _prompt_key_setup(
 
     while True:
         raw_path = _prompt_value(path_label, default=path_default)
-        resolved = resolve_path(raw_path)
+        resolved = repo.resolve_path(raw_path)
         if reject_pub and resolved.name.endswith(".pub"):
             print("Pass the private key path, not the .pub file.")
             continue
@@ -112,7 +111,11 @@ def _prompt_key_setup(
             f"Key not found at {raw_path}. Generate a new {gen_label}?",
             default=True,
         ):
-            label = generate_new(resolved)
+            try:
+                label = generate_new(resolved)
+            except (FossilsError, OSError) as exc:
+                print(f"Failed to generate {kind}: {exc}")
+                continue
             print(f"Generated {kind}: {raw_path} ({label})")
             return raw_path, label, False
 
@@ -165,11 +168,11 @@ def run_init() -> int:
 
         signing_default = existing_cfg.signing_key or _DEFAULT_SIGNING_KEY
         signing_key, signing_fp, _ = _prompt_key_setup(
+            repo,
             kind="signing key",
             path_label="Signing key path",
             gen_label="Ed25519 key with ssh-keygen",
             default_path=signing_default,
-            resolve_path=lambda raw: resolve_signing_key_path(repo, raw),
             validate_existing=lambda p: public_key_fingerprint(derive_public_key(p)),
             generate_new=lambda p: public_key_fingerprint(generate_signing_key(p)),
             reject_pub=True,
@@ -187,7 +190,6 @@ def run_init() -> int:
         work_branch: str | None = None
         sync_remote: str | None = None
         sync_remote_branch: str | None = None
-        sync_url: str | None = None
 
         print()
         if _prompt_yes_no("Configure encrypted sync (epush/epull)?", default=had_sync):
@@ -197,11 +199,11 @@ def run_init() -> int:
                 else _DEFAULT_AGE_KEY
             )
             age_key, _age_recipient, reused_age = _prompt_key_setup(
+                repo,
                 kind="age key",
                 path_label="Age identity path",
                 gen_label="age key with age-keygen",
                 default_path=age_default,
-                resolve_path=lambda raw: Path(raw).expanduser(),
                 validate_existing=lambda p: derive_age_recipients(
                     str(p), age_bin=existing_cfg.age_bin
                 )[0],
@@ -242,7 +244,7 @@ def run_init() -> int:
                     ),
                 )
                 try:
-                    sync_url = repo.resolve_sync_remote_url(candidate)
+                    repo.resolve_sync_remote_url(candidate)
                     sync_remote = candidate
                     break
                 except ConfigError as exc:
@@ -291,6 +293,11 @@ def run_init() -> int:
                     print(f"Invalid publish remote: {exc}")
 
             default_pub_branch = existing_cfg.publish_branch or "proofs"
+            sync_cfg = Config(
+                work_branch=work_branch,
+                remote=sync_remote,
+                remote_branch=sync_remote_branch,
+            )
             while True:
                 candidate = _prompt_value("Public proofs branch", default=default_pub_branch)
                 try:
@@ -298,15 +305,16 @@ def run_init() -> int:
                 except ConfigError as exc:
                     print(f"Invalid branch name: {exc}")
                     continue
-                if (
-                    sync_url is not None
-                    and sync_remote_branch is not None
-                    and pub_url == sync_url
-                    and valid_branch == sync_remote_branch
-                ):
-                    print(
-                        "Publish target cannot use the same remote and branch as encrypted sync."
-                    )
+                try:
+                    sync_cfg.validate_publish_target(repo, pub_url, valid_branch)
+                    if repo.is_self_url(pub_url) and (
+                        repo.current_branch_ref() == f"refs/heads/{valid_branch}"
+                    ):
+                        raise ConfigError(
+                            f"refusing to publish onto local work branch {valid_branch!r}"
+                        )
+                except ConfigError as exc:
+                    print(exc)
                     continue
                 publish_branch = valid_branch
                 break

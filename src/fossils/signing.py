@@ -106,12 +106,6 @@ def public_key_fingerprint(author_pub: bytes) -> str:
     return f"SHA256:{digest_b64}"
 
 
-def resolve_signing_key_path(repo: Repo, signing_key: str) -> Path:
-    """Resolve `[keys].signing_key` relative to the repository root if not absolute."""
-    candidate = Path(signing_key).expanduser()
-    return candidate if candidate.is_absolute() else (repo.toplevel / candidate)
-
-
 def _read_normalized_pub_file(pub_path: Path) -> bytes:
     try:
         raw_pub = pub_path.read_bytes()
@@ -180,7 +174,7 @@ def trusted_fingerprint_set(
     """Return the set of locally trusted author public key fingerprints."""
     trusted = set(config.trusted_fingerprints)
     if config.signing_key is not None:
-        key_path = resolve_signing_key_path(repo, config.signing_key)
+        key_path = repo.resolve_path(config.signing_key)
         author_pub = derive_public_key(key_path)
         trusted.add(public_key_fingerprint(author_pub))
     if require_non_empty and not trusted:

@@ -15,6 +15,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 try:
     import fcntl
@@ -94,6 +96,7 @@ _ISOLATED_GIT_ENV_KEYS = (
 )
 _PUSH_CONFLICT_TOKENS = ("rejected", "non-fast-forward", "fetch first", "stale info")
 _NO_AUTO_MAINTENANCE_ARGS = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
 
 
 class FossilsError(Exception):
@@ -262,6 +265,68 @@ def is_local_path(target: str) -> bool:
     return ":" not in target.split("/", 1)[0]
 
 
+def _strip_git_suffix(path: str) -> str:
+    path = path.rstrip("/\\")
+    if path.endswith(("/.git", "\\.git")):
+        return path[: -len("/.git")]
+    if path.endswith(".git"):
+        return path[: -len(".git")]
+    return path
+
+
+def _parse_network_url(url: str) -> tuple[str, int | None, str]:
+    """Parse network URL (`scheme://...` or SCP `host:path`) into `(host, port, path)`."""
+    text = url.strip()
+    if "://" in text:
+        try:
+            parsed = urlsplit(text)
+            scheme = parsed.scheme.lower()
+            host = (parsed.hostname or "").lower().rstrip(".")
+            raw_port = parsed.port
+        except ValueError as exc:
+            raise ConfigError(f"invalid URL: {redact_url(url)!r}") from exc
+        if not host:
+            raise ConfigError(f"missing host in URL: {redact_url(url)!r}")
+        port = None if raw_port == _DEFAULT_PORTS.get(scheme) else raw_port
+        path = _strip_git_suffix(unquote(parsed.path)).lstrip("/")
+        return host, port, path
+
+    host_part, path_part = text.split(":", 1)
+    host = host_part.rsplit("@", 1)[-1].lower().rstrip(".")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1].rstrip(".")
+    if not host:
+        raise ConfigError(f"missing host in URL: {redact_url(url)!r}")
+    path = _strip_git_suffix(unquote(path_part)).lstrip("/")
+    return host, None, path
+
+
+def normalize_url_key(url: str) -> str:
+    """Normalize local, `file://`, HTTP(S), and SSH URLs into a scheme-independent key."""
+    text = url.strip()
+    if text.lower().startswith("file://"):
+        try:
+            parsed = urlsplit(text)
+            raw_path = (
+                f"//{parsed.netloc}{parsed.path}"
+                if parsed.netloc and parsed.netloc.lower() != "localhost"
+                else parsed.path
+            )
+            local_path = url2pathname(raw_path)
+            return _strip_git_suffix(os.path.normcase(str(Path(local_path).resolve())))
+        except (ValueError, OSError) as exc:
+            raise ConfigError(f"invalid URL: {redact_url(url)!r}") from exc
+    if not is_local_path(text):
+        host, port, path = _parse_network_url(text)
+        host_fmt = f"[{host}]" if ":" in host else host
+        netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+        return f"net://{netloc}/{path}"
+    try:
+        return _strip_git_suffix(os.path.normcase(str(Path(text).expanduser().resolve())))
+    except (ValueError, OSError) as exc:
+        raise ConfigError(f"invalid path: {redact_url(url)!r}") from exc
+
+
 def _parse_ls_tree_output(data: bytes) -> list[TreeEntry]:
     entries: list[TreeEntry] = []
     for record in data.split(b"\x00"):
@@ -428,6 +493,18 @@ class Repo:
     toplevel: Path
     common_dir: Path
     _object_format: str | None = field(default=None, repr=False, compare=False)
+
+    def resolve_path(self, raw: str) -> Path:
+        """Expand `~` and resolve a relative path against the repository root."""
+        candidate = Path(raw).expanduser()
+        return candidate if candidate.is_absolute() else (self.toplevel / candidate)
+
+    def is_self_url(self, url: str) -> bool:
+        """Return True if `url` resolves to this repository's worktree or common Git dir."""
+        return normalize_url_key(url) in {
+            normalize_url_key(str(self.toplevel)),
+            normalize_url_key(str(self.common_dir)),
+        }
 
     @classmethod
     def open(cls, cwd: Path | None = None) -> WorkRepo:
@@ -1234,10 +1311,7 @@ class WorkRepo(Repo):
     def _normalize_local_target(self, target: str) -> str:
         _validate_remote_url(target)
         if is_local_path(target):
-            candidate = Path(target).expanduser()
-            if not candidate.is_absolute():
-                candidate = (self.toplevel / candidate).resolve()
-            return _validate_remote_url(str(candidate))
+            return _validate_remote_url(str(self.resolve_path(target).resolve()))
         return target
 
     def resolve_remote_url(self, remote_or_url: str, *, push: bool = False) -> str:

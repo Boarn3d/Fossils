@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from fossils.git import ConfigError, Repo, WorkRepo, redact_url
+from fossils.git import ConfigError, Repo, WorkRepo, normalize_url_key, redact_url
 
 DEFAULT_PUBLIC_SOURCES: tuple[str, ...] = (
     "mempool.space",
@@ -213,6 +213,31 @@ class Config:
                 )
         return cfg
 
+    def validate_publish_target(self, repo: WorkRepo, target_url: str, branch: str) -> None:
+        """Reject a publish target colliding with configured sync remote or local work branch."""
+        if (
+            self.remote is not None
+            and self.remote_branch is not None
+            and branch == self.remote_branch
+        ):
+            target_key = normalize_url_key(target_url)
+            enc_keys = {
+                normalize_url_key(repo.resolve_remote_url(self.remote, push=False)),
+                normalize_url_key(repo.resolve_remote_url(self.remote, push=True)),
+            }
+            if target_key in enc_keys:
+                raise ConfigError(
+                    f"refusing to publish onto encrypted sync branch {branch!r} of "
+                    f"{redact_url(target_url)}"
+                )
+
+        if (
+            self.work_branch is not None
+            and branch == self.work_branch
+            and repo.is_self_url(target_url)
+        ):
+            raise ConfigError(f"refusing to publish onto local work branch {branch!r}")
+
     def to_toml(self) -> str:
         """Serialize this Config directly to standard TOML (pure data, no comments)."""
         return _dump_toml(self.to_dict())
@@ -224,7 +249,15 @@ class Config:
             data = tomllib.loads(text)
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"invalid TOML in {source}: {exc}") from exc
-        return cls.from_dict(data, validate_branch=repo.validate_branch_name, source=source)
+        cfg = cls.from_dict(data, validate_branch=repo.validate_branch_name, source=source)
+        if (
+            cfg.publish_remote is not None
+            and cfg.publish_branch is not None
+            and cfg.publish_branch in (cfg.remote_branch, cfg.work_branch)
+        ):
+            pub_url = repo.resolve_remote_url(cfg.publish_remote, push=True)
+            cfg.validate_publish_target(repo, pub_url, cfg.publish_branch)
+        return cfg
 
     @classmethod
     def from_repo(cls, repo: WorkRepo, *, path: Path | None = None) -> Config:

@@ -569,9 +569,7 @@ def _resolve_identity_paths(
         return []
     resolved: list[str] = []
     for raw in identities:
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            path = repo.toplevel / path
+        path = repo.resolve_path(raw)
         if not path.is_file():
             raise ConfigError(f"age identity file not found: {path}")
         resolved.append(str(path))

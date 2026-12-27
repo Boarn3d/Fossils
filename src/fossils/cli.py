@@ -27,7 +27,6 @@ from fossils.search import format_search_report, search_repo, write_search_csv
 from fossils.signing import (
     derive_public_key,
     public_key_fingerprint,
-    resolve_signing_key_path,
     trusted_fingerprint_set,
 )
 from fossils.stamp import (
@@ -443,7 +442,7 @@ def _cmd_stamp(args: argparse.Namespace) -> int:
         )
     ):
         signer_fp = public_key_fingerprint(
-            derive_public_key(resolve_signing_key_path(repo, cfg.signing_key))
+            derive_public_key(repo.resolve_path(cfg.signing_key))
         )
     pending_by_id = (
         {entry.request_id: entry for entry in list_pending_entries(repo)}
