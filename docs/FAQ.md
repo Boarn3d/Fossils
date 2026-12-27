@@ -56,6 +56,12 @@ You can also edit `.git/fossils/config.toml` directly in any editor and run `fos
 
 ## 2. Timestamping, Keys & Public Fingerprints (`stamp` / `publish`)
 
+### How does Fossils differ from `git commit -S` + OpenTimestamps Git integration (or stamping a tarball with `ots`)?
+
+- **Untouched Git history**: Signing and timestamping commits directly binds proofs to commit objects and ancestry, so `amend`, `rebase`, or `squash` breaks or drops them. Fossils hashes the committed file tree out-of-band and archives confirmed snapshots under `refs/fossils/records`, so proofs survive history rewrites.
+- **Selective file-level disclosure**: Stamping a Git commit or tarball requires revealing the entire snapshot (and often Git metadata) to verify anything. Fossils' `merkle-v1` tree lets you later prove a single file existed in the snapshot via `fossils export --only`, without exposing the remaining files or filenames.
+- **Zero-leakage publishing & optional encrypted sync**: Publish standalone proofs without filenames (`publish`), and optionally back up private work and proofs across devices with `age` (`epush` / `epull`)—or use timestamping alone without configuring sync.
+
 ### How long does `fossils stamp` stay `pending` before confirming?
 
 OpenTimestamps calendars batch submissions into periodic Bitcoin transactions, and Bitcoin blocks arrive roughly every 10 minutes on average. Confirmation typically takes **10 minutes to 1–2 hours**. Re-run `fossils stamp --update` later; once a calendar returns a complete Bitcoin attestation and verification passes, Fossils admits the proof into `refs/fossils/records` and removes the local pending entry.
@@ -171,9 +177,9 @@ Yes—configure a separate Git remote alias for each channel (see [docs/SCENARIO
 
 ## 5. Trust & Legal Boundaries
 
-### Is the default 3-of-4 public Bitcoin API quorum safe, and how do I remove all third-party trust?
+### Do I need to run a Bitcoin full node? Is the default 3-of-4 public API quorum safe?
 
-By default, Fossils queries four independent public Bitcoin block APIs, requires at least 3 to agree on the block header, and verifies the 80-byte Proof-of-Work header locally (any disagreement fails closed). For **zero third-party trust**, point `[ots].verify_mode = "bitcoin_rpc"` at your own Bitcoin Core node (see [docs/GUIDE.md §3](./GUIDE.md#3-ots--bitcoin-verification-modes)).
+No—Fossils works out of the box without running a Bitcoin node. By default, it queries four independent public Bitcoin block APIs, requires at least 3 to agree on the block header, and verifies the 80-byte Proof-of-Work header locally (any disagreement fails closed). For **zero third-party trust**, point `[ots].verify_mode = "bitcoin_rpc"` at your own Bitcoin Core node (see [docs/GUIDE.md §3](./GUIDE.md#3-ots--bitcoin-verification-modes)).
 
 ### Does passing `fossils verify` legally prove authorship or copyright?
 
