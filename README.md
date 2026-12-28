@@ -36,7 +36,7 @@ Suppose you've finished a derivation in `paper/derivation.tex` and want a record
 
 ### Setup
 
-Fossils runs on Linux, macOS, and Windows with Git and OpenSSH 8.1+ (`ssh-keygen`). Only encrypted sync requires `age`.
+Fossils runs on Linux, macOS ([notes](./docs/FAQ.md#is-macos-supported)), and Windows with Git and OpenSSH 8.1+ (`ssh-keygen`). Only encrypted sync requires `age`.
 
 **Recommended (no Python setup needed):**
 

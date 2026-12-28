@@ -36,7 +36,7 @@ Fossils 对已 Commit 的内容进行签名，再通过 [OpenTimestamps](https:/
 
 ### 安装与初始化
 
-Fossils 支持 Linux、macOS 和 Windows 平台，需要先安装 Git 和 OpenSSH 8.1+（`ssh-keygen`）。加密同步功能需要额外安装 `age`。
+Fossils 支持 Linux、macOS（[注意事项](./docs/FAQ.md#is-macos-supported)）和 Windows 平台，需要先安装 Git 和 OpenSSH 8.1+（`ssh-keygen`）。加密同步功能需要额外安装 `age`。
 
 **推荐方式（无需自己配置 Python）：**
 

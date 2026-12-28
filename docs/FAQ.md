@@ -1,12 +1,12 @@
 # Frequently Asked Questions (FAQ)
 
-This FAQ focuses on **real-world pitfalls, cross-platform behavior, and non-obvious design choices**—the things that surprise users when they first use Fossils across Linux and Windows.
+This FAQ focuses on **real-world pitfalls, cross-platform behavior, and non-obvious design choices**—the things that surprise users when they first use Fossils across Linux, macOS, and Windows.
 
 For step-by-step setup and the full command/config reference, see [docs/GUIDE.md](./GUIDE.md). For deployment recipes, see [docs/SCENARIOS.md](./SCENARIOS.md).
 
 ---
 
-## 1. Cross-Platform & Line Endings (Linux / Windows)
+## 1. Cross-Platform & Line Endings (Linux / macOS / Windows)
 
 ### Why does `verify` fail with a digest mismatch or `CRLF line endings detected` when the files look identical?
 
@@ -40,6 +40,18 @@ Because snapshots must be **deterministically verifiable and exportable on every
 - `:` triggers NTFS Alternate Data Streams on Windows; `CON`/`PRN`/`AUX`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9` are reserved Win32 device names;
 - `README.md` and `readme.md` (or a file `foo` and directory `FOO/`) collide on case-insensitive filesystems (Windows NTFS, default macOS APFS);
 - Symlinks and Git submodules point outside the snapshot's self-contained bytes and could escape the verified directory.
+
+### Is macOS supported?
+
+**CI-verified, without hands-on hardware testing.** Fossils uses standard POSIX APIs with zero macOS-specific forks, and the full offline test suite passes on GitHub Actions `macos-latest` (Apple Silicon), so it is expected to work normally on macOS. However, the maintainer does not own a Mac and cannot perform hands-on manual testing—minor platform-specific edge cases (for example on older macOS releases, Intel Macs, or interactive terminal workflows) may still surface. Bug reports are welcome.
+
+**Watch out for Finder, archive tools, and iCloud.** Because `merkle-v1` binds strictly to exact relative paths and raw file bytes, macOS desktop features can silently alter directories outside Git:
+
+- **Finder** creates and modifies hidden `.DS_Store` files simply when browsing a folder; Finder's "Compress" injects `__MACOSX/` and `._*` AppleDouble entries; BSD `tar` writes `._*` files unless `COPYFILE_DISABLE=1` is set.
+- **iCloud Desktop & Documents** can evict local files into `.filename.icloud` stubs when "Optimize Mac Storage" is enabled.
+- **APFS / HFS+ Unicode**: Modern APFS preserves NFC/NFD bytes on creation but treats NFC and NFD spellings as equivalent on lookup (and older HFS+ or certain tools may decompose filenames to NFD).
+
+In practice: add `.DS_Store` and `._*` to `.gitignore`, run verification from Terminal rather than browsing exported `work/` folders in Finder, and always verify a restored copy of whatever backup format you choose.
 
 ### How do I change the editor used by `fossils config edit` (especially with spaces in Windows paths)?
 

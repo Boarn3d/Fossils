@@ -2,10 +2,10 @@
 
 This document outlines the completed milestones and remaining engineering priorities. It focuses on **what we are working on next and what we deliberately choose NOT to expand**, rather than speculative release dates.
 
-## Current Baseline (`v0.6.3`)
+## Current Baseline (`v0.7.0`)
 
-- Complete core workflow: Git-native Bitcoin timestamping (`stamp`, `merkle-v1` / `fossils-v2` with built-in pure-Python OTS v1 client + `BitcoinVerifier` RPC/quorum backends), `age`-encrypted multi-device sync (`epush` / `epull`), append-only G-Set proof records (`refs/fossils/records`), zero-leakage proof publishing (`publish` with `.gitattributes` LF protection), full & selective standalone evidence export/verification (`export` / `verify`), offline bidirectional lookup (`search`), and disaster-recovery drills (`fsck`).
-- Zero third-party Python runtime dependencies, native Linux & Windows support (verified on Linux + sharded `windows-latest` CI), executable state-transition sync test matrix ([docs/SYNC_MATRIX.md](./SYNC_MATRIX.md)), dual-verifier conformance tests (`fossils verify` vs. standalone `VERIFY.md`), frozen cross-version golden vectors, automated GitHub release-proof attachment, an interactive static `Try it` verification demo, and practical troubleshooting docs ([docs/FAQ.md](./FAQ.md)).
+- Complete core workflow: Git-native Bitcoin timestamping (`stamp`, `merkle-v1` / `fossils-v2` with built-in pure-Python OTS v1 client + `BitcoinVerifier` RPC/quorum backends), `age`-encrypted multi-device sync (`epush` / `epull`), append-only G-Set proof records (`refs/fossils/records`), zero-leakage proof publishing (`publish` with `.gitattributes` LF protection), full & selective standalone evidence export/verification (`export` / `verify`), offline bidirectional lookup (`search`), interactive setup (`init`), inline TTY verification progress, and disaster-recovery drills (`fsck`).
+- Zero third-party Python runtime dependencies, PyPI Trusted Publishing releases + cross-platform `uv` installer scripts, native Linux / macOS (CI-verified) / Windows support (verified on Linux Python 3.12/3.13, `macos-latest`, and sharded `windows-latest` CI), executable state-transition sync test matrix ([docs/SYNC_MATRIX.md](./SYNC_MATRIX.md)), dual-verifier conformance tests (`fossils verify` vs. standalone `VERIFY.md`), frozen cross-version golden vectors, automated GitHub release-proof attachment, an interactive static `Try it` verification demo, entry-level [README.zh-CN.md](../README.zh-CN.md), and practical troubleshooting docs ([docs/FAQ.md](./FAQ.md)).
 
 ## Scope Freeze & Anti-Bloat Principle
 
@@ -37,31 +37,29 @@ Fossils' core functional scope is **feature-complete**. Every additional subsyst
 - Cross-platform line-ending defense-in-depth: public `proofs` branches ship root `.gitattributes` (`* -text`), `fsck --publish` audits its content, both verifiers emit explicit CRLF diagnostics, and `docs/FAQ.md` documents Windows/CRLF pitfalls.
 - Sharded `windows-latest` CI coverage alongside Linux Python 3.12/3.13, Ruff lint, and wheel build checks.
 
+### 4. Distribution, Platform Closure & Onboarding *(Completed)*
+
+- **PyPI packaging & installers**: Official releases published via Trusted Publishing (`pipx install fossils` / `uv tool install fossils`), plus cross-platform user-level `uv` installer scripts (`install/install.sh`, `install/install.ps1`).
+- **macOS CI coverage & boundaries**: Added `macos-latest` (Apple Silicon) CI coverage alongside Linux and Windows, verified APFS non-ASCII NFC path round-trips, and documented macOS caveats in [docs/FAQ.md](./FAQ.md#is-macos-supported).
+- **Thin interactive `fossils init`**: Minimal repo-local setup over `.git/fossils/config.toml` that detects or generates `~/.ssh/fossils_ed25519` for reuse across repositories and optionally configures sync/publish with no implicit global state.
+- **Focused onboarding & independence docs**: Added entry-level [README.zh-CN.md](../README.zh-CN.md), codified snapshot-only commitment & implementation independence across `README` / `VERIFY.md` / `GUIDE.md`, and expanded [docs/FAQ.md](./FAQ.md).
+
 ---
 
 ## Ongoing & Active Priorities (Path to `v1.0`)
 
-### 4. Codebase Tightening & Maintenance Hygiene *(Ongoing)*
+### 5. Codebase Tightening & Maintenance Hygiene *(Ongoing)*
 
 Continuous simplification, invariant tightening, and hardening passes ("spring cleaning") rather than a one-time milestone:
 
 - Ongoing passes across core modules (`sync.py`, `records.py`, `cli.py`, `ots/verifier.py`, `git.py`, `stamp.py`) to flatten flows, unify batched Git plumbing, enforce valid-by-construction boundaries (`RecordsCommit`, `PendingReceipt`), and delete dead paths without speculative abstractions (see [docs/dev/REFACTOR.md](./dev/REFACTOR.md)).
 - Keep architecture guardrails (`tests/unit/test_guardrails.py`) and cross-version golden vectors tight as the codebase evolves.
 
-### 5. Distribution, Platform Closure & Onboarding
-
-Make first-time adoption fast and intuitive without adding subsystems or hidden global state:
-
-- **PyPI packaging**: Publish official releases via Trusted Publishing so users can install with `pipx install fossils` / `uv tool install fossils`.
-- **Native macOS support & CI**: Add `macos-latest` CI coverage and validate macOS-specific behaviors (including APFS/HFS+ Unicode NFD path handling).
-- **Thin interactive `fossils init`**: A minimal interactive setup over `.git/fossils/config.toml` that checks for an existing default Ed25519 signing key (e.g., `~/.ssh/fossils_ed25519`), offers to generate one if missing, and lets subsequent repositories reuse the same key with a single Enter—always writing explicit repo-local configuration with no implicit global state.
-- **Focused onboarding docs**: Maintain an entry-level `README.zh-CN.md` (without duplicating the full long-form documentation) and keep [docs/FAQ.md](./FAQ.md) sharp as recurring evaluation and usage questions emerge.
-
 ### 6. Workflow QoL Polish
 
 Refine day-to-day ergonomics strictly from real usage:
 
-- Clearer recovery hints in CLI errors and readable summaries across daily commands.
+- Clearer recovery hints in CLI errors and readable summaries across daily commands (inline TTY verification progress already landed).
 - Documentation-level automation recipes (e.g., scheduled `fossils stamp --update --strict` and reusable release-proof workflows) while keeping Fossils itself daemon-free.
 
 ### 7. Extreme Edge-Case Hardening & Pre-`v1.0` Freeze
