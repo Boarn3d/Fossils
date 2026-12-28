@@ -212,6 +212,7 @@ def test_sign_digest_passphrase_key_fails_non_interactively_and_prompts_on_tty(
     import pty
     import select
     import termios
+    import time
 
     # Interactive PTY invocation prompts for passphrase and produces a valid signature.
     sig_out = tmp_path / "out.sig"
@@ -244,13 +245,32 @@ def test_sign_digest_passphrase_key_fails_non_interactively_and_prompts_on_tty(
         preexec_fn=_set_ctty,
     )
     os.close(slave)
+    # Keep draining the PTY master until exit: macOS `readpassphrase(3)` calls
+    # `tcsetattr(TCSAFLUSH)` after writing the trailing newline, which blocks
+    # until the master side reads all queued output.
+    deadline = time.monotonic() + 10.0
+    tty_buf = bytearray()
+    sent = False
     try:
-        ready, _, _ = select.select([master], [], [], 5.0)
-        assert ready, "expected ssh-keygen passphrase prompt on PTY"
-        prompt = os.read(master, 4096)
-        assert b"passphrase" in prompt.lower()
-        os.write(master, f"{passphrase}\n".encode("ascii"))
-        _, err = proc.communicate(timeout=10)
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([master], [], [], min(0.2, remaining))
+            if ready:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                tty_buf.extend(chunk)
+                lower = bytes(tty_buf).lower()
+                if not sent and b"passphrase" in lower and b":" in lower:
+                    os.write(master, f"{passphrase}\n".encode("ascii"))
+                    sent = True
+            elif proc.poll() is not None:
+                break
+        assert sent, f"expected ssh-keygen passphrase prompt on PTY, got: {bytes(tty_buf)!r}"
+        _, err = proc.communicate(timeout=5)
     finally:
         os.close(master)
 

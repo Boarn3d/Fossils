@@ -416,26 +416,11 @@ def test_bundle_list_heads_valid_utf8_and_rejects_non_utf8_ref(
     }
 
     bad_bundle = tmp_path / "bad.bundle"
-    if sys.platform != "win32":
-        bad_ref = b"refs/heads/bad-\xff-ref"
-        subprocess.run(
-            [b"git", b"update-ref", bad_ref, c1.encode("ascii")],
-            cwd=tmp_git_repo,
-            check=True,
-            capture_output=True,
-        )
-        subprocess.run(
-            [b"git", b"bundle", b"create", str(bad_bundle).encode("utf-8"), bad_ref],
-            cwd=tmp_git_repo,
-            check=True,
-            capture_output=True,
-        )
-    else:
-        # Windows cannot pass raw non-UTF-8 bytes in argv; patch the bundle header bytes directly.
-        raw_bundle = valid_bundle.read_bytes()
-        patched = raw_bundle.replace(b"refs/heads/main\n", b"refs/heads/bad-\xff-ref\n", 1)
-        assert patched != raw_bundle
-        bad_bundle.write_bytes(patched)
+    # Patch the bundle header bytes directly (avoids OS/FS non-UTF-8 filename restrictions on APFS/NTFS).
+    raw_bundle = valid_bundle.read_bytes()
+    patched = raw_bundle.replace(b"refs/heads/main\n", b"refs/heads/bad-\xff-ref\n", 1)
+    assert patched != raw_bundle
+    bad_bundle.write_bytes(patched)
     repo.bundle_verify(bad_bundle)
     with pytest.raises(VerificationError) as exc_info:
         repo.bundle_list_heads(bad_bundle)
@@ -674,13 +659,13 @@ def test_ls_remote_head_ignores_unrelated_non_utf8_refs(
     git(tmp_git_repo, "push", str(bare_git_repo), f"{c_other}:refs/heads/café")
 
     # Add a non-UTF-8 ref that matches the `refs/heads/main` suffix and sorts before it.
-    if sys.platform != "win32":
-        subprocess.run(
-            [b"git", b"update-ref", b"refs/heads/a\xff/refs/heads/main", c_other.encode("ascii")],
-            cwd=bare_git_repo,
-            check=True,
-            capture_output=True,
-        )
+    # Write directly to `packed-refs` so it works on filesystems that enforce UTF-8 filenames (APFS/NTFS).
+    packed_refs = bare_git_repo / "packed-refs"
+    packed_refs.write_bytes(
+        b"# pack-refs with: peeled fully-peeled sorted\n"
+        + f"{c_other} ".encode("ascii")
+        + b"refs/heads/a\xff/refs/heads/main\n"
+    )
 
     assert ls_remote_head(str(bare_git_repo), "main") == c_main
     assert ls_remote_head(str(bare_git_repo), "café") == c_other
