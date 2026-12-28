@@ -18,7 +18,7 @@ English | [简体中文](./README.zh-CN.md)
 
 **Decentralized timestamping, encrypted sync, and selective disclosure for private work in Git.**
 
-Fossils is a Git-native CLI for writers, researchers, artists, and engineers who want a verifiable record of their work before they're ready to share it.
+Fossils is a Git-native CLI for students, writers, researchers, artists, engineers, and creators of all kinds. It lets you establish what your work contained and that it existed by a given point in time, without having to make it public.
 
 It signs a committed snapshot and anchors the signed digest to Bitcoin via [OpenTimestamps](https://opentimestamps.org/). You can sync your work across devices in `age`-encrypted Git bundles, publish the proof alone, or disclose individual files from the original snapshot.
 
@@ -32,7 +32,7 @@ It signs a committed snapshot and anchors the signed digest to Bitcoin via [Open
 
 ## Quick Start
 
-Suppose you've finished a derivation in `paper/derivation.tex` and want a record of it before revising your paper. Later, a collaborator may need to verify that version without seeing your other notes.
+Suppose you've finished a derivation in `paper/derivation.tex` and want a record of it before revising your paper. Later, a collaborator can verify that this exact derivation already existed at the time, without seeing the rest of your notes.
 
 ### Setup
 
@@ -52,7 +52,7 @@ irm https://raw.githubusercontent.com/Boarn3d/Fossils/main/install/install.ps1 |
 
 Before running the installer, keep a few things in mind:
 
-- **Prerequisites stay on your `PATH`.** Git and OpenSSH (`ssh-keygen`) must be installed first and available on your `PATH` wherever you use Fossils (not only inside a temporary environment).
+- **Install Git and OpenSSH first.** Git and OpenSSH (`ssh-keygen`) must be installed first and available on your `PATH` wherever you use Fossils (not only inside a temporary environment).
 - **Your existing Python stays untouched.** The script uses [`uv`](https://docs.astral.sh/uv/) to install Fossils with its own isolated Python 3.12 for the current user (no `sudo` or admin rights). If `uv` is not installed yet, the script will ask before downloading it.
 - **Reopen your terminal if prompted.** After installation finishes, open a new terminal window if the installer asks you to so `fossils` is picked up. To upgrade later, run `uv tool upgrade fossils`.
 
@@ -74,9 +74,9 @@ fossils init
 
 ### 1. Commit and stamp
 
-- **Commit as usual**, then run `fossils stamp`. It signs the full snapshot at `HEAD`, sends only a salted hash to OpenTimestamps, and saves a local receipt.
+- **Commit as usual** with git commit, then run fossils stamp. It signs the full snapshot at HEAD, sends only a salted hash to OpenTimestamps, and saves a local receipt.
 - **Keep working.** Further edits and commits leave the pending request unchanged. Bitcoin confirmation typically takes 10 minutes to 2 hours.
-- **If you use encrypted sync**, `fossils epush` backs up committed work and confirmed proofs. Pending receipts stay in the original repository.
+- If you use encrypted sync, fossils epush backs up committed work and confirmed proofs. **Pending receipts remain local to the repository where you stamped the snapshot.**
 
 ### 2. Confirm your proof
 
@@ -102,16 +102,16 @@ fossils verify ../evidence/proof ../evidence/work
 
 Send the `evidence/` directory to your collaborator. They can verify the file's exact contents and path against the signed snapshot.
 
-- **Full snapshot.** Omit `--only paper/derivation.tex` to include every committed file.
+- **Full snapshot.** Omit `--only paper/derivation.tex` to export the entire repository snapshot as it was at that commit.
 - **Proof alone.** Run `fossils publish <commit-id>` to publish the signature and timestamp without the work. See [this repository's `proofs` branch](https://github.com/Boarn3d/Fossils/tree/proofs) for an example.
 
 Use `fossils search <commit-id>` to find proofs offline, `fossils fsck` to check repository integrity, and `fossils fsck --remote` to test recovery from an encrypted backup.
 
 ## Architecture
 
-Fossils builds a Merkle tree over file paths and contents, signs the root (`merkle-v1:`) with Ed25519, and timestamps the digest together with the signature. Identical snapshots have the same root regardless of commit metadata or ancestry.
+Fossils builds a Merkle tree over file paths and contents and signs the root digest (prefixed with `merkle-v1:`) with Ed25519. It then hashes the concatenated digest and signature and submits only a salted hash to OpenTimestamps. Identical file paths and contents yield the same Merkle root, regardless of commit metadata or ancestry.
 
-Confirmed proofs and normalized snapshots form an append-only history under `refs/fossils/records`. Snapshots reuse Git blobs and remain reachable after a rebase.
+Fossils maintains an append-only history of confirmed proofs and their corresponding snapshots under `refs/fossils/records`, independently of your working branch. Snapshots reuse existing Git blobs without duplicating file contents. Even if you rewrite your branch history with rebase, the original snapshots remain accessible.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-dark.svg" />
@@ -135,7 +135,7 @@ Encrypted backups are recoverable with `git`, `age`, and your decryption key alo
 
 ## Boundaries at a Glance
 
-- **Time.** A verified proof ties a signed snapshot to a Bitcoin block. The block header gives an approximate timestamp.
+- **Time.** A verified proof establishes that the signed snapshot existed no later than the creation of the corresponding Bitcoin block. The block header provides only an approximate timestamp and cannot establish the exact time of creation of the work.
 - **Authorship.** The signature identifies a key. Connecting that key to a person and establishing authorship require separate evidence.
 - **Selective disclosure.** An inclusion proof establishes that a file belonged to the snapshot. It reveals the total file count but cannot establish that all relevant context was disclosed.
 - **Bitcoin verification.** By default, at least three of four public Bitcoin APIs must agree. Any disagreement fails verification. To use your own Bitcoin Core node, set `verify_mode = "bitcoin_rpc"` under `[ots]`.

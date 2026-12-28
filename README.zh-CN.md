@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Boarn3d/Fossils/actions/workflows/ci.yml/badge.svg)](https://github.com/Boarn3d/Fossils/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
-![运行时无需第三方 Python 依赖](https://img.shields.io/badge/Python%20runtime%20deps-0-brightgreen)
+![无需第三方 Python 依赖](https://img.shields.io/badge/Python%20runtime%20deps-0-brightgreen)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
 [English](./README.md) | 简体中文
@@ -16,27 +16,27 @@
 
 <br>
 
-**为 Git 仓库中尚未公开的作品提供去中心化时间戳、加密同步与选择性披露。**
+**为你 Git 仓库中未公开的作品提供去中心化时间戳、加密同步与选择性披露。**
 
-Fossils 是一款基于 Git 的命令行工具，面向作家、研究者、艺术家和工程师。在你准备好公开作品之前，就可以先为当前版本留下一份日后可供核验的记录。
+Fossils 是一款基于 Git 的命令行工具，为学生、作家、研究者、艺术家、工程师或任何形式的内容创作者打造。它能在不公开作品的情况下为其打上去中心化时间戳，还支持端到端加密同步，以及在任何时候选择性披露。你可以用 Fossils 协助证明你的作品在最晚某时就以某种形态存在。
 
-Fossils 对已提交的快照签名，再通过 [OpenTimestamps](https://opentimestamps.org/) 将摘要和签名一同锚定到比特币区块链上。跨设备同步时，Fossils 将作品打包成 Git bundle，再用 `age` 加密。需要对外分享时，你可以只公开证明，也可以从当初存证的快照中选择要披露的文件。
+Fossils 对已 Commit 的内容进行签名，再通过 [OpenTimestamps](https://opentimestamps.org/) 将这些信息锚定到比特币区块链上。跨设备同步时，Fossils 将作品打包成 Git bundle，再用 `age` 加密。需要对外分享时，你可以只公开证明，也可以从当初存证的快照中选择要披露的文件。
 
-[在线演示](https://boarn3d.github.io/Fossils/try/)
+[试试看。](https://boarn3d.github.io/Fossils/try/)
 
-## 设计原则
+## 设计哲学
 
-- **沿用你熟悉的 Git 工作流。** 存证时，Fossils 直接从 Git 对象库读取数据，不改动工作区。你可以照常提交、创建分支、修改最近一次提交（`amend`）或变基（`rebase`）。
-- **无需注册账号，也不绑定平台。** 密钥由你自己保管。Fossils 支持标准的 Git 远程仓库。你可以选用托管平台、自建服务器，甚至一块离线硬盘。
+- **与传统 Git 工作流隔离。** 存证时，Fossils 直接从 Git 对象库读取数据，不改动工作区。你可以照常提交、创建分支、修改最近一次提交（`amend`）或变基（`rebase`）。
+- **不需要注册账号或登录平台** 请妥善保管密钥。Fossils 支持标准的 Git 远程仓库。你可以选用托管平台、自建服务器，甚至是另一块离线硬盘。
 - **神龟虽寿，犹有竟时。** 但你留下的证明不会。Fossils 只绑定文件的路径和原始字节，与文件如何生成或保存无关。每次导出都附有一份独立的验证指南 `VERIFY.md`。有了原始文件、证明和比特币区块链数据，任何人都可以用 Python、`ssh-keygen` 和 `ots` 完成验证。
 
 ## 快速开始
 
-假设你刚在 `paper/derivation.tex` 里写完一段推导，想在继续修改论文之前为这一版存证。以后，合作者可以单独核对这份推导，无需翻阅你的其他笔记。
+假设你刚在 `paper/derivation.tex` 里写完一段推导，想在继续修改论文之前为这一版存证。以后，合作者可以单独核对这份推导是否在这个这个时间点已经存在，而你无需提供整本笔记。
 
 ### 安装与初始化
 
-Fossils 可在 Linux、macOS 和 Windows 上运行，需要先安装 Git 和 OpenSSH 8.1+（`ssh-keygen`）。只有加密同步需要额外安装 `age`。
+Fossils 支持 Linux、macOS 和 Windows 平台，需要先安装 Git 和 OpenSSH 8.1+（`ssh-keygen`）。加密同步功能需要额外安装 `age`。
 
 **推荐方式（无需自己配置 Python）：**
 
@@ -56,7 +56,7 @@ irm https://raw.githubusercontent.com/Boarn3d/Fossils/main/install/install.ps1 |
 - **不会改动你原有的 Python 环境。** 脚本会通过 [`uv`](https://docs.astral.sh/uv/) 为当前用户单独安装隔离的 Python 3.12 和 Fossils（不需要管理员权限或 `sudo`）。如果电脑上还没有 `uv`，脚本会先征得你同意再下载安装。
 - **按提示重开终端。** 安装结束后，如果脚本提示打开新终端，请照做后再运行 `fossils`。以后升级只需运行 `uv tool upgrade fossils`。
 
-如果你平时自己管理 Python 工具，也可以直接安装：
+如果你习惯自己管理 Python 环境，也可以直接安装：
 
 ```sh
 uv tool install --python 3.12 --managed-python fossils
@@ -70,15 +70,15 @@ pipx install fossils
 fossils init
 ```
 
-`fossils init` 会为当前仓库配置 Ed25519 签名密钥。如果 `~/.ssh/fossils_ed25519` 不存在，Fossils 会创建它。你也可以在其他仓库中复用这把密钥。
+`fossils init` 会为当前仓库配置对应的 Ed25519 签名密钥。如果默认密钥 `~/.ssh/fossils_ed25519` 不存在，Fossils 会新建一个。你可以在其他仓库中复用同一把密钥。
 
-初始化时，你还可以按需配置加密同步或证明发布。设置保存在 `.git/fossils/config.toml` 中。以后要修改设置，随时可以重新运行 `fossils init`，或使用 `fossils config edit`。
+初始化时，你还可以按需配置加密同步或证明发布。设置保存在 `.git/fossils/config.toml` 中。以后要修改设置，随时可以重新运行 `fossils init`，或直接编辑这个设置文件。
 
 ### 1. 提交并存证
 
-像平常一样提交改动，然后运行 `fossils stamp`。Fossils 会对 `HEAD` 指向的**完整快照**签名，只将加盐后的哈希值发送给 OpenTimestamps，并在本地保存一份回执。
+像平常一样提交改动 `git commit`，然后运行 `fossils stamp`。Fossils 会对 `HEAD` 指向的**完整快照**签名，将加盐后的哈希值发送给 OpenTimestamps，并在本地保存一份回执。
 
-等待比特币网络确认通常需要 10 分钟到 2 小时。你可以继续编辑和提交，后续改动不会影响已经发出的存证请求。
+等待比特币网络确认通常需要数十分钟到两小时。你可以继续编辑和提交，后续改动不会影响已经发出的存证请求。
 
 如果启用了加密同步，可以用 `fossils epush` 备份已提交的内容和已确认的证明。**待确认的回执只保存在发起存证的仓库中**，不会随之同步。
 
@@ -95,13 +95,11 @@ fossils stamp --update
 - 如果显示 **Pending（待确认）**，稍后再运行一次 `fossils stamp --update`。
 - 如果显示 **Confirmed（已确认）**，说明 Fossils 已将证明和快照保存在 Git 中。下次运行 `fossils epush` 时，两者会一并同步。
 
-随时可以用 `fossils status` 查看本地记录和待确认的请求。这条命令只查看状态，不会更新记录。
+可以用 `fossils status` 随时查看本地记录和待确认的请求。这条命令只查看存证状态，不会更新记录。
 
-### 3. 只披露那份推导
+### 3. 选择性披露推导
 
-从当初存证的快照中导出 `paper/derivation.tex`，再验证导出的文件。
-
-将 `<commit-id>` 替换为当时的提交 ID。也可以只写 ID 的前几位，至少要有 8 个十六进制字符，且能唯一确定这次提交。这里还可以使用 Git 标签或快照摘要。
+将 `<commit-id>` 替换为当时的 commit ID。至少要写 8 位 commit ID (且能确定唯一提交)。这里也可以输入 Git 标签。
 
 ```sh
 fossils export <commit-id> ../evidence --only paper/derivation.tex
@@ -110,7 +108,7 @@ fossils verify ../evidence/proof ../evidence/work
 
 把整个 `evidence/` 目录发给合作者。对方就能核对这份推导在原始快照中的路径，并逐字节验证文件内容。
 
-- 如果想**导出完整快照**，省略 `--only paper/derivation.tex` 即可。导出的目录会包含这次提交中的所有文件。
+- 如果想**导出完整快照**，省略 `--only paper/derivation.tex` 即可。你将得到存证时整个仓库的文件快照。
 - 如果想**只公开证明**，运行 `fossils publish <commit-id>` 即可发布签名和时间戳，无需公开作品。示例见[本仓库的 `proofs` 分支](https://github.com/Boarn3d/Fossils/tree/proofs)。
 
 ### 其他常用命令
@@ -123,9 +121,9 @@ fossils verify ../evidence/proof ../evidence/work
 
 ## 工作原理
 
-Fossils 根据文件路径和内容构建 Merkle 树，用 Ed25519 对根摘要（前缀为 `merkle-v1:`）签名。时间戳同时涵盖摘要和签名。只要快照中所有文件的路径和内容相同，算出的 Merkle 根就相同。提交的元数据和祖先关系都不影响结果。
+Fossils 根据文件路径和内容构建 Merkle 树，用 Ed25519 对根摘要（前缀为 `merkle-v1:`）签名。随后，将摘要与签名拼接并计算哈希，仅将加盐后的哈希值提交给 OpenTimestamps 申请时间戳。只要快照中所有文件的路径和内容相同，算出的 Merkle 根就相同。提交的元数据和祖先关系都不影响结果。
 
-Fossils 将已确认的证明和规范化后的快照保存在 `refs/fossils/records` 下。这段历史只追加新记录，不改写旧记录。快照复用 Git 已有的 blob 对象。即使对工作分支执行了 `rebase`，原来的快照仍然可以访问。
+Fossils 在 refs/fossils/records 中维护一条独立于工作分支的存证历史。每当一份证明得到时间戳确认，Fossils 就会将它和对应的快照追加到这条历史中，并保留所有的旧记录。快照直接复用 Git 已有的 blob 对象，无需重复存储文件内容。即使日后通过 rebase 改写了工作分支的历史，你依然可以找回当初存证的快照。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-dark.svg" />
@@ -149,7 +147,7 @@ Fossils 存证生命周期的最后一步是为证明更新时间戳。此后的
 
 ## 验证与同步的边界
 
-- **时间戳能确定什么？** 验证通过后，可以确定这份签名快照最迟在相应的比特币区块产生时就已存在。区块头只给出一个近似时间，无法据此确定作品的创作时刻。
+- **时间戳能确定什么？** 验证通过后，可以确定这份签名快照最迟在相应的比特币区块产生时就已存在。区块头只给出一个近似时间，无法据此确定作品的精确创作时刻。
 - **签名能证明谁是作者吗？** 通过签名，你只能确认签署这份快照用的是哪把密钥。要证明密钥属于谁、作品又出自谁手，还需要其他证据。
 - **披露一个文件会透露多少信息？** Merkle 包含证明能证实这个文件属于当时的快照，也会透露快照中的文件总数。仅凭这份证明，无法判断对方是否披露了所有相关材料。
 - **如何核验比特币区块？** 默认情况下，Fossils 会查询 4 个公共比特币 API。至少要有 3 个返回一致的结果。即使已有 3 个结果一致，只要第 4 个返回的结果与它们不同，验证也会失败。要使用自己的 Bitcoin Core 节点，请在 `[ots]` 下设置 `verify_mode = "bitcoin_rpc"`。
