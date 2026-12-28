@@ -101,12 +101,16 @@ Yes. The three channels—**timestamping** (`stamp` / `export` / `verify`), **en
 
 ## 3. Evidence, Export & Offline Lookup (`export` / `verify` / `search`)
 
-### Why should I use `fossils export` instead of manually zipping my working directory and proof files?
+### Do I have to use `fossils export` to preserve evidence, or can I use my own backup format?
 
-Because `fossils export <version> <dir>`:
+**No—`fossils export` is a convenience, not a requirement.** Fossils commits strictly to a snapshot's exact relative paths and raw bytes (snapshot-only commitment), independent of how that static snapshot is produced, archived, or stored. Any backup format or medium you trust (`.zip`, `.tar`, `.img`, optical disc, another backup tool, or another VCS) can be paired with `proof/` later for both full verification and standalone selective disclosure (`fossils export --work <work_dir> --proof <proof_dir> <dest> --only ...`), as long as it faithfully reproduces the exact same paths and bytes.
+
+When pulling a snapshot out of a Git repository, `fossils export <version> <dir>` is still handy because it:
 1. Extracts the **exact bytes locked in `refs/fossils/records`** (immune to `core.autocrlf`, local edits, untracked files, or editor reformatting);
 2. Packages `work/`, `proof/`, and a self-contained `VERIFY.md` atomically;
 3. Fails closed if `<dir>` is non-empty (it accepts a non-existent path or an existing empty directory, and restores that empty directory if committing fails).
+
+Whichever backup format or storage medium you choose, operating systems, sync services, and archive utilities can silently add, rename, or alter files (for example macOS Finder `.DS_Store`, `._*` AppleDouble files, `__MACOSX/`, iCloud placeholders, or Windows `CRLF`). **Test verifying a copy recovered from your backup right away** to confirm its fidelity, and keep `proof/` separate from the committed file tree.
 
 ### Why do `fossils publish` and `fossils export` reject `HEAD`, `main`, or `HEAD~1`?
 

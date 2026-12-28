@@ -28,8 +28,7 @@ Fossils 对已提交的快照签名，再通过 [OpenTimestamps](https://opentim
 
 - **沿用你熟悉的 Git 工作流。** 存证时，Fossils 直接从 Git 对象库读取数据，不改动工作区。你可以照常提交、创建分支、修改最近一次提交（`amend`）或变基（`rebase`）。
 - **无需注册账号，也不绑定平台。** 密钥由你自己保管。Fossils 支持标准的 Git 远程仓库。你可以选用托管平台、自建服务器，甚至一块离线硬盘。
-- **各项功能彼此独立。** 时间戳存证、加密同步和发布证明都可以单独使用。即使没有远程仓库，你也可以先为草稿存证，几年后再决定披露哪些文件。
-- **神龟虽寿，犹有竟时。** 但你留下的证明不会。每次导出都附有一份独立的验证指南 `VERIFY.md`。有了原始文件、证明和比特币区块链数据，任何人都可以用 Python、`ssh-keygen` 和 `ots` 完成验证。
+- **神龟虽寿，犹有竟时。** 但你留下的证明不会。Fossils 只绑定文件的路径和原始字节，与文件如何生成或保存无关。每次导出都附有一份独立的验证指南 `VERIFY.md`。有了原始文件、证明和比特币区块链数据，任何人都可以用 Python、`ssh-keygen` 和 `ots` 完成验证。
 
 ## 快速开始
 
@@ -98,7 +97,7 @@ fossils stamp --update
 
 随时可以用 `fossils status` 查看本地记录和待确认的请求。这条命令只查看状态，不会更新记录。
 
-### 3. 只分享那份推导
+### 3. 只披露那份推导
 
 从当初存证的快照中导出 `paper/derivation.tex`，再验证导出的文件。
 
@@ -133,6 +132,20 @@ Fossils 将已确认的证明和规范化后的快照保存在 `refs/fossils/rec
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture-light.svg" />
   <img alt="Fossils 架构概览" src="./docs/assets/architecture-light.svg" />
 </picture>
+
+## 不著一字，尽得风流
+
+**存证一旦完成，Fossils 便可退场。**
+
+### 只绑定快照本身
+
+Fossils 证明只绑定文件的相对路径和原始字节。只要保留了可靠的备份，在没有 `fossils export` 或 Git 历史的情况下，也能使用 `proof/` 完成全量验证与选择性披露。因此，请始终确认备份的保真性（详见 [常见问题](./docs/FAQ.md)）。
+
+### 不依赖特殊实现
+
+Fossils 存证生命周期的最后一步是为证明更新时间戳。此后的任何操作都不需要 Fossils 存在。独立验证只需随附的 `VERIFY.md` 与标准密码学工具（SHA-256、OpenSSH Ed25519、比特币 OpenTimestamps）。
+
+加密备份同样仅凭 `git`、`age` 和你的密钥即可恢复（详见 [协议规范](./docs/PROTOCOL.md)）。
 
 ## 验证与同步的边界
 

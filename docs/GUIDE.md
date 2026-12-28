@@ -249,12 +249,14 @@ fossils verify ./evidence-subset/proof ./evidence-subset/work
 
 ### Standalone re-export (no Git repo required)
 
-If you already hold a plain unencrypted snapshot directory and its `proof/` directory (for example, extracted from an archive years later), you can create a new full or `--only` subset package without a Git repository:
+Because Fossils commits only to a snapshot's relative paths and raw bytes, you do not need `fossils export` or the original Git repository to preserve evidence. Any trusted backup (`.zip`, `.tar`, `.img`, optical disc, another backup tool, or another VCS) that faithfully reproduces the exact paths and bytes can be paired with `proof/` later to verify the full snapshot or create a new `--only` subset package:
 
 ```sh
 fossils export --work ./full-work --proof ./full-proof ./subset-out --only final.png
 fossils verify ./subset-out/proof ./subset-out/work
 ```
+
+Test verifying a copy recovered from your chosen backup right away to confirm that your OS, sync service, or archive tool preserved all paths and bytes faithfully, and keep `proof/` separate from the committed file tree.
 
 ### Enforcing a specific author fingerprint
 

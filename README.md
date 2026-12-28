@@ -28,8 +28,7 @@ It signs a committed snapshot and anchors the signed digest to Bitcoin via [Open
 
 - **Keep your Git workflow untouched.** Stamping reads directly from Git's object database and leaves your working tree alone. Commit, branch, amend, and rebase as usual.
 - **No accounts, no vendor lock-in.** You control your keys and can use any ordinary Git remote, from a self-hosted server to an offline drive.
-- **Orthogonal by design.** Timestamping, encrypted sync, and proof publication work independently. You can timestamp a draft without a Git remote and decide years later which files to disclose.
-- **Your evidence outlives this tool.** Each export includes a standalone `VERIFY.md`. With the files, proof, and Bitcoin chain data, anyone can verify the evidence using Python, `ssh-keygen`, and `ots`, even if Fossils is no longer maintained.
+- **Your evidence outlives this tool.** Fossils commits only to a snapshot's exact file paths and raw bytes, independent of how it is produced or stored. Each export includes a standalone `VERIFY.md`. With the files, proof, and Bitcoin chain data, anyone can verify the evidence using Python, `ssh-keygen`, and `ots`, even if Fossils is no longer maintained.
 
 ## Quick Start
 
@@ -119,6 +118,20 @@ Confirmed proofs and normalized snapshots form an append-only history under `ref
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/architecture-light.svg" />
   <img alt="Fossils architecture overview" src="./docs/assets/architecture-light.svg" />
 </picture>
+
+## Evidence Independence
+
+**Fossils is designed to become unnecessary once your evidence is established.**
+
+### Snapshot-Only Commitment
+
+Fossils commits only to relative paths and raw file bytes. Any faithful backup, together with `proof/`, enables full verification and selective disclosure years later, even without `fossils export` or Git history. Always verify your restored backups (see [FAQ](./docs/FAQ.md)).
+
+### Implementation Independence
+
+Once the timestamp is confirmed and the proof updated, Fossils has served its purpose. Independent verification requires only the standalone `VERIFY.md` and standard cryptographic tools (SHA-256, OpenSSH Ed25519, OpenTimestamps on Bitcoin).
+
+Encrypted backups are recoverable with `git`, `age`, and your decryption key alone (see [Protocol](./docs/PROTOCOL.md)).
 
 ## Boundaries at a Glance
 

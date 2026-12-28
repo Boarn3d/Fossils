@@ -616,6 +616,11 @@ def _cmd_export(args: argparse.Namespace) -> int:
         f"exported merkle-v1/{result.digest_hex} (proof {result.proof_id}, "
         f"block {result.block_height}, {scope}) -> {result.dest}"
     )
+    print(
+        "\n"
+        "note: if you copy or archive this export, test verifying a restored copy "
+        "to confirm your backup preserves paths and bytes."
+    )
     return 0
 
 

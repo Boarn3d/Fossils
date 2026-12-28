@@ -40,6 +40,15 @@ This document specifies how to verify a Fossils proof and (optionally) either a
 full snapshot directory or selectively disclosed files using standard tools only
 — without installing Fossils or accessing Git.
 
+> **Snapshot-only commitment:** A proof binds strictly to the exact relative
+> file paths and raw bytes of the stamped snapshot—not to `fossils export`, Git
+> history, or any archive format. Any backup that faithfully reproduces those
+> paths and bytes works with `proof/` for full verification and selective
+> disclosure. Operating systems, sync services, and archive utilities may
+> silently add, rename, or alter files; if you store this snapshot in a backup,
+> test verifying a restored copy to confirm its fidelity, and keep `proof/`
+> outside the committed file tree.
+
 ## 1. Signed Bytes & Merkle Tree Specification (`merkle-v1:`)
 
 A work snapshot is committed with a deterministic, unsalted binary Merkle Tree
