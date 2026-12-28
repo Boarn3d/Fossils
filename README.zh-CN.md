@@ -36,7 +36,7 @@ Fossils 对已提交的快照签名，再通过 [OpenTimestamps](https://opentim
 
 ### 安装与初始化
 
-Fossils 可在 Linux 和 Windows 上运行，需要先安装 Git 和 OpenSSH 8.1+（`ssh-keygen`）。只有加密同步需要额外安装 `age`。
+Fossils 可在 Linux、macOS 和 Windows 上运行，需要先安装 Git 和 OpenSSH 8.1+（`ssh-keygen`）。只有加密同步需要额外安装 `age`。
 
 **推荐方式（无需自己配置 Python）：**
 

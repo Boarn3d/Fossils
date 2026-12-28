@@ -73,6 +73,45 @@ jobs:
           fossils --version
           fossils status
 
+  test-macos:
+    name: Offline Test Suite (macOS, Py 3.12, git/ssh/age/ots)
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install age via Homebrew (git and OpenSSH are preinstalled)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install age
+          git --version
+          ssh -V
+          age --version
+
+      - name: Install Fossils, pytest, pytest-xdist, and opentimestamps-client
+        run: pip install -e ".[dev]" pytest-xdist opentimestamps-client
+
+      - name: Run unit, guardrail, and integration tests (offline)
+        run: pytest -n auto -v
+
+      - name: Run CLI smoke check
+        run: |
+          fossils --version
+          fossils status
+
   test-windows:
     name: Offline Test Suite (Windows, Py 3.12, ${{ matrix.shard }})
     runs-on: windows-latest

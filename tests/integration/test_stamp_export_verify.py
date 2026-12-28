@@ -1603,3 +1603,58 @@ def test_export_preserves_restrictive_dir_mode_and_defaults_private(
         os.umask(old_umask)
         if dest_ro_0500.exists():
             dest_ro_0500.chmod(0o700)
+
+
+def test_non_ascii_nfc_paths_stamp_export_and_verify_round_trip(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Non-ASCII NFC paths survive stamp, full/selective export, standalone re-export, and verify."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    nfc_file = "caf\u00e9.md"
+    cjk_rel = "\u7b14\u8bb0/\u8349\u7a3f.md"
+    (tmp_git_repo / nfc_file).write_bytes(b"espresso\n")
+    (tmp_git_repo / "\u7b14\u8bb0").mkdir()
+    (tmp_git_repo / cjk_rel).write_bytes("初稿\n".encode("utf-8"))
+    _git(tmp_git_repo, "add", "-A")
+    _git(tmp_git_repo, "commit", "-m", "non-ascii nfc snapshot")
+    v1_oid = _git(tmp_git_repo, "rev-parse", "HEAD")
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=886000, confirmed=True)
+    stamp(repo, cfg, ots_backend=backend)
+    stamp(repo, cfg, update_only=True, ots_backend=backend)
+
+    dest_full = tmp_path / "full_nfc"
+    dest_sel = tmp_path / "sel_nfc"
+    dest_dir_sel = tmp_path / "dir_sel_nfc"
+
+    export_proof(repo, cfg, version=v1_oid, dest=dest_full, ots_backend=backend)
+    export_proof(repo, cfg, version=v1_oid, dest=dest_sel, only=[nfc_file], ots_backend=backend)
+    export_proof_from_dir(
+        work_dir=dest_full / "work",
+        proof_dir=dest_full / "proof",
+        dest=dest_dir_sel,
+        only=[cjk_rel],
+        ots_backend=backend,
+    )
+
+    exported_names = {os.fsencode(entry.name) for entry in os.scandir(dest_full / "work")}
+    assert nfc_file.encode("utf-8") in exported_names
+
+    full_res = verify_proof_dir(dest_full / "proof", work_dir=dest_full / "work", ots_backend=backend)
+    assert full_res.work_verified and full_res.verified_files == 2
+
+    sel_res = verify_proof_dir(dest_sel / "proof", work_dir=dest_sel / "work", ots_backend=backend)
+    assert sel_res.work_verified and sel_res.verified_files == 1 and sel_res.total_files == 2
+
+    dir_res = verify_proof_dir(
+        dest_dir_sel / "proof", work_dir=dest_dir_sel / "work", ots_backend=backend
+    )
+    assert dir_res.work_verified and dir_res.verified_files == 1 and dir_res.total_files == 2
+
+    for bundle in (dest_full, dest_sel, dest_dir_sel):
+        proc = run_verify_md_merkle_script(bundle)
+        assert proc.returncode == 0, (bundle.name, proc.stdout, proc.stderr)
