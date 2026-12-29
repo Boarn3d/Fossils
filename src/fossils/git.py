@@ -96,6 +96,20 @@ _ISOLATED_GIT_ENV_KEYS = (
 )
 _PUSH_CONFLICT_TOKENS = ("rejected", "non-fast-forward", "fetch first", "stale info")
 _NO_AUTO_MAINTENANCE_ARGS = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+_ISOLATED_GIT_CONFIG_ARGS = (
+    "-c",
+    "color.ui=never",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "i18n.logOutputEncoding=utf-8",
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "commit.gpgSign=false",
+    "-c",
+    "tag.gpgSign=false",
+)
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
 
 
@@ -206,7 +220,7 @@ def _run_git(
     """Execute a git command with isolated env, non-interactive stdin, and raw byte output."""
     try:
         proc = subprocess.run(
-            ["git", *args],
+            ["git", *_ISOLATED_GIT_CONFIG_ARGS, *args],
             cwd=cwd,
             input=input_bytes,
             stdin=None if input_bytes is not None else subprocess.DEVNULL,
@@ -1004,7 +1018,7 @@ class Repo:
         """Return `(blob_oid, path_bytes)` for reachable blobs `<= max_bytes` in `rev_args`."""
         if not rev_args:
             return []
-        proc = self._git(["-c", "core.quotePath=false", "rev-list", "--objects", *rev_args])
+        proc = self._git(["rev-list", "--objects", *rev_args])
         oid_to_path: dict[str, bytes] = {}
         for line in proc.stdout.split(b"\n"):
             if not line:
@@ -1244,7 +1258,15 @@ class WorkRepo(Repo):
         """Create/reset `branch` to `target_oid` and check it out without overwriting ignored."""
         _validate_oid(target_oid, "checkout target")
         proc = self._git(
-            ["checkout", "--no-overwrite-ignore", "-B", branch, target_oid],
+            [
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "checkout",
+                "--no-overwrite-ignore",
+                "-B",
+                branch,
+                target_oid,
+            ],
             check=False,
         )
         if proc.returncode != 0:
@@ -1265,6 +1287,8 @@ class WorkRepo(Repo):
         _validate_oid(target_oid, "merge target")
         proc = self._git(
             [
+                "-c",
+                f"core.hooksPath={os.devnull}",
                 "-c",
                 "merge.ff=only",
                 "merge",
