@@ -243,7 +243,7 @@ def _read_pending_meta(req_dir: Path) -> dict[str, str]:
     raw_bytes = read_bounded_regular_file(meta_path, _PENDING_META_MAX_BYTES)
     try:
         meta = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise VerificationError(f"invalid meta.json in pending directory: {req_dir.name}") from exc
 
     if not isinstance(meta, dict):

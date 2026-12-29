@@ -613,7 +613,7 @@ def parse_inclusion_json(raw: bytes, *, expected_digest: bytes) -> InclusionProo
         )
     try:
         obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise VerificationError(f"invalid {INCLUSION_FILENAME}: {exc}") from exc
 
     if not isinstance(obj, dict):

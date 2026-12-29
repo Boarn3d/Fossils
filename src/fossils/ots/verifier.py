@@ -157,7 +157,7 @@ def _fetch_blockcypher_header(height: int, timeout: float) -> BlockHeader:
     raw = http_request(url, timeout=timeout)
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise VerificationError(f"invalid JSON from {label}: {exc}") from exc
     if not isinstance(payload, dict):
         raise VerificationError(f"unexpected JSON payload from {label}")
@@ -413,7 +413,7 @@ class BitcoinCoreRpcVerifier:
         )
         try:
             payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise VerificationError(f"invalid JSON from Bitcoin Core RPC {method}: {exc}") from exc
         if not isinstance(payload, dict):
             raise VerificationError(f"unexpected JSON response from Bitcoin Core RPC {method}")

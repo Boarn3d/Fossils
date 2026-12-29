@@ -195,6 +195,19 @@ def http_request(
         with opener.open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 raise HttpStatusError(resp.status, f"HTTP {resp.status} from {label}")
+            expected_len: int | None = None
+            raw_cl = resp.headers.get("Content-Length")
+            if raw_cl is not None and not resp.headers.get("Transfer-Encoding"):
+                try:
+                    expected_len = int(raw_cl.strip())
+                except ValueError as exc:
+                    raise VerificationError(
+                        f"invalid Content-Length header from {label}: {sanitize_remote_text(raw_cl)!r}"
+                    ) from exc
+                if expected_len < 0:
+                    raise VerificationError(f"negative Content-Length header from {label}")
+                if expected_len > max_bytes:
+                    raise VerificationError(f"response from {label} exceeded {max_bytes} bytes")
             buf = bytearray()
             while True:
                 remaining = deadline - time.monotonic()
@@ -209,6 +222,11 @@ def http_request(
                     raise VerificationError(f"response from {label} exceeded {max_bytes} bytes")
                 if time.monotonic() > deadline:
                     raise FossilsError(f"request timed out reading response from {label}")
+            if expected_len is not None and len(buf) != expected_len:
+                raise FossilsError(
+                    f"truncated HTTP response from {label}: "
+                    f"expected {expected_len} bytes, got {len(buf)}"
+                )
     except FossilsError:
         raise
     except urllib.error.HTTPError as exc:
