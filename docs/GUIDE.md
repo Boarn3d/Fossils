@@ -310,6 +310,23 @@ fossils fsck --remote        # disaster-recovery drill: downloads & decrypts rem
 | `4` | Sync / worktree conflict | Remote has newer commits (`fossils epull` first), diverged/rewritten work history (`epush --full --force` if intentional), dirty worktree during `epull`, or recipient set changed (`epush --full`). |
 | `5` | Pending confirmation | With `fossils stamp --update --strict`, no upgrade errors occurred, but one or more pending receipts are still waiting for Bitcoin confirmation. Retry later without alerting. |
 
+### Machine-readable JSON output (`--json`)
+
+Every non-interactive command (`status`, `config`, `stamp`, `epush`, `epull`, `publish`, `export`, `verify`, `fsck`, `search`) accepts `--json` for scripts and editor integrations (such as VS Code or Obsidian plugins). `--json` disables terminal progress output, redacts URL credentials, emits full un-truncated lists (including full 64-char `digest_hex` values), and writes a single JSON envelope to `stdout` with the same process exit code:
+
+```json
+{
+  "schema_version": 1,
+  "version": "0.7.0",
+  "ok": true,
+  "command": "verify",
+  "exit_code": 0,
+  "data": { "...": "..." }
+}
+```
+
+On runtime errors (`FossilsError`, `OSError`, or `KeyboardInterrupt`), `stdout` still receives a valid envelope with `"ok": false` and `"error": {"type": "...", "message": "..."}` (`config_error`, `verification_error`, `conflict_error`, `pending`, `interrupted`, or `error`). For `fossils stamp --update --strict --json`, non-zero exits include both `data` and `error` so callers do not lose admitted or remaining pending items. (`init` is interactive-only, and `search --json` cannot be combined with `--csv`.)
+
 ### Common situations
 
 - **`epush` refuses delta after changing `age` keys**: Run `fossils epush --full` to re-encrypt `base.age` for the updated recipient set.
@@ -325,8 +342,8 @@ fossils fsck --remote        # disaster-recovery drill: downloads & decrypts rem
 | Command | Description |
 | --- | --- |
 | `fossils --version` | Print Fossils version |
-| `fossils status` | Read-only offline check of tools, trust configuration, formal/pending proofs, and sync state |
-| `fossils config [init \| edit \| path]` | Inspect/validate, initialize, edit, or print the path of `.git/fossils/config.toml` |
+| `fossils status [--json]` | Read-only offline check of tools, trust configuration, formal/pending proofs, and sync state |
+| `fossils config [init \| path] [--json]` | Inspect effective settings, initialize a blank template, or print the path of `.git/fossils/config.toml` |
 | `fossils stamp [<commit>]` / `fossils stamp --update [--strict]` | Upgrade and admit pending OTS receipts, and optionally create a new timestamp request (default `HEAD`). `--update --strict` exits `0` when all pending items are admitted (or queue is empty), `5` when waiting for Bitcoin confirmation without errors, `1` on network/I/O errors, and `3` on corrupt receipts or verification/trust failures (`3` takes precedence over `1` and `5`) |
 | `fossils epush [--full [--force] \| --delta]` | Encrypt work + formal records Git bundles with `age` and push to the encrypted remote (fast-forward by default; `--full --force` replaces rewritten work history with lease check) |
 | `fossils epull [--strict] [<remote>]` | Fetch, decrypt, verify, and merge work + formal records from the encrypted remote (default recovers work even if records verification is deferred; `--strict` enforces verify-before-apply and leaves local `work_branch`, worktree, and `refs/fossils/records` untouched on any verification or worktree failure; individual ref updates use CAS, and a concurrent external Git lock on `refs/fossils/records` reports the partial state for idempotent retry) |
@@ -336,4 +353,4 @@ fossils fsck --remote        # disaster-recovery drill: downloads & decrypts rem
 | `fossils search <target> [--proofs <dir>] [--csv <path\|->]` | Offline read-only bidirectional lookup between commits and proofs (accepts a proof file/directory, public `proofs/` tree, Git tag, or 8+ char commit/digest hex; does not cryptographically verify) |
 | `fossils fsck [--local] [--remote] [--publish] [--offline]` | Read-only consistency check and disaster-recovery drill (checks all configured scopes by default; strict Bitcoin OTS verification unless `--offline` is passed; `--remote` covers only the locally configured `age_identities`, not other devices' keys) |
 
-`<version>` in `publish` and `export` requires a pinned selector: an exact Git tag, an 8+ character Git commit hex prefix, or an 8+ character `merkle-v1` digest hex prefix (moving refs like `HEAD`/`main` and `merkle-v1:<base64>` are rejected).
+`<version>` in `publish` and `export` requires a pinned selector: an exact Git tag, an 8+ character Git commit hex prefix, or an 8+ character `merkle-v1` digest hex prefix (moving refs like `HEAD`/`main` and `merkle-v1:<base64>` are rejected). Every non-interactive command above also accepts `--json` (see [Machine-readable JSON output](#machine-readable-json-output---json)).

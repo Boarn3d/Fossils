@@ -56,7 +56,9 @@ _SECTION_KEYS: dict[str, frozenset[str]] = {
     sec: frozenset(key for _, key, _ in fields) for sec, fields in _SCHEMA.items()
 }
 
-_REDACTED_URL_ATTRS: frozenset[str] = frozenset({"remote", "publish_remote", "bitcoin_rpc_url"})
+_SENSITIVE_URL_ATTRS: frozenset[str] = frozenset(
+    {"remote", "publish_remote", "bitcoin_rpc_url", "ots_calendars", "ots_public_sources"}
+)
 
 
 def _toml_str(val: str) -> str:
@@ -271,21 +273,39 @@ class Config:
             raise ConfigError(f"cannot read config {cfg_path}: {exc}") from exc
         return cls.from_toml(repo, raw_text, source=str(cfg_path))
 
+    def redacted_dict(self) -> dict[str, dict[str, object]]:
+        """Return all schema sections and effective values with URL credentials redacted."""
+        tables: dict[str, dict[str, object]] = {}
+        for section, fields in _SCHEMA.items():
+            items: dict[str, object] = {}
+            for attr, key, _kind in fields:
+                val = getattr(self, attr)
+                if isinstance(val, tuple):
+                    items[key] = (
+                        [redact_url(item) for item in val]
+                        if attr in _SENSITIVE_URL_ATTRS
+                        else list(val)
+                    )
+                elif val is not None and attr in _SENSITIVE_URL_ATTRS:
+                    items[key] = redact_url(str(val))
+                else:
+                    items[key] = val
+            tables[section] = items
+        return tables
+
 
 def format_config(cfg_path: Path, cfg: Config) -> str:
     """Format a validated `Config` for display, derived directly from `_SCHEMA`."""
-    width = max(len(key) for fields in _SCHEMA.values() for _, key, _ in fields)
+    effective = cfg.redacted_dict()
+    width = max(len(key) for items in effective.values() for key in items)
     lines = [f"Config: {cfg_path}"]
-    for section, fields in _SCHEMA.items():
+    for section, items in effective.items():
         lines.append(f"[{section}]")
-        for attr, key, _kind in fields:
-            val = getattr(cfg, attr)
+        for key, val in items.items():
             if val is None:
                 rendered = "(not set)"
-            elif isinstance(val, tuple):
-                rendered = ", ".join(val) if val else "(none)"
-            elif attr in _REDACTED_URL_ATTRS:
-                rendered = redact_url(str(val))
+            elif isinstance(val, list):
+                rendered = ", ".join(str(item) for item in val) if val else "(none)"
             else:
                 rendered = str(val)
             lines.append(f"  {key:<{width}} = {rendered}")

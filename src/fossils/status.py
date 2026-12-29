@@ -49,6 +49,8 @@ class AlignedProofItem:
     """Display summary for one confirmed snapshot or pending request aligned to Git."""
 
     short_id: str
+    digest_hex: str | None = None
+    request_id: str | None = None
     commit: CommitSummary | None = None
     commit_oid_hint: str | None = None
     proof_count: int = 1
@@ -144,6 +146,7 @@ def _collect_confirmed_items(repo: Repo) -> tuple[int, tuple[AlignedProofItem, .
     return total_proofs, tuple(
         AlignedProofItem(
             short_id=entry.digest_hex[:8],
+            digest_hex=entry.digest_hex,
             commit=entry.commits[0] if entry.commits else None,
             proof_count=counts_by_m[entry.digest_hex],
         )
@@ -163,12 +166,21 @@ def _collect_pending_items(repo: Repo) -> tuple[AlignedProofItem, ...]:
     for entry in entries:
         commit = summaries.get(entry.commit_oid) if entry.commit_oid is not None else None
         if entry.unreadable and commit is None and entry.commit_oid is None:
-            items.append(AlignedProofItem(short_id=entry.request_id, unreadable=True))
+            items.append(
+                AlignedProofItem(
+                    short_id=entry.request_id,
+                    request_id=entry.request_id,
+                    digest_hex=entry.digest_hex,
+                    unreadable=True,
+                )
+            )
             continue
         short_id = (entry.digest_hex or entry.request_id)[:8]
         items.append(
             AlignedProofItem(
                 short_id=short_id,
+                request_id=entry.request_id,
+                digest_hex=entry.digest_hex,
                 commit=commit,
                 commit_oid_hint=entry.commit_oid,
                 unreadable=entry.unreadable,
