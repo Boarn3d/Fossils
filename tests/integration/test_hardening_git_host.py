@@ -500,3 +500,90 @@ def test_h05_h06_harsh_locale_and_headless_passphrase_key(tmp_path: Path) -> Non
     assert p_stamp.returncode != 0
     payload = json.loads(p_stamp.stdout.decode("utf-8"))
     assert payload["ok"] is False and payload["error"]["message"]
+
+
+def test_h05_non_ascii_repo_key_and_branch_paths_roundtrip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover non-ASCII repo dirs, key dirs, remote dirs, branch names, and work files under GBK log config."""
+    key_dir = tmp_path / "张三的密钥 目录"
+    key_dir.mkdir()
+    ssh_key, fp = _gen_ssh_keypair(key_dir, name="签名 私钥")
+    age_key, age_pub = _gen_age_keypair(key_dir, name="加密 密钥.age")
+    ots = FakeOtsBackend(confirmed=True)
+
+    dev_a = tmp_path / "我的小说 仓库A"
+    dev_a.mkdir()
+    git(dev_a, "init", "-b", "主线-创作")
+    git(dev_a, "config", "core.autocrlf", "false")
+    git(dev_a, "config", "user.name", "张三")
+    git(dev_a, "config", "user.email", "zhangsan@example.com")
+
+    dev_b = tmp_path / "我的小说 仓库B"
+    dev_b.mkdir()
+    git(dev_b, "init", "-b", "主线-创作")
+    git(dev_b, "config", "core.autocrlf", "false")
+    git(dev_b, "config", "user.name", "李四")
+    git(dev_b, "config", "user.email", "lisi@example.com")
+
+    rem = _init_bare(tmp_path / "加密 远端.git", branch="加密-同步")
+    pub = _init_bare(tmp_path / "公开 证明.git", branch="公开-存证")
+
+    (dev_a / "卷一").mkdir()
+    (dev_a / "卷一" / "第一章 café.md").write_text("第一版正文\n", encoding="utf-8")
+    git(dev_a, "add", "-A")
+    git(dev_a, "commit", "-m", "初稿：第一章 café")
+    c1 = git(dev_a, "rev-parse", "HEAD")
+
+    write_config(
+        dev_a,
+        signing_key=ssh_key,
+        trusted_fingerprints=(fp,),
+        age_identities=(age_key,),
+        age_recipients=(age_pub,),
+        work_branch="主线-创作",
+        remote=rem,
+        remote_branch="加密-同步",
+        publish_remote=pub,
+        publish_branch="公开-存证",
+    )
+    write_config(
+        dev_b,
+        trusted_fingerprints=(fp,),
+        age_identities=(age_key,),
+        age_recipients=(age_pub,),
+        work_branch="主线-创作",
+        remote=rem,
+        remote_branch="加密-同步",
+    )
+
+    gbk_cfg = tmp_path / "gbk_gitconfig"
+    gbk_cfg.write_text("[i18n]\n    logOutputEncoding = gbk\n[core]\n    quotePath = true\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gbk_cfg))
+
+    ra = WorkRepo.open(dev_a)
+    ca = Config.from_repo(ra)
+    stamp(ra, ca, ots_backend=ots)
+    assert len(stamp(ra, ca, update_only=True, ots_backend=ots).admitted) == 1
+    assert epush(ra, ca, full=True).mode == "full"
+
+    (dev_a / "卷一" / "第一章 café.md").write_text("第二版正文\n", encoding="utf-8")
+    git(dev_a, "add", "-A")
+    git(dev_a, "commit", "-m", "修订：第二版")
+    assert epush(ra, ca).mode == "delta"
+
+    rb = WorkRepo.open(dev_b)
+    res_b = epull(rb, Config.from_repo(rb), strict=True, ots_backend=ots)
+    assert res_b.work_status == "checked_out" and res_b.records_status == "initialized"
+    assert (dev_b / "卷一" / "第一章 café.md").read_text(encoding="utf-8") == "第二版正文\n"
+
+    publish_proofs(ra, ca, publish_all=True, ots_backend=ots)
+    exp_dir = tmp_path / "导出 证据包"
+    export_proof(ra, ca, version=c1, dest=exp_dir, ots_backend=ots)
+    assert verify_proof_dir(exp_dir / "proof", work_dir=exp_dir / "work", ots_backend=ots).work_verified
+    assert run_verify_md_merkle_script(exp_dir).returncode == 0
+    assert collect_status(dev_a).confirmed_items[0].commit is not None
+    assert collect_status(dev_a).confirmed_items[0].commit.subject == "初稿：第一章 café"
+    assert run_fsck(ra, ca, check_local=True, check_remote=True, check_publish=True, offline=True).remote is not None
+
