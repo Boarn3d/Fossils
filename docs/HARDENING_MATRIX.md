@@ -2,7 +2,7 @@
 
 This document defines the systematic fault-domain, adversarial-input, crash-recovery, and numerical scale-stress specification for Fossils. It complements [SYNC_MATRIX.md](./SYNC_MATRIX.md) (which exhaustively specifies the logical state-transition matrix of `epush` / `epull`) by covering cross-cutting infrastructure failures, hostile host environments, extreme repository/filesystem topologies, Byzantine network faults, cryptographic payload bombs, and large-scale resource benchmarks.
 
-Every deterministic table (`Table T`, `G`, `H`, `N`, `P`) maps to dedicated automated tests under `tests/`, and `Table S` maps to an isolated, locally reproducible numerical stress & chaos harness (excluded from default fast CI runs).
+Every deterministic table (`Table T`, `G`, `H`, `N`, `P`) maps to dedicated automated tests under `tests/unit/` and `tests/integration/` (run on every CI build). `Table S` lives in `tests/hardening/stress_table_s.py`—intentionally placed under `tests/hardening/` without a `test_` filename prefix so default `pytest` runs and CI skip it automatically.
 
 ---
 
@@ -46,14 +46,14 @@ Most crash, disk-full, permission, and concurrency failures converge onto **seve
 
 ## 3. Table Overview & Execution Tiers
 
-| Table | Scope | Cell IDs | Execution Tier |
-| --- | --- | --- | --- |
-| **Table T** | Atomic transactions, OS faults, bit-rot & multi-process locking | `T01`–`T14` | Default CI (deterministic faults); high-iteration `SIGKILL` runs in `S12` |
-| **Table G** | Extreme Git repository topologies & filesystem semantics | `G01`–`G14` | Default CI (Linux / macOS / Windows) |
-| **Table H** | Hostile host environment, global Git config & external toolchains | `H01`–`H10` | Default CI |
-| **Table N** | Network failures, protocol malformations & Byzantine Bitcoin/OTS sources | `N01`–`N14` | Default CI (real local `http.server` TCP sockets) |
-| **Table P** | Adversarial cryptographic payloads, parser bombs & dual-verifier conformance | `P01`–`P12` | Default CI |
-| **Table S** | Numerical scale limits, peak RSS, FD ceilings & `SIGKILL` chaos loops | `S01`–`S12` | Standalone local stress & benchmark suite (excluded from default fast CI) |
+| Table | Scope | Cell IDs | Test / Harness File | Execution Tier |
+| --- | --- | --- | --- | --- |
+| **Table T** | Atomic transactions, OS faults, bit-rot & multi-process locking | `T01`–`T14` | `tests/integration/test_hardening_transactions.py` | Default CI (deterministic faults); high-iteration `SIGKILL` runs in `S12` |
+| **Table G** | Extreme Git repository topologies & filesystem semantics | `G01`–`G14` | `tests/integration/test_hardening_git_host.py` | Default CI (Linux / macOS / Windows) |
+| **Table H** | Hostile host environment, global Git config & external toolchains | `H01`–`H10` | `tests/integration/test_hardening_git_host.py` | Default CI |
+| **Table N** | Network failures, protocol malformations & Byzantine Bitcoin/OTS sources | `N01`–`N14` | `tests/unit/test_hardening_network_payloads.py` (+ `tests/unit/test_ots_native.py`) | Default CI (real local `http.server` / TCP sockets) |
+| **Table P** | Adversarial cryptographic payloads, parser bombs & dual-verifier conformance | `P01`–`P12` | `tests/unit/test_hardening_network_payloads.py` (+ `tests/integration/test_stamp_export_verify.py`) | Default CI |
+| **Table S** | Numerical scale limits, peak RSS, FD ceilings & `SIGKILL` chaos loops | `S01`–`S12` | `tests/hardening/stress_table_s.py` | Standalone local stress harness (**not** collected by default `pytest` / CI) |
 
 ---
 
@@ -160,7 +160,7 @@ Most crash, disk-full, permission, and concurrency failures converge onto **seve
 
 ## 9. Table S — Numerical Scale, Memory, FD & `SIGKILL` Chaos Suite
 
-> **Execution model**: Zero network access, 100% programmatic local generation exercising real Git plumbing, real OTS v1 binary codec (`fossils.ots.wire`), real `age` encryption/decryption, and real Merkle hashing. Excluded from default fast CI; run locally on demand and before major releases to capture timing curves, peak RSS / `tracemalloc`, and open-FD watermarks.
+> **Location & execution model**: Implemented in `tests/hardening/stress_table_s.py`. Because the file intentionally omits the `test_` prefix, default `pytest` runs and CI do **not** execute it. Run it locally on demand (`python3 tests/hardening/stress_table_s.py` or `--only S01 S06 S12`). It requires zero network access, generates all fixtures programmatically with real Git plumbing / `age` / `ssh-keygen` / `fossils.ots.wire`, creates temporary repositories under the OS native temp directory (`/tmp` on Linux/WSL to avoid slow cross-OS mounts, overridable via `--workdir`), and cleans up automatically on exit.
 
 | ID | Stress Axis | Target Scale | Programmatic Generation Strategy | Commands / Paths Exercised | Acceptance Redlines |
 | --- | --- | --- | --- | --- | --- |
