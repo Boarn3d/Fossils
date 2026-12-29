@@ -21,7 +21,8 @@ from fossils.stamp import (
     PENDING_EXIT_CODE,
     AdmittedProof,
     PendingSummary,
-    StampReport,
+    StampResult,
+    UpdatePendingResult,
     UpgradeError,
 )
 from fossils.status import StatusReport, SyncState, ToolStatus, format_status
@@ -59,12 +60,21 @@ class ConfigOutcome:
 
 @dataclass(frozen=True)
 class StampOutcome:
-    """CLI outcome for `fossils stamp` pairing `StampReport` with metadata."""
+    """CLI outcome for `fossils stamp` pairing `StampResult` with metadata."""
 
-    report: StampReport
+    result: StampResult
     pending_by_id: Mapping[str, PendingSummary]
     commits: Mapping[str, CommitSummary] | None = None
     signer_fp: str | None = None
+
+
+@dataclass(frozen=True)
+class UpdatePendingOutcome:
+    """CLI outcome for `fossils stamp --update` pairing `UpdatePendingResult` with metadata."""
+
+    result: UpdatePendingResult
+    pending_by_id: Mapping[str, PendingSummary]
+    commits: Mapping[str, CommitSummary] | None = None
 
 
 @dataclass(frozen=True)
@@ -115,17 +125,83 @@ def _(outcome: ConfigOutcome) -> str:
     return format_config(outcome.path, outcome.config)
 
 
+def _format_pending_lines(
+    pending_remaining: tuple[str, ...],
+    pending_by_id: Mapping[str, PendingSummary],
+    commits: Mapping[str, CommitSummary] | None,
+    errors_by_id: Mapping[str, UpgradeError] | None = None,
+) -> list[str]:
+    if not pending_remaining:
+        return []
+    commit_map = commits or {}
+    err_map = errors_by_id or {}
+    has_errors = any(req_id in err_map for req_id in pending_remaining)
+    lines = [
+        f"pending: {len(pending_remaining)}"
+        if has_errors
+        else f"pending: {len(pending_remaining)} (waiting for Bitcoin)"
+    ]
+    for req_id in pending_remaining:
+        entry = pending_by_id.get(req_id)
+        commit = (
+            commit_map.get(entry.commit_oid)
+            if entry is not None and entry.commit_oid is not None
+            else None
+        )
+        short_id = entry.digest_hex[:8] if entry is not None and entry.digest_hex else req_id
+        if commit is not None:
+            head = format_aligned_commit(short_id, commit)
+        elif entry is not None and entry.commit_oid is not None:
+            head = f"{short_id}  [{entry.commit_oid[:8]}] (commit missing)"
+        else:
+            head = short_id
+        err = err_map.get(req_id)
+        if err is not None:
+            lines.append(f"  - {head}  (upgrade deferred: {err.message})")
+        elif has_errors:
+            lines.append(f"  - {head}  (waiting for Bitcoin)")
+        else:
+            lines.append(f"  - {head}")
+    return lines
+
+
 @_render_text.register
 def _(outcome: StampOutcome) -> str:
-    report = outcome.report
-    commit_map = outcome.commits or {}
-    pending_map = outcome.pending_by_id
-    errors_by_id = {err.request_id: err for err in report.upgrade_errors}
+    result = outcome.result
+    commit_short = result.commit_oid[:8]
+    detail = f"commit {commit_short}, merkle-v1/{result.digest_hex}"
     lines: list[str] = []
 
-    if report.admitted:
-        lines.append(f"admitted: {len(report.admitted)}")
-        for item in report.admitted:
+    if result.status == "created":
+        lines.append(f"pending created: {result.request_id} ({detail})")
+    elif result.status == "already_stamped":
+        lines.append(f"already stamped: merkle-v1/{result.digest_hex} (commit {commit_short})")
+    elif result.status == "already_pending":
+        lines.append(f"already pending: {result.request_id} ({detail})")
+    if outcome.signer_fp is not None:
+        lines.append(f"signer: {outcome.signer_fp}")
+
+    lines.extend(
+        _format_pending_lines(result.pending_remaining, outcome.pending_by_id, outcome.commits)
+    )
+    if result.status in ("created", "already_pending"):
+        lines.append(
+            "note: local pending receipt waiting for Bitcoin confirmation (not uploaded by epush)."
+        )
+        lines.append("next: keep this repo and run `fossils stamp --update` on this device later.")
+    return "\n".join(lines)
+
+
+@_render_text.register
+def _(outcome: UpdatePendingOutcome) -> str:
+    result = outcome.result
+    commit_map = outcome.commits or {}
+    errors_by_id = {err.request_id: err for err in result.upgrade_errors}
+    lines: list[str] = []
+
+    if result.admitted:
+        lines.append(f"admitted: {len(result.admitted)}")
+        for item in result.admitted:
             commit = commit_map.get(item.commit_oid)
             head = (
                 format_aligned_commit(item.digest_hex[:8], commit)
@@ -136,65 +212,14 @@ def _(outcome: StampOutcome) -> str:
                 f"  - {head}  (block {item.block_height}, proof {item.proof_id[:8]})"
             )
 
-    commit_short = report.target_commit_oid[:8] if report.target_commit_oid else None
-    if report.created_request_id is not None:
-        detail = (
-            f"commit {commit_short}, merkle-v1/{report.target_digest_hex}"
-            if commit_short
-            else f"merkle-v1/{report.target_digest_hex}"
+    lines.extend(
+        _format_pending_lines(
+            result.pending_remaining, outcome.pending_by_id, outcome.commits, errors_by_id
         )
-        lines.append(f"pending created: {report.created_request_id} ({detail})")
-    elif report.reused_proof_hash is not None:
-        suffix = f" (commit {commit_short})" if commit_short else ""
-        lines.append(f"already stamped: merkle-v1/{report.reused_proof_hash}{suffix}")
-    elif report.reused_pending_id is not None:
-        detail = (
-            f"commit {commit_short}, merkle-v1/{report.target_digest_hex}"
-            if commit_short
-            else f"merkle-v1/{report.target_digest_hex}"
-        )
-        lines.append(f"already pending: {report.reused_pending_id} ({detail})")
-    if outcome.signer_fp is not None:
-        lines.append(f"signer: {outcome.signer_fp}")
-
-    if report.pending_remaining:
-        has_errors = any(req_id in errors_by_id for req_id in report.pending_remaining)
-        header = (
-            f"pending: {len(report.pending_remaining)}"
-            if has_errors
-            else f"pending: {len(report.pending_remaining)} (waiting for Bitcoin)"
-        )
-        lines.append(header)
-        for req_id in report.pending_remaining:
-            entry = pending_map.get(req_id)
-            commit = (
-                commit_map.get(entry.commit_oid)
-                if entry is not None and entry.commit_oid is not None
-                else None
-            )
-            short_id = entry.digest_hex[:8] if entry is not None and entry.digest_hex else req_id
-            if commit is not None:
-                head = format_aligned_commit(short_id, commit)
-            elif entry is not None and entry.commit_oid is not None:
-                head = f"{short_id}  [{entry.commit_oid[:8]}] (commit missing)"
-            else:
-                head = short_id
-            err = errors_by_id.get(req_id)
-            if err is not None:
-                lines.append(f"  - {head}  (upgrade deferred: {err.message})")
-            elif has_errors:
-                lines.append(f"  - {head}  (waiting for Bitcoin)")
-            else:
-                lines.append(f"  - {head}")
-    for err in report.upgrade_errors:
-        if err.request_id not in report.pending_remaining:
+    )
+    for err in result.upgrade_errors:
+        if err.request_id not in result.pending_remaining:
             lines.append(f"warning: pending {err.request_id} upgrade deferred ({err.message})")
-
-    if report.created_request_id is not None or report.reused_pending_id is not None:
-        lines.append(
-            "note: local pending receipt waiting for Bitcoin confirmation (not uploaded by epush)."
-        )
-        lines.append("next: keep this repo and run `fossils stamp --update` on this device later.")
     return "\n".join(lines) if lines else "no pending requests to update"
 
 
@@ -447,7 +472,7 @@ def _(audit: PublicAuditResult) -> dict[str, object]:
 
 @_json_default.register
 def _(proof: ProofInfo) -> dict[str, object]:
-    return _pick(proof, "status", "proof_id", "signer_fingerprint", "bitcoin_block", "source")
+    return _pick(proof, "status", "proof_id", "signer_fingerprint", "block_height", "source")
 
 
 @_json_default.register
@@ -464,10 +489,15 @@ def _(report: StatusReport) -> dict[str, object]:
             "repo_root",
             "config_path",
             "config_exists",
+        ),
+        "work_branch": report.config.work_branch if report.config is not None else None,
+        **_pick(
+            report,
             "tools",
             "signing_key_exists",
             "signing_key_fingerprint",
             "effective_trusted_fingerprints",
+            "proof_count",
         ),
         "confirmed": [
             _pick(item, "digest_hex", "proof_count", "commit") for item in report.confirmed_items
@@ -495,30 +525,44 @@ def _(outcome: ConfigOutcome) -> dict[str, object]:
     return data
 
 
+def _serialize_pending_remaining(
+    pending_remaining: tuple[str, ...],
+    pending_by_id: Mapping[str, PendingSummary],
+) -> list[dict[str, object]]:
+    return [
+        {
+            "request_id": req_id,
+            "digest_hex": entry.digest_hex if entry is not None else None,
+            "commit_oid": entry.commit_oid if entry is not None else None,
+            "unreadable": entry.unreadable if entry is not None else False,
+        }
+        for req_id in pending_remaining
+        for entry in (pending_by_id.get(req_id),)
+    ]
+
+
 @_json_default.register
 def _(outcome: StampOutcome) -> dict[str, object]:
-    report = outcome.report
+    result = outcome.result
     return {
-        "admitted": report.admitted,
-        "pending_remaining": [
-            {
-                "request_id": req_id,
-                "digest_hex": entry.digest_hex if entry is not None else None,
-                "commit_oid": entry.commit_oid if entry is not None else None,
-                "unreadable": entry.unreadable if entry is not None else False,
-            }
-            for req_id in report.pending_remaining
-            for entry in (outcome.pending_by_id.get(req_id),)
-        ],
-        **_pick(
-            report,
-            "upgrade_errors",
-            "created_request_id",
-            "reused_proof_hash",
-            "reused_pending_id",
-            "target_digest_hex",
-            "target_commit_oid",
+        "action": "stamp",
+        **_pick(result, "status", "request_id", "digest_hex", "commit_oid"),
+        "pending_remaining": _serialize_pending_remaining(
+            result.pending_remaining, outcome.pending_by_id
         ),
+    }
+
+
+@_json_default.register
+def _(outcome: UpdatePendingOutcome) -> dict[str, object]:
+    result = outcome.result
+    return {
+        "action": "update",
+        "admitted": result.admitted,
+        "pending_remaining": _serialize_pending_remaining(
+            result.pending_remaining, outcome.pending_by_id
+        ),
+        "upgrade_errors": result.upgrade_errors,
     }
 
 

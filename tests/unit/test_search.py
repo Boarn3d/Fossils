@@ -58,7 +58,7 @@ def test_search_bidirectional_local_confirmed_pending_and_csv(
     assert [c.oid for c in e1.commits] == [c1]
     assert len(e1.proofs) == 1
     assert e1.proofs[0].status == "confirmed"
-    assert e1.proofs[0].bitcoin_block == 910001
+    assert e1.proofs[0].block_height == 910001
     out_tag = format_search_report(r_tag)
     assert f"[{c1[:8]}] (v0.1.0)" in out_tag
     assert "block=910001" in out_tag
@@ -85,7 +85,7 @@ def test_search_bidirectional_local_confirmed_pending_and_csv(
     assert rows[0]["commit_short"] == c1[:8]
     assert rows[0]["tags"] == "v0.1.0"
     assert rows[0]["proof_status"] == "confirmed"
-    assert rows[0]["bitcoin_block"] == "910001"
+    assert rows[0]["block_height"] == "910001"
 
     csv_file = tmp_path / "out" / "single.csv"
     assert main(["search", "v0.1.0", "--csv", str(csv_file)]) == 0
@@ -217,7 +217,7 @@ def test_search_external_proofs_batch_plain_repo_and_csv(
     assert matched_commits == {c1, c2}
     unmatched = [e for e in batch_report.entries if not e.commits]
     assert len(unmatched) == 1
-    assert unmatched[0].proofs[0].bitcoin_block == 920003
+    assert unmatched[0].proofs[0].block_height == 920003
 
     rendered = format_search_report(batch_report)
     assert "Matched 2/3 digests to repository commits:" in rendered
@@ -230,7 +230,7 @@ def test_search_external_proofs_batch_plain_repo_and_csv(
     r_ev = search_repo(plain_repo, str(evidence_dir))
     assert r_ev.batch is False
     assert [c.oid for c in r_ev.entries[0].commits] == [c1]
-    assert r_ev.entries[0].proofs[0].bitcoin_block == 920001
+    assert r_ev.entries[0].proofs[0].block_height == 920001
 
     r_file = search_repo(plain_repo, str(evidence_dir / "proof" / "digest.merkle-v1"))
     assert [c.oid for c in r_file.entries[0].commits] == [c1]
@@ -356,7 +356,8 @@ def test_search_single_digest_ignores_unrelated_corrupt_record_and_worktree_pend
     stamp(repo, cfg, target=c1, ots_backend=backend)
     update_pending(repo, cfg, ots_backend=backend)
     pending_rep = stamp(repo, cfg, target=c2, ots_backend=FakeOtsBackend(confirmed=False))
-    assert pending_rep.created_request_id is not None
+    assert pending_rep.status == "created"
+    assert pending_rep.request_id is not None
 
     # Inject an unrelated malformed digest directory into refs/fossils/records:proofs/merkle-v1/.
     old_rec = repo.resolve_ref(RECORDS_REF)
@@ -384,7 +385,7 @@ def test_search_single_digest_ignores_unrelated_corrupt_record_and_worktree_pend
     r_confirmed = search_repo(repo, c1[:8])
     assert len(r_confirmed.entries[0].proofs) == 1
     assert r_confirmed.entries[0].proofs[0].status == "confirmed"
-    assert r_confirmed.entries[0].proofs[0].bitcoin_block == 940001
+    assert r_confirmed.entries[0].proofs[0].block_height == 940001
     assert r_confirmed.entries[0].proofs[0].signer_fingerprint == expected_fp
 
     # 2. Standard repo pending search formats `.git/fossils/pending/<id>` and reports signer fp.
@@ -392,7 +393,7 @@ def test_search_single_digest_ignores_unrelated_corrupt_record_and_worktree_pend
     p_main = r_main_pending.entries[0].proofs[0]
     assert p_main.status == "pending"
     assert p_main.signer_fingerprint == expected_fp
-    assert p_main.source == f".git/fossils/pending/{pending_rep.created_request_id}"
+    assert p_main.source == f".git/fossils/pending/{pending_rep.request_id}"
 
     # 3. Linked Git worktree pending search reports signer fp and accurate common_dir path.
     wt_dir = tmp_path / "linked_wt"
@@ -402,6 +403,6 @@ def test_search_single_digest_ignores_unrelated_corrupt_record_and_worktree_pend
     p_wt = r_wt_pending.entries[0].proofs[0]
     assert p_wt.status == "pending"
     assert p_wt.signer_fingerprint == expected_fp
-    assert Path(p_wt.source) == wt_repo.common_dir / "fossils" / "pending" / pending_rep.created_request_id
+    assert Path(p_wt.source) == wt_repo.common_dir / "fossils" / "pending" / pending_rep.request_id
     assert not p_wt.source.startswith(".git/")
 

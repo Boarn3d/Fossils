@@ -75,7 +75,8 @@ def test_fsck_full_drill_local_remote_publish_offline_and_strict_ots(
 
     c3 = _commit(dev, "story.md", b"v3-pending\n", "c3")
     pending_rep = stamp(repo, cfg, target=c3, ots_backend=FakeOtsBackend(confirmed=False))
-    assert pending_rep.created_request_id is not None
+    assert pending_rep.status == "created"
+    assert pending_rep.request_id is not None
 
     # Delete local outer_cache.git to prove fsck --remote is read-only and never relies on or recreates it!
     cache_dir = repo.common_dir / "fossils" / "outer_cache.git"
@@ -207,8 +208,9 @@ def test_fsck_catches_corrupted_remote_delta_public_leak_pending_and_shallow(
 
     # 3. Corrupt a local pending item's signature -> fsck --local MUST fail with VerificationError!
     rep = stamp(repo, cfg, target=c2, ots_backend=FakeOtsBackend(confirmed=False))
-    assert rep.created_request_id is not None
-    sig_file = repo.common_dir / "fossils" / "pending" / rep.created_request_id / "work.sig"
+    assert rep.status == "created"
+    assert rep.request_id is not None
+    sig_file = repo.common_dir / "fossils" / "pending" / rep.request_id / "work.sig"
     sig_bytes = sig_file.read_bytes()
     sig_file.write_bytes(sig_bytes[:-2] + b"XX")
 
@@ -468,8 +470,9 @@ def test_fsck_catches_corrupted_pending_ots_body(
     cfg = Config.from_repo(repo)
 
     rep = stamp(repo, cfg, target=c1, ots_backend=FakeOtsBackend(confirmed=False))
-    assert rep.created_request_id is not None
-    ots_file = repo.common_dir / "fossils" / "pending" / rep.created_request_id / "signed.ots"
+    assert rep.status == "created"
+    assert rep.request_id is not None
+    ots_file = repo.common_dir / "fossils" / "pending" / rep.request_id / "signed.ots"
     valid_ots = ots_file.read_bytes()
     prefix_len = len(OTS_V1_SHA256_PREFIX) + 32
     root_digest = valid_ots[len(OTS_V1_SHA256_PREFIX) : prefix_len]

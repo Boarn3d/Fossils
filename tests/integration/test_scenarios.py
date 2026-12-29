@@ -116,7 +116,8 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
 
     backend_a = FakeOtsBackend(block_height=860001, confirmed=False)
     st1 = stamp(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
-    assert st1.created_request_id is not None
+    assert st1.status == "created"
+    assert st1.request_id is not None
     assert len(list_pending_ids(repo_a)) == 1
 
     push1 = epush(repo_a, Config.from_repo(repo_a))
@@ -145,8 +146,8 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
     # 5. OTS confirms V1 -> A runs `stamp` (submits V2 only) -> `stamp --update` admits V1 and V2.
     backend_a.confirmed = True
     st2 = stamp(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
-    assert st2.admitted == ()
-    assert st2.created_request_id is not None
+    assert st2.status == "created"
+    assert st2.request_id is not None
 
     backend_a.block_height = 860002
     st3 = update_pending(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
@@ -639,7 +640,7 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
             backend.block_height += 1
             h1_val = format_merkle_v1(merkle_from_tree(repo, "HEAD").root).decode("ascii").strip()
             rep = stamp(repo, cfg, ots_backend=backend)
-            if rep.admitted or rep.created_request_id:
+            if rep.status == "created":
                 stamped_h1s.append(h1_val)
 
         elif action == "stamp_update":

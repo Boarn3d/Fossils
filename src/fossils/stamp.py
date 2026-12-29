@@ -80,20 +80,26 @@ class UpgradeError:
 
 
 @dataclass(frozen=True)
-class StampReport:
+class StampResult:
     """Summary returned by `stamp()`."""
+
+    status: str  # created | already_pending | already_stamped
+    digest_hex: str
+    commit_oid: str
+    request_id: str | None = None
+    pending_remaining: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class UpdatePendingResult:
+    """Summary returned by `update_pending()`."""
 
     admitted: tuple[AdmittedProof, ...] = ()
     pending_remaining: tuple[str, ...] = ()
     upgrade_errors: tuple[UpgradeError, ...] = ()
-    created_request_id: str | None = None
-    reused_proof_hash: str | None = None
-    reused_pending_id: str | None = None
-    target_digest_hex: str | None = None
-    target_commit_oid: str | None = None
 
-    def strict_update_exit_code(self) -> int:
-        """Return the strict CLI exit code for a `stamp --update` run."""
+    def strict_exit_code(self) -> int:
+        """Return the strict CLI exit code for a `stamp --update --strict` run."""
         if any(err.exit_code == VerificationError.exit_code for err in self.upgrade_errors):
             return VerificationError.exit_code
         if any(err.exit_code == ConfigError.exit_code for err in self.upgrade_errors):
@@ -399,12 +405,12 @@ def update_pending(
     config: Config,
     *,
     ots_backend: OtsBackend | None = None,
-) -> StampReport:
+) -> UpdatePendingResult:
     """Upgrade and admit existing local pending timestamp requests."""
     with repo.lock("stamp.lock"):
         pending_paths = _iter_pending_paths(repo)
         if not pending_paths:
-            return StampReport()
+            return UpdatePendingResult()
 
         backend: OtsBackend = (
             ots_backend if ots_backend is not None else build_ots_backend(config)
@@ -435,7 +441,7 @@ def update_pending(
         finally:
             report_progress("")
 
-        return StampReport(
+        return UpdatePendingResult(
             admitted=tuple(admitted),
             pending_remaining=tuple(pending_remaining),
             upgrade_errors=tuple(upgrade_errors),
@@ -448,7 +454,7 @@ def stamp(
     *,
     target: str | None = None,
     ots_backend: OtsBackend | None = None,
-) -> StampReport:
+) -> StampResult:
     """Create a new timestamp request for `target` (default `HEAD`) without upgrading old pending items."""
     with repo.lock("stamp.lock"):
         pending_paths = _iter_pending_paths(repo)
@@ -479,11 +485,11 @@ def stamp(
             is not None
             and current_fp in collect_tree_fingerprints(repo, m_proofs_oid)
         ):
-            return StampReport(
+            return StampResult(
+                status="already_stamped",
+                digest_hex=m_hex,
+                commit_oid=commit_oid,
                 pending_remaining=tuple(existing_pending),
-                reused_proof_hash=m_hex,
-                target_digest_hex=m_hex,
-                target_commit_oid=commit_oid,
             )
 
         # Offline dedup: reuse a valid local pending receipt for the same digest and signer
@@ -500,11 +506,12 @@ def stamp(
                 except (FossilsError, OSError):
                     continue
                 if receipt.digest_hex == m_hex and receipt.signer_fingerprint == current_fp:
-                    return StampReport(
+                    return StampResult(
+                        status="already_pending",
+                        digest_hex=m_hex,
+                        commit_oid=commit_oid,
+                        request_id=receipt.request_id,
                         pending_remaining=tuple(existing_pending),
-                        reused_pending_id=receipt.request_id,
-                        target_digest_hex=m_hex,
-                        target_commit_oid=commit_oid,
                     )
 
         backend = ots_backend if ots_backend is not None else build_ots_backend(config)
@@ -547,9 +554,10 @@ def stamp(
                 repo.update_refs_atomic([(pending_ref, None, "")])
             raise
 
-        return StampReport(
+        return StampResult(
+            status="created",
+            digest_hex=m_hex,
+            commit_oid=commit_oid,
+            request_id=request_id,
             pending_remaining=tuple([*existing_pending, request_id]),
-            created_request_id=request_id,
-            target_digest_hex=m_hex,
-            target_commit_oid=commit_oid,
         )

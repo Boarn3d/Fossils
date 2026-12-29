@@ -66,7 +66,8 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
     # Step 1: Stamp v1 (pending).
     backend = FakeOtsBackend(block_height=820000, confirmed=False)
     rep1 = stamp(repo, cfg, ots_backend=backend)
-    assert rep1.created_request_id is not None
+    assert rep1.status == "created"
+    assert rep1.request_id is not None
 
     # Step 2: Amend history on main, replacing files completely.
     (tmp_git_repo / "a.md").write_bytes(b"COMPLETELY DIFFERENT\n")
@@ -887,9 +888,11 @@ def test_stamp_deduplicates_per_signer_allowing_key_rotation_and_cosigning(
     # 1. Stamp with key A (pending -> same-key A reuses pending -> confirm -> same-key A reuses formal proof).
     write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     r_a1 = stamp(repo, Config.from_repo(repo), ots_backend=backend)
-    assert r_a1.created_request_id is not None
+    assert r_a1.status == "created"
+    assert r_a1.request_id is not None
     r_a_dup = stamp(repo, Config.from_repo(repo), ots_backend=backend)
-    assert r_a_dup.reused_pending_id == r_a1.created_request_id
+    assert r_a_dup.status == "already_pending"
+    assert r_a_dup.request_id == r_a1.request_id
 
     backend.confirmed = True
     r_a_admit = update_pending(repo, Config.from_repo(repo), ots_backend=backend)
@@ -898,20 +901,22 @@ def test_stamp_deduplicates_per_signer_allowing_key_rotation_and_cosigning(
     pid_a = r_a_admit.admitted[0].proof_id
 
     r_a_reuse = stamp(repo, Config.from_repo(repo), ots_backend=backend)
-    assert r_a_reuse.reused_proof_hash == m_hex
-    assert r_a_reuse.created_request_id is None
+    assert r_a_reuse.status == "already_stamped"
+    assert r_a_reuse.digest_hex == m_hex
+    assert r_a_reuse.request_id is None
 
     # 2. Switch active signing_key to key B (keeping A trusted) -> creates a new proof for the SAME snapshot!
     backend.confirmed = False
     backend.block_height = 895100
     write_config(tmp_git_repo, signing_key=key_b, trusted_fingerprints=[fp_a])
     r_b1 = stamp(repo, Config.from_repo(repo), ots_backend=backend)
-    assert r_b1.created_request_id is not None
-    assert r_b1.reused_proof_hash is None
+    assert r_b1.status == "created"
+    assert r_b1.request_id is not None
 
     # Same-key B reuses its own pending request, then admits alongside A's proof.
     r_b_dup = stamp(repo, Config.from_repo(repo), ots_backend=backend)
-    assert r_b_dup.reused_pending_id == r_b1.created_request_id
+    assert r_b_dup.status == "already_pending"
+    assert r_b_dup.request_id == r_b1.request_id
 
     backend.confirmed = True
     r_b_admit = update_pending(repo, Config.from_repo(repo), ots_backend=backend)
@@ -925,7 +930,8 @@ def test_stamp_deduplicates_per_signer_allowing_key_rotation_and_cosigning(
     proof_dirs = {e.path.decode("ascii") for e in repo.ls_tree(f"{records_oid}:proofs/merkle-v1/{m_hex}")}
     assert proof_dirs == {pid_a, pid_b}
     r_b_reuse = stamp(repo, Config.from_repo(repo), ots_backend=backend)
-    assert r_b_reuse.reused_proof_hash == m_hex
+    assert r_b_reuse.status == "already_stamped"
+    assert r_b_reuse.digest_hex == m_hex
     assert fp_a != fp_b
 
 
@@ -1475,7 +1481,7 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
     cfg = Config.from_repo(repo)
     backend = FakeOtsBackend(block_height=880000, confirmed=False)
 
-    req1 = stamp(repo, cfg, target=v1_oid, ots_backend=backend).created_request_id
+    req1 = stamp(repo, cfg, target=v1_oid, ots_backend=backend).request_id
     assert req1 is not None
     req1_dir = repo.common_dir / "fossils" / "pending" / req1
     orig_pub = (req1_dir / "author.pub").read_bytes()
@@ -1494,13 +1500,13 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
     (req1_dir / "author.pub").write_bytes(orig_pub.rstrip(b"\n") + b" tampered@host\n")
     rep_pub = update_pending(repo, cfg, ots_backend=backend)
     assert upgrade_calls == []
-    assert rep_pub.strict_update_exit_code() == VerificationError.exit_code
+    assert rep_pub.strict_exit_code() == VerificationError.exit_code
     assert rep_pub.upgrade_errors[0].request_id == req1
 
     rep_retry = stamp(repo, cfg, target=v1_oid, ots_backend=backend)
-    assert rep_retry.reused_pending_id is None
-    assert rep_retry.created_request_id is not None
-    rmtree_force(repo.common_dir / "fossils" / "pending" / rep_retry.created_request_id)
+    assert rep_retry.status == "created"
+    assert rep_retry.request_id is not None
+    rmtree_force(repo.common_dir / "fossils" / "pending" / rep_retry.request_id)
     (req1_dir / "author.pub").write_bytes(orig_pub)
     upgrade_calls.clear()
 
@@ -1508,7 +1514,7 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
     untrusted_cfg = Config(signing_key=None, trusted_fingerprints=("SHA256:other-key",))
     rep_untrusted = update_pending(repo, untrusted_cfg, ots_backend=backend)
     assert upgrade_calls == []
-    assert rep_untrusted.strict_update_exit_code() == VerificationError.exit_code
+    assert rep_untrusted.strict_exit_code() == VerificationError.exit_code
     assert "untrusted" in rep_untrusted.upgrade_errors[0].message
 
     # 3. Mismatched meta.json request_id (e.g., renamed directory) fails closed in audit & upgrade.
@@ -1519,14 +1525,14 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
     assert dict(audit_errs)[req1].startswith("meta.json request_id")
     rep_req_id = update_pending(repo, cfg, ots_backend=backend)
     assert upgrade_calls == []
-    assert rep_req_id.strict_update_exit_code() == VerificationError.exit_code
+    assert rep_req_id.strict_exit_code() == VerificationError.exit_code
 
     # 4. Mismatched meta.json digest_hex fails closed before upgrade, while healthy item admits.
     bad_digest_meta = json.loads(orig_meta)
     bad_digest_meta["digest_hex"] = "0" * 64
     (req1_dir / "meta.json").write_text(json.dumps(bad_digest_meta), encoding="utf-8")
 
-    req2 = stamp(repo, cfg, target=v2_oid, ots_backend=backend).created_request_id
+    req2 = stamp(repo, cfg, target=v2_oid, ots_backend=backend).request_id
     assert req2 is not None
     backend.confirmed = True
     upgrade_calls.clear()
@@ -1536,7 +1542,7 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
     assert rep_mixed.admitted[0].block_height == 880000
     assert rep_mixed.pending_remaining == (req1,)
     assert [err.request_id for err in rep_mixed.upgrade_errors] == [req1]
-    assert rep_mixed.strict_update_exit_code() == VerificationError.exit_code
+    assert rep_mixed.strict_exit_code() == VerificationError.exit_code
 
 
 def test_export_preserves_restrictive_dir_mode_and_defaults_private(

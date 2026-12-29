@@ -40,7 +40,7 @@ _CSV_COLUMNS = (
     "proof_status",
     "proof_id",
     "signer_fingerprint",
-    "bitcoin_block",
+    "block_height",
     "proof_source",
 )
 _OFFLINE_DISCLAIMER = (
@@ -56,7 +56,7 @@ class ProofInfo:
     status: str  # confirmed | pending | external
     proof_id: str | None = None
     signer_fingerprint: str | None = None
-    bitcoin_block: int | None = None
+    block_height: int | None = None
     source: str = ""
 
 
@@ -83,7 +83,7 @@ def _digest_wire_str(m_hex: str) -> str:
     return format_merkle_v1(bytes.fromhex(m_hex)).decode("ascii").strip()
 
 
-def _extract_bitcoin_block(ots_bytes: bytes) -> int | None:
+def _extract_block_height(ots_bytes: bytes) -> int | None:
     try:
         atts = parse_ots_proof(ots_bytes).bitcoin_attestations()
     except VerificationError:
@@ -106,7 +106,7 @@ def _proof_info_from_materials(
         status=status,
         proof_id=pid,
         signer_fingerprint=fp,
-        bitcoin_block=_extract_bitcoin_block(materials.signed_ots),
+        block_height=_extract_block_height(materials.signed_ots),
         source=source,
     )
 
@@ -137,12 +137,12 @@ def _read_external_proof_dir(proof_dir: Path, *, source_label: str) -> tuple[str
     if "author.pub" in raw_optional:
         with contextlib.suppress(FossilsError):
             fp = public_key_fingerprint(raw_optional["author.pub"])
-    block = _extract_bitcoin_block(raw_optional["signed.ots"]) if "signed.ots" in raw_optional else None
+    block = _extract_block_height(raw_optional["signed.ots"]) if "signed.ots" in raw_optional else None
     return m_hex, ProofInfo(
         status="external",
         proof_id=None,
         signer_fingerprint=fp,
-        bitcoin_block=block,
+        block_height=block,
         source=source_label,
     )
 
@@ -238,7 +238,7 @@ def _load_local_proofs_for_digest(
                 status="pending",
                 proof_id=entry.request_id,
                 signer_fingerprint=entry.signer_fingerprint,
-                bitcoin_block=None,
+                block_height=None,
                 source=format_pending_source(repo, entry.request_id),
             )
         )
@@ -309,7 +309,7 @@ def _summarize_proofs_badge(proofs: Sequence[ProofInfo]) -> str:
     if not proofs:
         return "(no proofs)"
     count_label = "1 proof" if len(proofs) == 1 else f"{len(proofs)} proofs"
-    blocks = [p.bitcoin_block for p in proofs if p.bitcoin_block is not None]
+    blocks = [p.block_height for p in proofs if p.block_height is not None]
     if blocks:
         return f"({count_label}, block {min(blocks)})"
     if any(p.status == "pending" for p in proofs):
@@ -346,8 +346,8 @@ def format_search_report(report: SearchReport) -> str:
                     parts.append(proof.proof_id[:12] if len(proof.proof_id) == 64 else proof.proof_id)
                 if proof.signer_fingerprint:
                     parts.append(f"signer={proof.signer_fingerprint}")
-                if proof.bitcoin_block is not None:
-                    parts.append(f"block={proof.bitcoin_block}")
+                if proof.block_height is not None:
+                    parts.append(f"block={proof.block_height}")
                 if proof.source:
                     parts.append(f"({proof.source})")
                 lines.append("  - " + "  ".join(parts))
@@ -392,8 +392,8 @@ def write_search_csv(report: SearchReport, out: TextIO) -> None:
                         proof.status if proof is not None else "",
                         (proof.proof_id or "") if proof is not None else "",
                         (proof.signer_fingerprint or "") if proof is not None else "",
-                        str(proof.bitcoin_block)
-                        if proof is not None and proof.bitcoin_block is not None
+                        str(proof.block_height)
+                        if proof is not None and proof.block_height is not None
                         else "",
                         proof.source if proof is not None else "",
                     ]

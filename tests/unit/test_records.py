@@ -452,21 +452,21 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     # 2. Normal stamp creates pending request and anchors c1.
     backend = FakeOtsBackend(block_height=801000, confirmed=False)
     rep1 = stamp(repo, cfg, ots_backend=backend)
-    assert rep1.created_request_id is not None
-    assert rep1.admitted == ()
-    assert rep1.target_digest_hex == expected_h
-    assert repo.resolve_ref(f"{PENDING_REF_PREFIX}{rep1.created_request_id}") == c1
+    assert rep1.status == "created"
+    assert rep1.request_id is not None
+    assert rep1.digest_hex == expected_h
+    assert repo.resolve_ref(f"{PENDING_REF_PREFIX}{rep1.request_id}") == c1
 
     # 3. Repeated stamp on same content reuses existing pending (no duplicate).
     rep2 = stamp(repo, cfg, ots_backend=backend)
-    assert rep2.created_request_id is None
-    assert rep2.reused_pending_id == rep1.created_request_id
+    assert rep2.status == "already_pending"
+    assert rep2.request_id == rep1.request_id
 
     # 4. Calendar offline during --update preserves original pending files untouched.
     backend.calendar_offline = True
     rep_off = update_pending(repo, cfg, ots_backend=backend)
     assert rep_off.admitted == ()
-    assert rep_off.pending_remaining == (rep1.created_request_id,)
+    assert rep_off.pending_remaining == (rep1.request_id,)
     assert len(rep_off.upgrade_errors) == 1
     backend.calendar_offline = False
 
@@ -492,8 +492,9 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     c_same = commit_files(tmp_git_repo, {"novel.md": b"original draft\n"}, msg="restore")
     assert digest_hex(merkle_from_tree(repo, c_same).root) == expected_h
     rep_reuse = stamp(repo, cfg, ots_backend=backend)
-    assert rep_reuse.reused_proof_hash == expected_h
-    assert rep_reuse.created_request_id is None
+    assert rep_reuse.status == "already_stamped"
+    assert rep_reuse.digest_hex == expected_h
+    assert rep_reuse.request_id is None
 
 
 def test_stamp_does_not_upgrade_existing_pending_and_dedups_offline(
@@ -522,7 +523,8 @@ def test_stamp_does_not_upgrade_existing_pending_and_dedups_offline(
 
     backend = _NoUpgradeBackend()
     rep1 = stamp(repo, cfg, target=c1, ots_backend=backend)
-    assert rep1.created_request_id is not None
+    assert rep1.status == "created"
+    assert rep1.request_id is not None
     assert backend.stamp_calls == 1
 
     # Corrupt unrelated pending entry must not block stamping a new commit.
@@ -535,17 +537,16 @@ def test_stamp_does_not_upgrade_existing_pending_and_dedups_offline(
     progress_seen: list[str] = []
     with progress_scope(progress_seen.append):
         rep2 = stamp(repo, cfg, target=c2, ots_backend=backend)
-    assert rep2.admitted == ()
-    assert rep2.created_request_id is not None
-    assert set(rep2.pending_remaining) == {"000-corrupt", rep1.created_request_id, rep2.created_request_id}
+    assert rep2.status == "created"
+    assert rep2.request_id is not None
+    assert set(rep2.pending_remaining) == {"000-corrupt", rep1.request_id, rep2.request_id}
     assert backend.stamp_calls == 2
     assert progress_seen == ["submitting timestamp...", ""]
 
     # Re-stamping c1 reuses its local pending receipt completely offline (no stamp/upgrade calls).
     rep_dup = stamp(repo, cfg, target=c1, ots_backend=backend)
-    assert rep_dup.reused_pending_id == rep1.created_request_id
-    assert rep_dup.created_request_id is None
-    assert rep_dup.admitted == ()
+    assert rep_dup.status == "already_pending"
+    assert rep_dup.request_id == rep1.request_id
     assert backend.stamp_calls == 2
 
 
@@ -566,7 +567,7 @@ def test_concurrent_pending_cleanup_after_admission_does_not_crash(
 
     backend = FakeOtsBackend(block_height=802000, confirmed=False)
     rep1 = stamp(repo, cfg, ots_backend=backend)
-    req_id = rep1.created_request_id
+    req_id = rep1.request_id
     assert req_id is not None
 
     orig_commit = stamp_mod.commit_admitted_proof
@@ -653,7 +654,8 @@ def test_stamp_calls_verify_strict_once_and_isolates_corrupt_pending(
 
     backend = FakeOtsBackend(block_height=805000, confirmed=False)
     rep1 = stamp(repo, cfg, ots_backend=backend)
-    assert rep1.created_request_id is not None
+    assert rep1.status == "created"
+    assert rep1.request_id is not None
 
     # Plant a corrupt pending directory that sorts BEFORE the healthy pending request.
     corrupt_dir = repo.common_dir / "fossils" / "pending" / "000-corrupt"
@@ -746,7 +748,8 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     # #4: ConflictError during admission must propagate (exit 4), NOT degrade into a warning.
     backend = FakeOtsBackend(block_height=807000, confirmed=False)
     rep1 = stamp(repo, cfg, ots_backend=backend)
-    assert rep1.created_request_id is not None
+    assert rep1.status == "created"
+    assert rep1.request_id is not None
 
     monkeypatch.setattr(
         stamp_mod,
@@ -833,7 +836,8 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
 
     # Oversized, symlinked, and FIFO pending files fail fast and stay isolated from healthy requests.
     rep1 = stamp(repo, cfg, ots_backend=backend)
-    assert rep1.created_request_id is not None
+    assert rep1.status == "created"
+    assert rep1.request_id is not None
     pending_root = repo.common_dir / "fossils" / "pending"
 
     def _seed_pending(name: str) -> Path:

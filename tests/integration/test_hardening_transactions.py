@@ -91,7 +91,7 @@ def test_t01_t02_t03_pending_enospc_crash_idempotency_and_cas_conflict(
     cfg = Config.from_repo(repo)
     ots = FakeOtsBackend(confirmed=False)
 
-    req1 = stamp(repo, cfg, ots_backend=ots).created_request_id
+    req1 = stamp(repo, cfg, ots_backend=ots).request_id
     assert req1 is not None
     pdir1 = rdir / ".git" / "fossils" / "pending" / req1
     ots_path = pdir1 / "signed.ots"
@@ -274,7 +274,7 @@ def test_t11_pending_symlink_and_corrupt_entries_isolated(tmp_path: Path) -> Non
     repo = WorkRepo.open(rdir)
     cfg = Config.from_repo(repo)
     ots = FakeOtsBackend(confirmed=False)
-    req_ok = stamp(repo, cfg, ots_backend=ots).created_request_id
+    req_ok = stamp(repo, cfg, ots_backend=ots).request_id
     assert req_ok is not None
 
     pending_root = rdir / ".git" / "fossils" / "pending"

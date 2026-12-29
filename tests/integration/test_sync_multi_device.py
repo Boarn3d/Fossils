@@ -315,7 +315,8 @@ def test_travel_device_work_only_delta_push_and_diverged_records_blocked(
 
     pending_backend = FakeOtsBackend(confirmed=False)
     rep_p = stamp(repo_b, Config.from_repo(repo_b), target=c2, ots_backend=pending_backend)
-    assert rep_p.created_request_id is not None
+    assert rep_p.status == "created"
+    assert rep_p.request_id is not None
 
     monkeypatch.chdir(dev_b)
     assert main(["epush"]) == 0
@@ -323,7 +324,7 @@ def test_travel_device_work_only_delta_push_and_diverged_records_blocked(
     assert "epush (delta) succeeded:" in out
     assert "pushed work only (remote proofs untouched)" in out
     assert "local pending request(s) NOT uploaded" in out
-    assert rep_p.created_request_id in out
+    assert rep_p.request_id in out
     assert repo_b.resolve_ref(REMOTE_WORK_REF) == c2
     assert repo_b.resolve_ref(REMOTE_RECORDS_REF) == repo_a.resolve_ref(RECORDS_REF)
 

@@ -118,6 +118,8 @@ def test_status_json_outside_repo_and_untruncated_full_ids(
     assert code == 0
     assert res["command"] == "status"
     assert res["data"]["in_repo"] is False
+    assert res["data"]["work_branch"] is None
+    assert res["data"]["proof_count"] == 0
     assert res["data"]["confirmed"] == []
 
     # Inside repo: create 7 confirmed snapshots (> terminal display limit of 5) + 1 pending.
@@ -137,13 +139,17 @@ def test_status_json_outside_repo_and_untruncated_full_ids(
     pending_oid = commit_file(tmp_git_repo, "notes.md", b"pending\n", "pending commit")
     code, stamp_res = _run_json(capsys, ["stamp", "--json"])
     assert code == 0
-    req_id = stamp_res["data"]["created_request_id"]
+    assert stamp_res["data"]["action"] == "stamp"
+    assert stamp_res["data"]["status"] == "created"
+    req_id = stamp_res["data"]["request_id"]
     assert req_id is not None
 
     code, res = _run_json(capsys, ["status", "--json"])
     assert code == 0
     data = res["data"]
     assert data["in_repo"] is True
+    assert data["work_branch"] == "main"
+    assert data["proof_count"] == 7
     assert len(data["confirmed"]) == 7
     assert {item["digest_hex"] for item in data["confirmed"]} == set(digests)
     assert all(len(item["digest_hex"]) == 64 for item in data["confirmed"])
@@ -176,17 +182,36 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
     backend = FakeOtsBackend(block_height=860000, confirmed=False)
     _patch_ots(monkeypatch, backend)
 
-    # 1. stamp creates pending; strict update returns exit 5 with BOTH `data` and `error`.
+    # 1. stamp creates pending; repeat stamp reports already_pending; strict update returns exit 5
+    #    with BOTH `data` and `error`.
     code, res = _run_json(capsys, ["stamp", "--json"])
     assert code == 0
-    req_id = res["data"]["created_request_id"]
-    target_digest = res["data"]["target_digest_hex"]
-    assert res["data"]["target_commit_oid"] == oid
+    assert set(res["data"]) == {
+        "action",
+        "status",
+        "request_id",
+        "digest_hex",
+        "commit_oid",
+        "pending_remaining",
+    }
+    assert res["data"]["action"] == "stamp"
+    assert res["data"]["status"] == "created"
+    req_id = res["data"]["request_id"]
+    target_digest = res["data"]["digest_hex"]
+    assert res["data"]["commit_oid"] == oid
+
+    code, dup_res = _run_json(capsys, ["stamp", "--json"])
+    assert code == 0
+    assert dup_res["data"]["action"] == "stamp"
+    assert dup_res["data"]["status"] == "already_pending"
+    assert dup_res["data"]["request_id"] == req_id
 
     code, res = _run_json(capsys, ["stamp", "--update", "--strict", "--json"])
     assert code == 5
     assert res["ok"] is False
     assert res["error"]["type"] == "pending"
+    assert set(res["data"]) == {"action", "admitted", "pending_remaining", "upgrade_errors"}
+    assert res["data"]["action"] == "update"
     assert res["data"]["pending_remaining"] == [
         {
             "request_id": req_id,
@@ -208,14 +233,22 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
     assert len(res["data"]["pending_remaining"]) == 1
     backend.calendar_offline = False
 
-    # 2. Confirm and admit via strict update.
+    # 2. Confirm and admit via strict update; repeat stamp reports already_stamped.
     backend.confirmed = True
     code, res = _run_json(capsys, ["stamp", "--update", "--strict", "--json"])
     assert code == 0
     assert "error" not in res
+    assert res["data"]["action"] == "update"
     assert len(res["data"]["admitted"]) == 1
     assert res["data"]["admitted"][0]["digest_hex"] == target_digest
     assert res["data"]["admitted"][0]["block_height"] == 860000
+
+    code, reuse_res = _run_json(capsys, ["stamp", "--json"])
+    assert code == 0
+    assert reuse_res["data"]["action"] == "stamp"
+    assert reuse_res["data"]["status"] == "already_stamped"
+    assert reuse_res["data"]["request_id"] is None
+    assert reuse_res["data"]["digest_hex"] == target_digest
 
     # 3. export + verify (selective non-ASCII path + require-signer failure).
     export_dir = tmp_path / "bundle"
@@ -261,6 +294,8 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
     assert len(res["data"]["entries"]) == 1
     assert res["data"]["entries"][0]["digest_hex"] == target_digest
     assert res["data"]["entries"][0]["commits"][0]["subject"] == "中文草稿 café"
+    assert res["data"]["entries"][0]["proofs"][0]["block_height"] == 860000
+    assert "bitcoin_block" not in res["data"]["entries"][0]["proofs"][0]
     assert "digest_merkle_v1" not in res["data"]["entries"][0]
 
     code, res = _run_json(capsys, ["search", "v1.0", "--csv", "-", "--json"])
@@ -326,7 +361,7 @@ def test_epush_and_epull_json_and_conflict_error(
     commit_file(dev_a, "draft.md", b"wip\n", "draft commit")
     code, stamp_res = _run_json(capsys, ["stamp", "--json"])
     assert code == 0
-    pending_id = stamp_res["data"]["created_request_id"]
+    pending_id = stamp_res["data"]["request_id"]
     assert pending_id is not None
 
     assert main(["epush"]) == 0

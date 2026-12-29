@@ -27,6 +27,7 @@ from fossils.render import (
     PublishOutcome,
     PushOutcome,
     StampOutcome,
+    UpdatePendingOutcome,
     render_error,
     render_result,
 )
@@ -88,62 +89,72 @@ def _cmd_config(args: argparse.Namespace) -> ConfigOutcome:
     return ConfigOutcome(action="show", path=cfg_path, exists=True, config=Config.from_repo(repo))
 
 
-def _cmd_stamp(args: argparse.Namespace) -> StampOutcome | ExitOutcome:
+def _cmd_stamp(args: argparse.Namespace) -> StampOutcome | UpdatePendingOutcome | ExitOutcome:
     if args.update and args.commit is not None:
         raise ConfigError("--update cannot be combined with a target commit")
     if args.strict and not args.update:
         raise ConfigError("--strict requires --update")
     repo = Repo.open()
     cfg = Config.from_repo(repo)
-    report = (
-        update_pending(repo, cfg)
-        if args.update
-        else stamp(repo, cfg, target=args.commit)
-    )
+    if args.update:
+        update_res = update_pending(repo, cfg)
+        pending_by_id = (
+            {entry.request_id: entry for entry in list_pending_entries(repo)}
+            if update_res.pending_remaining
+            else {}
+        )
+        commits = {}
+        if not args.json_output:
+            commit_oids = [item.commit_oid for item in update_res.admitted]
+            commit_oids.extend(
+                entry.commit_oid
+                for req_id in update_res.pending_remaining
+                if (entry := pending_by_id.get(req_id)) is not None
+                and entry.commit_oid is not None
+            )
+            commits = repo.commit_summaries(commit_oids) if commit_oids else {}
+        outcome = UpdatePendingOutcome(
+            result=update_res,
+            pending_by_id=pending_by_id,
+            commits=commits,
+        )
+        exit_code = update_res.strict_exit_code() if args.strict else 0
+        if exit_code != 0:
+            if update_res.upgrade_errors:
+                error_message = "; ".join(
+                    f"{e.request_id}: {e.message}" for e in update_res.upgrade_errors
+                )
+            else:
+                error_message = (
+                    f"{len(update_res.pending_remaining)} pending request(s) "
+                    "still waiting for Bitcoin confirmation"
+                )
+            return ExitOutcome(outcome=outcome, exit_code=exit_code, error_message=error_message)
+        return outcome
+
+    stamp_res = stamp(repo, cfg, target=args.commit)
     pending_by_id = (
         {entry.request_id: entry for entry in list_pending_entries(repo)}
-        if report.pending_remaining
+        if stamp_res.pending_remaining
         else {}
     )
-
     commits = {}
     signer_fp: str | None = None
     if not args.json_output:
-        if (
-            not args.update
-            and cfg.signing_key is not None
-            and (
-                report.created_request_id is not None
-                or report.reused_proof_hash is not None
-                or report.reused_pending_id is not None
-            )
-        ):
+        if cfg.signing_key is not None:
             signer_fp = public_key_fingerprint(derive_public_key(repo.resolve_path(cfg.signing_key)))
-        commit_oids = [item.commit_oid for item in report.admitted]
-        commit_oids.extend(
+        commit_oids = [
             entry.commit_oid
-            for req_id in report.pending_remaining
+            for req_id in stamp_res.pending_remaining
             if (entry := pending_by_id.get(req_id)) is not None and entry.commit_oid is not None
-        )
+        ]
         commits = repo.commit_summaries(commit_oids) if commit_oids else {}
-
-    outcome = StampOutcome(
-        report=report,
+    return StampOutcome(
+        result=stamp_res,
         pending_by_id=pending_by_id,
         commits=commits,
         signer_fp=signer_fp,
     )
-    exit_code = report.strict_update_exit_code() if args.strict else 0
-    if exit_code != 0:
-        if report.upgrade_errors:
-            error_message = "; ".join(f"{e.request_id}: {e.message}" for e in report.upgrade_errors)
-        else:
-            error_message = (
-                f"{len(report.pending_remaining)} pending request(s) "
-                "still waiting for Bitcoin confirmation"
-            )
-        return ExitOutcome(outcome=outcome, exit_code=exit_code, error_message=error_message)
-    return outcome
 
 
 def _cmd_epush(args: argparse.Namespace) -> PushOutcome:
