@@ -38,7 +38,7 @@ from fossils.records import (
     load_records_map,
 )
 from fossils.signing import derive_public_key, public_key_fingerprint
-from fossils.stamp import list_pending_ids, stamp
+from fossils.stamp import list_pending_ids, stamp, update_pending
 from fossils.status import collect_status, format_status
 from fossils.sync import (
     REMOTE_RECORDS_REF,
@@ -533,7 +533,7 @@ def test_12_null_and_invalid_utf8_pending_meta_isolated(
     (bad_utf8_dir / "meta.json").write_bytes(b"\xff\xfe\xfd")
 
     backend.confirmed = True
-    rep = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep = update_pending(repo, cfg, ots_backend=backend)
     assert len(rep.admitted) == 1
     err_ids = {err.request_id for err in rep.upgrade_errors}
     assert {"000-null", "001-bad-utf8"} <= err_ids
@@ -678,7 +678,7 @@ def test_15_16_17_outer_cache_incremental_verify_and_unified_pending(
     (repo_a.common_dir / "fossils" / "pending" / ".tmp-123").mkdir(parents=True)
     assert list_pending_ids(repo_a) == ()
     assert collect_status(dev_a).pending_items == ()
-    rep = stamp(repo_a, Config.from_repo(repo_a), update_only=True, ots_backend=backend)
+    rep = update_pending(repo_a, Config.from_repo(repo_a), ots_backend=backend)
     assert rep.pending_remaining == ()
     monkeypatch.chdir(dev_a)
     assert main(["epush"]) == 0

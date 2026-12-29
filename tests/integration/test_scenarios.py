@@ -30,7 +30,7 @@ from fossils.git import ConflictError, Repo
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF, load_records_map, read_proofs_subtree_batch
 from fossils.signing import derive_public_key, public_key_fingerprint
-from fossils.stamp import list_pending_ids, stamp
+from fossils.stamp import list_pending_ids, stamp, update_pending
 from fossils.status import collect_status, format_status
 from fossils.sync import REMOTE_WORK_REF, epull, epush
 
@@ -142,15 +142,15 @@ def test_scenario_07_08_travel_relay_pending_survives_remote_edits(
     assert (dev_a / "novel.md").read_bytes() == b"Chapter 1 + Chapter 2 on the train\n"
     assert len(list_pending_ids(repo_a)) == 1
 
-    # 5. OTS confirms V1 -> A runs `stamp` (admits V1 AND submits V2) -> confirms & admits V2.
+    # 5. OTS confirms V1 -> A runs `stamp` (submits V2 only) -> `stamp --update` admits V1 and V2.
     backend_a.confirmed = True
     st2 = stamp(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
-    assert len(st2.admitted) == 1
+    assert st2.admitted == ()
     assert st2.created_request_id is not None
 
     backend_a.block_height = 860002
-    st3 = stamp(repo_a, Config.from_repo(repo_a), update_only=True, ots_backend=backend_a)
-    assert len(st3.admitted) == 1
+    st3 = update_pending(repo_a, Config.from_repo(repo_a), ots_backend=backend_a)
+    assert len(st3.admitted) == 2
     assert list_pending_ids(repo_a) == ()
     assert len(_proof_id_set(dev_a)) == 2
 
@@ -645,7 +645,7 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
         elif action == "stamp_update":
             backend.confirmed = True
             backend.block_height += 1
-            stamp(repo, cfg, update_only=True, ots_backend=backend)
+            update_pending(repo, cfg, ots_backend=backend)
 
         elif action == "epush_delta":
             try:
@@ -701,7 +701,7 @@ def test_scenario_25_stateful_multi_device_walk_invariants(
     backend.confirmed = True
     for name in ("A", "B"):
         backend.block_height += 1
-        stamp(repos[name], Config.from_repo(repos[name]), update_only=True, ots_backend=backend)
+        update_pending(repos[name], Config.from_repo(repos[name]), ots_backend=backend)
 
     # Converge A -> relay -> B -> relay -> A.
     for name in ("A", "B", "A"):
@@ -795,7 +795,7 @@ def test_whitespace_paths_end_to_end_across_stamp_sync_publish_export_search(
 
     # 1. Stamp + admit (ssh-keygen + git on paths with spaces).
     stamp(repo_a, cfg_a, ots_backend=backend)
-    rep = stamp(repo_a, cfg_a, update_only=True, ots_backend=backend)
+    rep = update_pending(repo_a, cfg_a, ots_backend=backend)
     assert len(rep.admitted) == 1
     m_hex = rep.admitted[0].digest_hex
 

@@ -37,7 +37,7 @@ from fossils.signing import (
     sign_digest,
     trusted_fingerprint_set,
 )
-from fossils.stamp import stamp
+from fossils.stamp import stamp, update_pending
 
 
 def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
@@ -77,7 +77,7 @@ def test_full_lifecycle_stamp_amend_offline_export_and_two_stage_verify(
 
     # Step 3: Upgrade & strictly admit v1 via stamp --update.
     backend.confirmed = True
-    rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep2 = update_pending(repo, cfg, ots_backend=backend)
     assert len(rep2.admitted) == 1
     admitted = rep2.admitted[0]
     admitted_h, pid_later, admitted_height = (
@@ -257,7 +257,7 @@ def test_independent_verification_from_exported_verify_md(
     cfg = Config.from_repo(repo)
     backend = FakeOtsBackend(block_height=830000, confirmed=True)
     stamp(repo, cfg, ots_backend=backend)
-    stamp(repo, cfg, update_only=True, ots_backend=backend)
+    update_pending(repo, cfg, ots_backend=backend)
     assert repo.resolve_ref(RECORDS_REF) is not None
 
     export_dir = tmp_path / "standalone_delivery"
@@ -668,7 +668,7 @@ def test_selective_disclosure_repo_and_standalone_dir_and_verify_md(
     cfg = Config.from_repo(repo)
     backend = FakeOtsBackend(block_height=860000, confirmed=True)
     stamp(repo, cfg, ots_backend=backend)
-    stamp(repo, cfg, update_only=True, ots_backend=backend)
+    update_pending(repo, cfg, ots_backend=backend)
 
     # 1. Repo selective export: 1 file + 1 directory -> 2 of 6 files disclosed, zero others leaked.
     head_oid = repo.resolve_commit("HEAD")
@@ -892,7 +892,7 @@ def test_stamp_deduplicates_per_signer_allowing_key_rotation_and_cosigning(
     assert r_a_dup.reused_pending_id == r_a1.created_request_id
 
     backend.confirmed = True
-    r_a_admit = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
+    r_a_admit = update_pending(repo, Config.from_repo(repo), ots_backend=backend)
     assert len(r_a_admit.admitted) == 1
     m_hex = r_a_admit.admitted[0].digest_hex
     pid_a = r_a_admit.admitted[0].proof_id
@@ -914,7 +914,7 @@ def test_stamp_deduplicates_per_signer_allowing_key_rotation_and_cosigning(
     assert r_b_dup.reused_pending_id == r_b1.created_request_id
 
     backend.confirmed = True
-    r_b_admit = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
+    r_b_admit = update_pending(repo, Config.from_repo(repo), ots_backend=backend)
     assert len(r_b_admit.admitted) == 1
     pid_b = r_b_admit.admitted[0].proof_id
     assert pid_b != pid_a
@@ -945,7 +945,7 @@ def test_cli_verify_require_signer_enforces_expected_fingerprint(
     backend = FakeOtsBackend(block_height=896000, confirmed=True)
     cfg = Config.from_repo(repo)
     stamp(repo, cfg, ots_backend=backend)
-    stamp(repo, cfg, update_only=True, ots_backend=backend)
+    update_pending(repo, cfg, ots_backend=backend)
 
     exported = tmp_path / "exported"
     head_oid = repo.resolve_commit("HEAD")
@@ -1000,13 +1000,13 @@ def test_export_signer_selects_requested_proof_for_multi_signer_snapshot(
     backend = FakeOtsBackend(block_height=897000, confirmed=True)
     write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
     stamp(repo, Config.from_repo(repo), ots_backend=backend)
-    r_a = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
+    r_a = update_pending(repo, Config.from_repo(repo), ots_backend=backend)
     pid_a = r_a.admitted[0].proof_id
 
     backend.block_height = 897010
     write_config(tmp_git_repo, signing_key=key_b, trusted_fingerprints=[fp_a])
     stamp(repo, Config.from_repo(repo), ots_backend=backend)
-    r_b = stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=backend)
+    r_b = update_pending(repo, Config.from_repo(repo), ots_backend=backend)
     pid_b = r_b.admitted[0].proof_id
     assert pid_a != pid_b
 
@@ -1117,7 +1117,7 @@ def test_verify_and_standalone_verify_md_conformance_matrix(
 
     for rev in (c_empty, c_one, c_five):
         stamp(repo, cfg, target=rev, ots_backend=backend)
-    stamp(repo, cfg, update_only=True, ots_backend=backend)
+    update_pending(repo, cfg, ots_backend=backend)
 
     pos_bundles: list[tuple[str, Path, list[str] | None, str]] = [
         ("empty", tmp_path / "pos_empty", None, c_empty),
@@ -1371,7 +1371,7 @@ def test_mixed_lf_crlf_binary_without_gitattributes_under_autocrlf_sync_and_expo
     cfg_a = Config.from_repo(repo_a)
     backend = FakeOtsBackend(block_height=899000, confirmed=True)
     stamp(repo_a, cfg_a, ots_backend=backend)
-    rep1 = stamp(repo_a, cfg_a, update_only=True, ots_backend=backend)
+    rep1 = update_pending(repo_a, cfg_a, ots_backend=backend)
     m1_hex = rep1.admitted[0].digest_hex
     epush(repo_a, cfg_a)
 
@@ -1434,7 +1434,7 @@ def test_mixed_lf_crlf_binary_without_gitattributes_under_autocrlf_sync_and_expo
     c2 = _git(tmp_git_repo, "rev-parse", "HEAD")
     backend.block_height = 899001
     stamp(repo_a, cfg_a, ots_backend=backend)
-    rep2 = stamp(repo_a, cfg_a, update_only=True, ots_backend=backend)
+    rep2 = update_pending(repo_a, cfg_a, ots_backend=backend)
     m2_hex = rep2.admitted[0].digest_hex
     assert m2_hex != m1_hex
 
@@ -1492,7 +1492,7 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
 
     # 1. Tampered author.pub fails closed before upgrade and is not reused in pending_keys.
     (req1_dir / "author.pub").write_bytes(orig_pub.rstrip(b"\n") + b" tampered@host\n")
-    rep_pub = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep_pub = update_pending(repo, cfg, ots_backend=backend)
     assert upgrade_calls == []
     assert rep_pub.strict_update_exit_code() == VerificationError.exit_code
     assert rep_pub.upgrade_errors[0].request_id == req1
@@ -1506,7 +1506,7 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
 
     # 2. Untrusted signer fails closed before upgrade.
     untrusted_cfg = Config(signing_key=None, trusted_fingerprints=("SHA256:other-key",))
-    rep_untrusted = stamp(repo, untrusted_cfg, update_only=True, ots_backend=backend)
+    rep_untrusted = update_pending(repo, untrusted_cfg, ots_backend=backend)
     assert upgrade_calls == []
     assert rep_untrusted.strict_update_exit_code() == VerificationError.exit_code
     assert "untrusted" in rep_untrusted.upgrade_errors[0].message
@@ -1517,7 +1517,7 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
     (req1_dir / "meta.json").write_text(json.dumps(bad_req_meta), encoding="utf-8")
     _, audit_errs = audit_pending_items(repo)
     assert dict(audit_errs)[req1].startswith("meta.json request_id")
-    rep_req_id = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep_req_id = update_pending(repo, cfg, ots_backend=backend)
     assert upgrade_calls == []
     assert rep_req_id.strict_update_exit_code() == VerificationError.exit_code
 
@@ -1530,7 +1530,7 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
     assert req2 is not None
     backend.confirmed = True
     upgrade_calls.clear()
-    rep_mixed = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep_mixed = update_pending(repo, cfg, ots_backend=backend)
     assert len(upgrade_calls) == 1
     assert len(rep_mixed.admitted) == 1
     assert rep_mixed.admitted[0].block_height == 880000
@@ -1561,7 +1561,7 @@ def test_export_preserves_restrictive_dir_mode_and_defaults_private(
     cfg = Config.from_repo(repo)
     backend = FakeOtsBackend(block_height=885000, confirmed=True)
     stamp(repo, cfg, ots_backend=backend)
-    stamp(repo, cfg, update_only=True, ots_backend=backend)
+    update_pending(repo, cfg, ots_backend=backend)
 
     dest_new = tmp_path / "export_new"
     dest_full_0700 = tmp_path / "export_full_0700"
@@ -1625,7 +1625,7 @@ def test_non_ascii_nfc_paths_stamp_export_and_verify_round_trip(
     cfg = Config.from_repo(repo)
     backend = FakeOtsBackend(block_height=886000, confirmed=True)
     stamp(repo, cfg, ots_backend=backend)
-    stamp(repo, cfg, update_only=True, ots_backend=backend)
+    update_pending(repo, cfg, ots_backend=backend)
 
     dest_full = tmp_path / "full_nfc"
     dest_sel = tmp_path / "sel_nfc"

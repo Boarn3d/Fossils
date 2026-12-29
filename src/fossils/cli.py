@@ -32,7 +32,7 @@ from fossils.render import (
 )
 from fossils.search import search_repo, write_search_csv
 from fossils.signing import derive_public_key, public_key_fingerprint
-from fossils.stamp import list_pending_entries, list_pending_ids, stamp
+from fossils.stamp import list_pending_entries, list_pending_ids, stamp, update_pending
 from fossils.status import collect_status
 from fossils.sync import epull, epush
 
@@ -95,7 +95,11 @@ def _cmd_stamp(args: argparse.Namespace) -> StampOutcome | ExitOutcome:
         raise ConfigError("--strict requires --update")
     repo = Repo.open()
     cfg = Config.from_repo(repo)
-    report = stamp(repo, cfg, target=args.commit, update_only=args.update)
+    report = (
+        update_pending(repo, cfg)
+        if args.update
+        else stamp(repo, cfg, target=args.commit)
+    )
     pending_by_id = (
         {entry.request_id: entry for entry in list_pending_entries(repo)}
         if report.pending_remaining
@@ -354,13 +358,13 @@ def _build_parser() -> argparse.ArgumentParser:
     stamp_p = add_cmd(
         "stamp",
         _cmd_stamp,
-        "Advance pending OTS requests and optionally create a new timestamp request.",
+        "Create a new timestamp request, or upgrade pending OTS requests with --update.",
     )
     stamp_p.add_argument("commit", nargs="?", default=None, help="Git commit to stamp (default HEAD)")
     stamp_p.add_argument(
         "--update",
         action="store_true",
-        help="Only upgrade and admit existing pending requests without creating a new one.",
+        help="Upgrade and admit existing pending requests without creating a new one.",
     )
     stamp_p.add_argument(
         "--strict",

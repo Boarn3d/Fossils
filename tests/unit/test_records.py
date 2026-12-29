@@ -57,7 +57,7 @@ from fossils.signing import (
     public_key_fingerprint,
     sign_digest,
 )
-from fossils.stamp import PENDING_REF_PREFIX, stamp
+from fossils.stamp import PENDING_REF_PREFIX, stamp, update_pending
 
 
 def _make_materials(
@@ -464,7 +464,7 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
 
     # 4. Calendar offline during --update preserves original pending files untouched.
     backend.calendar_offline = True
-    rep_off = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep_off = update_pending(repo, cfg, ots_backend=backend)
     assert rep_off.admitted == ()
     assert rep_off.pending_remaining == (rep1.created_request_id,)
     assert len(rep_off.upgrade_errors) == 1
@@ -479,7 +479,7 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     assert amended_head != c1
 
     backend.confirmed = True
-    rep_done = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep_done = update_pending(repo, cfg, ots_backend=backend)
     assert len(rep_done.admitted) == 1
     assert rep_done.admitted[0].digest_hex == expected_h
     assert rep_done.admitted[0].block_height == 801000
@@ -494,6 +494,59 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     rep_reuse = stamp(repo, cfg, ots_backend=backend)
     assert rep_reuse.reused_proof_hash == expected_h
     assert rep_reuse.created_request_id is None
+
+
+def test_stamp_does_not_upgrade_existing_pending_and_dedups_offline(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """`stamp()` submits only the target commit and never contacts calendars for older pending items."""
+    from fossils.progress import progress_scope
+
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    c1 = commit_files(tmp_git_repo, {"a.md": b"v1\n"})
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+
+    class _NoUpgradeBackend(FakeOtsBackend):
+        def __init__(self) -> None:
+            super().__init__(block_height=801500, confirmed=True)
+            self.stamp_calls = 0
+
+        def stamp(self, signed_bytes: bytes) -> bytes:
+            self.stamp_calls += 1
+            return super().stamp(signed_bytes)
+
+        def upgrade(self, ots_bytes: bytes) -> bytes:
+            raise AssertionError("stamp() must not call backend.upgrade() on existing pending")
+
+    backend = _NoUpgradeBackend()
+    rep1 = stamp(repo, cfg, target=c1, ots_backend=backend)
+    assert rep1.created_request_id is not None
+    assert backend.stamp_calls == 1
+
+    # Corrupt unrelated pending entry must not block stamping a new commit.
+    bad_dir = repo.common_dir / "fossils" / "pending" / "000-corrupt"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "meta.json").write_text("{broken", encoding="utf-8")
+
+    # Stamping c2 must not touch c1 via upgrade(), even though backend.confirmed is True.
+    c2 = commit_files(tmp_git_repo, {"a.md": b"v2\n"})
+    progress_seen: list[str] = []
+    with progress_scope(progress_seen.append):
+        rep2 = stamp(repo, cfg, target=c2, ots_backend=backend)
+    assert rep2.admitted == ()
+    assert rep2.created_request_id is not None
+    assert set(rep2.pending_remaining) == {"000-corrupt", rep1.created_request_id, rep2.created_request_id}
+    assert backend.stamp_calls == 2
+    assert progress_seen == ["submitting timestamp...", ""]
+
+    # Re-stamping c1 reuses its local pending receipt completely offline (no stamp/upgrade calls).
+    rep_dup = stamp(repo, cfg, target=c1, ots_backend=backend)
+    assert rep_dup.reused_pending_id == rep1.created_request_id
+    assert rep_dup.created_request_id is None
+    assert rep_dup.admitted == ()
+    assert backend.stamp_calls == 2
 
 
 def test_concurrent_pending_cleanup_after_admission_does_not_crash(
@@ -527,7 +580,7 @@ def test_concurrent_pending_cleanup_after_admission_does_not_crash(
 
     monkeypatch.setattr(stamp_mod, "commit_admitted_proof", _racy_commit)
     backend.confirmed = True
-    rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep2 = update_pending(repo, cfg, ots_backend=backend)
     assert len(rep2.admitted) == 1
     assert rep2.pending_remaining == ()
 
@@ -609,7 +662,7 @@ def test_stamp_calls_verify_strict_once_and_isolates_corrupt_pending(
 
     backend.confirmed = True
     backend.verify_strict_calls = 0
-    rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep2 = update_pending(repo, cfg, ots_backend=backend)
 
     # Healthy pending must be admitted with exactly ONE verify_strict call (no duplicate call).
     assert backend.verify_strict_calls == 1
@@ -702,12 +755,12 @@ def test_stamp_propagates_conflict_error_and_read_proof_batches_and_recursion_er
     )
     backend.confirmed = True
     with pytest.raises(git_mod.ConflictError) as exc_conflict:
-        stamp(repo, cfg, update_only=True, ots_backend=backend)
+        update_pending(repo, cfg, ots_backend=backend)
     assert exc_conflict.value.exit_code == 4
 
     # #6: select_earliest_proof reads and verifies the admitted proof from proofs/merkle-v1/<M>/.
     monkeypatch.undo()
-    rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep2 = update_pending(repo, cfg, ots_backend=backend)
     assert len(rep2.admitted) == 1
     records_oid = repo.resolve_ref(RECORDS_REF)
     assert records_oid is not None
@@ -817,7 +870,7 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
         expected_substrings["002-fifo"] = "regular file"
 
     backend.confirmed = True
-    rep2 = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep2 = update_pending(repo, cfg, ots_backend=backend)
     assert len(rep2.admitted) == 1
     assert rep2.pending_remaining == tuple(expected_remaining)
     errors = {err.request_id: err.message for err in rep2.upgrade_errors}

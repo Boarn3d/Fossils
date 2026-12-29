@@ -187,15 +187,6 @@ class PendingReceipt:
         )
 
 
-@dataclass(frozen=True)
-class _PendingAdvanceOutcome:
-    """Result of attempting to advance one local pending entry."""
-
-    admitted: AdmittedProof | None = None
-    receipt: PendingReceipt | None = None
-    error: UpgradeError | None = None
-
-
 def _pending_root(repo: Repo) -> Path:
     return repo.common_dir / "fossils" / "pending"
 
@@ -343,8 +334,8 @@ def _advance_pending_item(
     pending_refs: Mapping[str, str],
     trusted_fps: frozenset[str],
     backend: OtsBackend,
-) -> _PendingAdvanceOutcome:
-    """Try advancing one local pending entry."""
+) -> AdmittedProof | UpgradeError | None:
+    """Try advancing one local pending entry; return admitted proof, error, or None if still pending."""
     request_id = req_dir.name
     try:
         receipt = PendingReceipt.load(
@@ -355,7 +346,7 @@ def _advance_pending_item(
         )
     except (FossilsError, OSError) as exc:
         code = exc.exit_code if isinstance(exc, FossilsError) else FossilsError.exit_code
-        return _PendingAdvanceOutcome(error=UpgradeError(request_id, str(exc), code))
+        return UpgradeError(request_id, str(exc), code)
 
     try:
         upgraded_ots = backend.upgrade(receipt.materials.signed_ots)
@@ -385,28 +376,70 @@ def _advance_pending_item(
             proof_id=proof_id,
         )
     except PendingOtsError:
-        return _PendingAdvanceOutcome(receipt=receipt)
+        return None
     except ConflictError:
         raise
     except (FossilsError, OSError) as exc:
         code = exc.exit_code if isinstance(exc, FossilsError) else FossilsError.exit_code
-        return _PendingAdvanceOutcome(
-            receipt=receipt,
-            error=UpgradeError(request_id, str(exc), code),
-        )
+        return UpgradeError(request_id, str(exc), code)
 
     with contextlib.suppress(FossilsError):
         repo.update_refs_atomic([(receipt.pending_ref, None, "")])
     rmtree_force(req_dir, ignore_errors=True)
-    return _PendingAdvanceOutcome(
-        admitted=AdmittedProof(
-            digest_hex=m_hex,
-            proof_id=proof_id,
-            block_height=block_height,
-            commit_oid=receipt.commit_oid,
-        ),
-        receipt=receipt,
+    return AdmittedProof(
+        digest_hex=m_hex,
+        proof_id=proof_id,
+        block_height=block_height,
+        commit_oid=receipt.commit_oid,
     )
+
+
+def update_pending(
+    repo: WorkRepo,
+    config: Config,
+    *,
+    ots_backend: OtsBackend | None = None,
+) -> StampReport:
+    """Upgrade and admit existing local pending timestamp requests."""
+    with repo.lock("stamp.lock"):
+        pending_paths = _iter_pending_paths(repo)
+        if not pending_paths:
+            return StampReport()
+
+        backend: OtsBackend = (
+            ots_backend if ots_backend is not None else build_ots_backend(config)
+        )
+        trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
+        pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
+        admitted: list[AdmittedProof] = []
+        pending_remaining: list[str] = []
+        upgrade_errors: list[UpgradeError] = []
+        total = len(pending_paths)
+
+        try:
+            for idx, req_dir in enumerate(pending_paths, 1):
+                report_progress(f"updating pending {idx}/{total}...")
+                outcome = _advance_pending_item(
+                    repo,
+                    req_dir,
+                    pending_refs=pending_refs,
+                    trusted_fps=trusted_fps,
+                    backend=backend,
+                )
+                if isinstance(outcome, AdmittedProof):
+                    admitted.append(outcome)
+                    continue
+                pending_remaining.append(req_dir.name)
+                if isinstance(outcome, UpgradeError):
+                    upgrade_errors.append(outcome)
+        finally:
+            report_progress("")
+
+        return StampReport(
+            admitted=tuple(admitted),
+            pending_remaining=tuple(pending_remaining),
+            upgrade_errors=tuple(upgrade_errors),
+        )
 
 
 def stamp(
@@ -414,52 +447,11 @@ def stamp(
     config: Config,
     *,
     target: str | None = None,
-    update_only: bool = False,
     ots_backend: OtsBackend | None = None,
 ) -> StampReport:
-    """Advance existing pending requests and optionally create a new timestamp request."""
+    """Create a new timestamp request for `target` (default `HEAD`) without upgrading old pending items."""
     with repo.lock("stamp.lock"):
-        backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
-
-        admitted: list[AdmittedProof] = []
-        pending_remaining: list[str] = []
-        upgrade_errors: list[UpgradeError] = []
-        pending_keys: dict[tuple[str, str], str] = {}
-
         pending_paths = _iter_pending_paths(repo)
-        if pending_paths:
-            trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
-            pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
-            total = len(pending_paths)
-            try:
-                for idx, req_dir in enumerate(pending_paths, 1):
-                    report_progress(f"updating pending {idx}/{total}...")
-                    outcome = _advance_pending_item(
-                        repo,
-                        req_dir,
-                        pending_refs=pending_refs,
-                        trusted_fps=trusted_fps,
-                        backend=backend,
-                    )
-                    if outcome.admitted is not None:
-                        admitted.append(outcome.admitted)
-                        continue
-                    pending_remaining.append(req_dir.name)
-                    if outcome.receipt is not None:
-                        pending_keys[
-                            (outcome.receipt.digest_hex, outcome.receipt.signer_fingerprint)
-                        ] = outcome.receipt.request_id
-                    if outcome.error is not None:
-                        upgrade_errors.append(outcome.error)
-            finally:
-                report_progress("")
-
-        if update_only:
-            return StampReport(
-                admitted=tuple(admitted),
-                pending_remaining=tuple(pending_remaining),
-                upgrade_errors=tuple(upgrade_errors),
-            )
 
         rev = target if target is not None else "HEAD"
         commit_oid = repo.resolve_commit(rev)
@@ -478,6 +470,8 @@ def stamp(
         author_pub = derive_public_key(signing_key_path)
         current_fp = public_key_fingerprint(author_pub)
 
+        existing_pending = [req_dir.name for req_dir in pending_paths]
+
         records_oid = repo.resolve_ref(RECORDS_REF)
         if (
             records_oid is not None
@@ -486,23 +480,34 @@ def stamp(
             and current_fp in collect_tree_fingerprints(repo, m_proofs_oid)
         ):
             return StampReport(
-                admitted=tuple(admitted),
-                pending_remaining=tuple(pending_remaining),
-                upgrade_errors=tuple(upgrade_errors),
+                pending_remaining=tuple(existing_pending),
                 reused_proof_hash=m_hex,
                 target_digest_hex=m_hex,
                 target_commit_oid=commit_oid,
             )
 
-        if (m_hex, current_fp) in pending_keys:
-            return StampReport(
-                admitted=tuple(admitted),
-                pending_remaining=tuple(pending_remaining),
-                upgrade_errors=tuple(upgrade_errors),
-                reused_pending_id=pending_keys[(m_hex, current_fp)],
-                target_digest_hex=m_hex,
-                target_commit_oid=commit_oid,
-            )
+        # Offline dedup: reuse a valid local pending receipt for the same digest and signer
+        # without contacting remote OTS calendars for unrelated pending items.
+        if pending_paths:
+            pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
+            for req_dir in pending_paths:
+                try:
+                    meta = _read_pending_meta(req_dir)
+                    meta_hex = meta.get("digest_hex")
+                    if meta_hex is not None and meta_hex != m_hex:
+                        continue
+                    receipt = PendingReceipt.load(repo, req_dir, pending_refs=pending_refs)
+                except (FossilsError, OSError):
+                    continue
+                if receipt.digest_hex == m_hex and receipt.signer_fingerprint == current_fp:
+                    return StampReport(
+                        pending_remaining=tuple(existing_pending),
+                        reused_pending_id=receipt.request_id,
+                        target_digest_hex=m_hex,
+                        target_commit_oid=commit_oid,
+                    )
+
+        backend = ots_backend if ots_backend is not None else build_ots_backend(config)
 
         request_id = f"{m_hex[:16]}-{secrets.token_hex(6)}"
         pending_ref = f"{PENDING_REF_PREFIX}{request_id}"
@@ -512,7 +517,11 @@ def stamp(
         try:
             work_sig = sign_digest(digest_bytes, signing_key_path)
             verify_signature(digest_bytes, author_pub, work_sig)
-            signed_ots = backend.stamp(digest_bytes + work_sig)
+            try:
+                report_progress("submitting timestamp...")
+                signed_ots = backend.stamp(digest_bytes + work_sig)
+            finally:
+                report_progress("")
 
             pending_root = _checked_pending_root(repo)
             if pending_root is None:
@@ -538,11 +547,8 @@ def stamp(
                 repo.update_refs_atomic([(pending_ref, None, "")])
             raise
 
-        pending_remaining.append(request_id)
         return StampReport(
-            admitted=tuple(admitted),
-            pending_remaining=tuple(pending_remaining),
-            upgrade_errors=tuple(upgrade_errors),
+            pending_remaining=tuple([*existing_pending, request_id]),
             created_request_id=request_id,
             target_digest_hex=m_hex,
             target_commit_oid=commit_oid,

@@ -31,7 +31,7 @@ from fossils.records import (
     read_proofs_subtree_batch,
 )
 from fossils.signing import derive_public_key, normalize_public_key, public_key_fingerprint
-from fossils.stamp import stamp
+from fossils.stamp import stamp, update_pending
 from fossils.sync import epull, epush
 
 
@@ -52,7 +52,7 @@ def test_timestamp_and_standalone_export_without_age_or_remote(
 
     backend = FakeOtsBackend(block_height=890000, confirmed=True)
     stamp(repo, cfg, ots_backend=backend)
-    rep = stamp(repo, cfg, update_only=True, ots_backend=backend)
+    rep = update_pending(repo, cfg, ots_backend=backend)
     assert len(rep.admitted) == 1
 
     out_dir = tmp_path / "offline_delivery"
@@ -101,7 +101,7 @@ def test_changing_recipient_chunk_size_and_backend_preserves_exact_proof_bytes(
     repo_a = Repo.open(dev_a)
     ots = FakeOtsBackend(block_height=891000, confirmed=True)
     stamp(repo_a, Config.from_repo(repo_a), ots_backend=ots)
-    stamp(repo_a, Config.from_repo(repo_a), update_only=True, ots_backend=ots)
+    update_pending(repo_a, Config.from_repo(repo_a), ots_backend=ots)
 
     # Push to host1 with rec1 and 1 MiB chunks.
     epush(repo_a, Config.from_repo(repo_a), chunk_size_bytes=1024 * 1024)
@@ -229,7 +229,7 @@ def test_single_byte_tamper_matrix_all_six_vectors_fail(
     cfg = Config.from_repo(repo)
     ots = FakeOtsBackend(block_height=893000, confirmed=True)
     stamp(repo, cfg, ots_backend=ots)
-    stamp(repo, cfg, update_only=True, ots_backend=ots)
+    update_pending(repo, cfg, ots_backend=ots)
 
     export_dir = tmp_path / "exported"
     head_oid = repo.resolve_commit("HEAD")

@@ -23,7 +23,7 @@ from fossils.records import RECORDS_REF
 from fossils.search import search_repo
 from fossils.signing import derive_public_key, public_key_fingerprint
 import fossils.stamp as stamp_mod
-from fossils.stamp import stamp
+from fossils.stamp import stamp, update_pending
 from fossils.status import collect_status
 import fossils.sync as sync_mod
 from fossils.sync import epull, epush
@@ -104,7 +104,7 @@ def test_t01_t02_t03_pending_enospc_crash_idempotency_and_cas_conflict(
         raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(stamp_mod, "commit_admitted_proof", _raise_enospc)
-    rep_err = stamp(repo, cfg, update_only=True, ots_backend=ots)
+    rep_err = update_pending(repo, cfg, ots_backend=ots)
     assert len(rep_err.admitted) == 0 and len(rep_err.upgrade_errors) == 1
     assert ots_path.read_bytes() == orig_ots
 
@@ -114,7 +114,7 @@ def test_t01_t02_t03_pending_enospc_crash_idempotency_and_cas_conflict(
 
     monkeypatch.setattr(stamp_mod, "commit_admitted_proof", _raise_cas_conflict)
     with pytest.raises(ConflictError, match="CAS conflict"):
-        stamp(repo, cfg, update_only=True, ots_backend=ots)
+        update_pending(repo, cfg, ots_backend=ots)
     assert pdir1.is_dir() and ots_path.read_bytes() == orig_ots
     monkeypatch.undo()
 
@@ -125,7 +125,7 @@ def test_t01_t02_t03_pending_enospc_crash_idempotency_and_cas_conflict(
     pref1_oid = repo.resolve_commit(pref1)
     assert pref1_oid is not None
 
-    upd1 = stamp(repo, cfg, update_only=True, ots_backend=ots)
+    upd1 = update_pending(repo, cfg, ots_backend=ots)
     assert len(upd1.admitted) == 1
     rec_after_1 = repo.resolve_ref(RECORDS_REF)
     assert not pdir1.exists()
@@ -133,7 +133,7 @@ def test_t01_t02_t03_pending_enospc_crash_idempotency_and_cas_conflict(
     # Restore pending entry + ref to simulate crash right before post-commit cleanup
     shutil.copytree(backup_dir, pdir1)
     repo.update_refs_atomic([(pref1, pref1_oid, None)])
-    upd2 = stamp(repo, cfg, update_only=True, ots_backend=ots)
+    upd2 = update_pending(repo, cfg, ots_backend=ots)
     assert len(upd2.admitted) == 1
     assert not pdir1.exists()
     assert repo.resolve_ref(pref1) is None
@@ -228,7 +228,7 @@ def test_t08_t09_export_stage_in_dest_parent_exdev_and_readonly_target(
     cfg = Config.from_repo(repo)
     ots = FakeOtsBackend(confirmed=True)
     stamp(repo, cfg, ots_backend=ots)
-    stamp(repo, cfg, update_only=True, ots_backend=ots)
+    update_pending(repo, cfg, ots_backend=ots)
 
     # T08: Staging dir is created in `dest.parent` (same filesystem) and cleaned up if replace raises EXDEV
     dest_parent = tmp_path / "other_mount"
@@ -294,7 +294,7 @@ def test_t11_pending_symlink_and_corrupt_entries_isolated(tmp_path: Path) -> Non
         assert by_id[bad_id] is True
 
     ots.confirmed = True
-    upd = stamp(repo, cfg, update_only=True, ots_backend=ots)
+    upd = update_pending(repo, cfg, ots_backend=ots)
     assert len(upd.admitted) == 1
     assert {e.request_id for e in upd.upgrade_errors} == expected_errors
     with pytest.raises(VerificationError, match="corrupted local pending"):
@@ -330,7 +330,7 @@ def test_t12_readonly_repository_allows_reads_and_fails_writes_cleanly(tmp_path:
     cfg = Config.from_repo(repo)
     ots = FakeOtsBackend(confirmed=True)
     stamp(repo, cfg, ots_backend=ots)
-    stamp(repo, cfg, update_only=True, ots_backend=ots)
+    update_pending(repo, cfg, ots_backend=ots)
     epush(repo, cfg, full=True)
 
     _set_tree_writable(rdir, writable=False)

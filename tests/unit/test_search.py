@@ -21,7 +21,7 @@ from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF
 from fossils.search import format_search_report, search_repo, write_search_csv
 from fossils.signing import derive_public_key, public_key_fingerprint
-from fossils.stamp import stamp
+from fossils.stamp import stamp, update_pending
 
 
 def test_search_bidirectional_local_confirmed_pending_and_csv(
@@ -46,7 +46,7 @@ def test_search_bidirectional_local_confirmed_pending_and_csv(
     # Confirm c1, leave c2 pending, leave c3 unstamped.
     backend = FakeOtsBackend(block_height=910001, confirmed=True)
     stamp(repo, cfg, target=c1, ots_backend=backend)
-    stamp(repo, cfg, update_only=True, ots_backend=backend)
+    update_pending(repo, cfg, ots_backend=backend)
     stamp(repo, cfg, target=c2, ots_backend=FakeOtsBackend(confirmed=False))
 
     # 1. Lookup by exact Git tag -> finds commit + confirmed proof (with block height & disclaimer).
@@ -172,7 +172,7 @@ def test_search_external_proofs_batch_plain_repo_and_csv(
     for target, height in ((c1, 920001), (c2, 920002), (c_orphan, 920003)):
         backend.block_height = height
         stamp(repo, cfg, target=target, ots_backend=backend)
-        stamp(repo, cfg, update_only=True, ots_backend=backend)
+        update_pending(repo, cfg, ots_backend=backend)
 
     # Publish all 3 proofs to a bare public repo, then check out the public proofs branch.
     pub_bare = tmp_path / "public.git"
@@ -268,7 +268,7 @@ def test_search_rejects_symlinked_intermediate_proofs_dir_and_malformed_digests(
 
     backend = FakeOtsBackend(block_height=930001, confirmed=True)
     stamp(repo, cfg, target=c1, ots_backend=backend)
-    stamp(repo, cfg, update_only=True, ots_backend=backend)
+    update_pending(repo, cfg, ots_backend=backend)
 
     # 1. Symlinked intermediate `proofs/` directory is rejected; real `proofs/merkle-v1/` works.
     ext_bytes = b"\xab" * 32
@@ -354,7 +354,7 @@ def test_search_single_digest_ignores_unrelated_corrupt_record_and_worktree_pend
 
     backend = FakeOtsBackend(block_height=940001, confirmed=True)
     stamp(repo, cfg, target=c1, ots_backend=backend)
-    stamp(repo, cfg, update_only=True, ots_backend=backend)
+    update_pending(repo, cfg, ots_backend=backend)
     pending_rep = stamp(repo, cfg, target=c2, ots_backend=FakeOtsBackend(confirmed=False))
     assert pending_rep.created_request_id is not None
 

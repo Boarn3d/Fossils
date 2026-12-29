@@ -58,7 +58,7 @@ from fossils.records import (  # noqa: E402
 )
 from fossils.search import search_repo  # noqa: E402
 from fossils.signing import derive_public_key, public_key_fingerprint, sign_digest  # noqa: E402
-from fossils.stamp import stamp  # noqa: E402
+from fossils.stamp import stamp, update_pending  # noqa: E402
 from fossils.status import collect_status  # noqa: E402
 from fossils.sync import epull, epush  # noqa: E402
 
@@ -354,7 +354,7 @@ def run_s01_s02(work_root: Path, *, include_s02: bool = True) -> list[BenchResul
 
     ts0 = time.perf_counter()
     stamp(repo, cfg, ots_backend=ots)
-    upd = stamp(repo, cfg, update_only=True, ots_backend=ots)
+    upd = update_pending(repo, cfg, ots_backend=ots)
     assert len(upd.admitted) == 1
     stamp_s = time.perf_counter() - ts0
 
@@ -911,7 +911,7 @@ def run_s06(work_root: Path, *, size_mib: int = 256) -> BenchResult:
     cfg_a = Config.from_repo(repo_a)
     ots = FastFakeOtsBackend(block_height=800000, confirmed=True)
     stamp(repo_a, cfg_a, ots_backend=ots)
-    stamp(repo_a, cfg_a, update_only=True, ots_backend=ots)
+    update_pending(repo_a, cfg_a, ots_backend=ots)
 
     phases: dict[str, dict[str, float]] = {}
 
@@ -1088,7 +1088,7 @@ def run_s08(work_root: Path) -> BenchResult:
     cfg = Config.from_repo(repo)
     ots = FastFakeOtsBackend(block_height=800000, confirmed=True)
     stamp(repo, cfg, ots_backend=ots)
-    stamp(repo, cfg, update_only=True, ots_backend=ots)
+    update_pending(repo, cfg, ots_backend=ots)
 
     exp_dir = base / "exported"
     exp = export_proof(repo, cfg, dest=exp_dir, version=c1, ots_backend=ots)
@@ -1191,7 +1191,7 @@ def run_s09(work_root: Path) -> BenchResult:
     unreadable_in_status = sum(1 for p in st.pending_items if p.unreadable)
 
     tu = time.perf_counter()
-    upd = stamp(repo, cfg, update_only=True, ots_backend=ots)
+    upd = update_pending(repo, cfg, ots_backend=ots)
     update_s = time.perf_counter() - tu
 
     ok = len(upd.admitted) == 450 and len(upd.upgrade_errors) == 50
@@ -1310,7 +1310,7 @@ def run_s11(work_root: Path) -> BenchResult:
     cfg = Config.from_repo(repo)
     ots = FastFakeOtsBackend(block_height=800000, confirmed=True)
     stamp(repo, cfg, ots_backend=ots)
-    stamp(repo, cfg, update_only=True, ots_backend=ots)
+    update_pending(repo, cfg, ots_backend=ots)
     epush(repo, cfg, full=True)
 
     code = f"""
@@ -1521,7 +1521,7 @@ sys.exit(1)
         cfg = Config.from_repo(repo)
         ots = FastFakeOtsBackend(block_height=800000, confirmed=True)
         stamp(repo, cfg, ots_backend=ots)
-        stamp(repo, cfg, update_only=True, ots_backend=ots)
+        update_pending(repo, cfg, ots_backend=ots)
         c_exp = git(repo_d, "rev-parse", "HEAD").decode().strip()
         return {"cwd": repo_d, "out_root": d / "exports", "ver": c_exp, "ots": ots}
 

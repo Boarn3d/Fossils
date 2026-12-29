@@ -26,7 +26,7 @@ from fossils.ots import BlockHeader, parse_ots_proof, serialize_ots_proof
 from fossils.ots.wire import OTS_V1_SHA256_PREFIX, Timestamp, UnknownAttestation
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF, read_proofs_subtree_batch
-from fossils.stamp import stamp
+from fossils.stamp import stamp, update_pending
 from fossils.sync import epull, epush
 
 
@@ -539,7 +539,7 @@ def test_progress_reports_all_four_verification_loops(
     backend.confirmed = True
     seen: list[str] = []
     with progress_scope(seen.append):
-        stamp(repo, cfg, update_only=True, ots_backend=backend)
+        update_pending(repo, cfg, ots_backend=backend)
     assert seen == ["updating pending 1/2...", "updating pending 2/2...", ""]
 
     # 2. publish --all (2 new proofs -> reports 1/2, 2/2; repeat with 0 new -> emits nothing)

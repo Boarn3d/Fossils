@@ -625,7 +625,7 @@ def test_pending_boundary_rejects_bad_root_symlinks_stray_files_and_oversized_me
         audit_pending_items,
         list_pending_entries,
         list_pending_ids,
-        stamp,
+        update_pending,
     )
 
     repo = Repo.open(tmp_git_repo)
@@ -700,7 +700,7 @@ def test_pending_boundary_rejects_bad_root_symlinks_stray_files_and_oversized_me
     with pytest.raises(VerificationError, match="not a directory"):
         audit_pending_items(repo)
     with pytest.raises(VerificationError, match="not a directory"):
-        stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=FakeOtsBackend())
+        update_pending(repo, Config.from_repo(repo), ots_backend=FakeOtsBackend())
 
     # 3. Symlink as `.git/fossils/pending` root fails closed on audit/stamp, safe on status.
     pending_root.unlink()
@@ -716,4 +716,4 @@ def test_pending_boundary_rejects_bad_root_symlinks_stray_files_and_oversized_me
     with pytest.raises(VerificationError, match="symlink"):
         audit_pending_items(repo)
     with pytest.raises(VerificationError, match="symlink"):
-        stamp(repo, Config.from_repo(repo), update_only=True, ots_backend=FakeOtsBackend())
+        update_pending(repo, Config.from_repo(repo), ots_backend=FakeOtsBackend())

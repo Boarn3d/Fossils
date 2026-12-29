@@ -27,7 +27,7 @@ from fossils.merkle import merkle_from_tree
 from fossils.publish import publish_proofs
 from fossils.search import search_repo
 from fossils.signing import derive_public_key, public_key_fingerprint
-from fossils.stamp import stamp
+from fossils.stamp import stamp, update_pending
 from fossils.status import collect_status
 from fossils.sync import epull, epush
 
@@ -103,7 +103,7 @@ def test_g01_g02_g03_g04_g05_extreme_git_topologies(
     cfg_wt = Config.from_repo(r_wt)
     assert collect_status(wt).in_repo
     stamp(r_wt, cfg_wt, ots_backend=ots)
-    assert len(stamp(r_wt, cfg_wt, update_only=True, ots_backend=ots).admitted) == 1
+    assert len(update_pending(r_wt, cfg_wt, ots_backend=ots).admitted) == 1
     # Running epull from linked worktree while `main` is checked out in main_r skips cleanly
     dev2 = init_repo(tmp_path / "g01_dev2")
     write_config(
@@ -155,7 +155,7 @@ def test_g01_g02_g03_g04_g05_extreme_git_topologies(
     repo_det = WorkRepo.open(r_det)
     cfg_det = Config.from_repo(repo_det)
     stamp(repo_det, cfg_det, ots_backend=ots)
-    upd_det = stamp(repo_det, cfg_det, update_only=True, ots_backend=ots)
+    upd_det = update_pending(repo_det, cfg_det, ots_backend=ots)
     assert upd_det.admitted[0].commit_oid == c1
     epush(repo_det, cfg_det, full=True)
     assert epull(repo_det, cfg_det, strict=False, ots_backend=ots).work_status == "synced"
@@ -171,7 +171,7 @@ def test_g01_g02_g03_g04_g05_extreme_git_topologies(
     repo_e = WorkRepo.open(r_empty)
     cfg_e = Config.from_repo(repo_e)
     stamp(repo_e, cfg_e, ots_backend=ots)
-    stamp(repo_e, cfg_e, update_only=True, ots_backend=ots)
+    update_pending(repo_e, cfg_e, ots_backend=ots)
     exp_e = tmp_path / "g04_exp"
     export_proof(repo_e, cfg_e, version=c_empty, dest=exp_e, ots_backend=ots)
     vr_e = verify_proof_dir(exp_e / "proof", work_dir=exp_e / "work", ots_backend=ots)
@@ -196,7 +196,7 @@ def test_g01_g02_g03_g04_g05_extreme_git_topologies(
     repo_256 = WorkRepo.open(r_256)
     cfg_256 = Config.from_repo(repo_256)
     stamp(repo_256, cfg_256, ots_backend=ots)
-    assert len(stamp(repo_256, cfg_256, update_only=True, ots_backend=ots).admitted) == 1
+    assert len(update_pending(repo_256, cfg_256, ots_backend=ots).admitted) == 1
     assert len(collect_status(r_256).confirmed_items) == 1
     assert len(search_repo(repo_256, c256).entries) == 1
     publish_proofs(repo_256, cfg_256, publish_all=True, ots_backend=ots)
@@ -258,7 +258,7 @@ def test_g06_g08_g10_g11_g13_tree_and_worktree_boundaries(tmp_path: Path) -> Non
     repo_w = WorkRepo.open(r_weird)
     cfg_w = Config.from_repo(repo_w)
     stamp(repo_w, cfg_w, ots_backend=ots)
-    stamp(repo_w, cfg_w, update_only=True, ots_backend=ots)
+    update_pending(repo_w, cfg_w, ots_backend=ots)
     exp_w = tmp_path / "g10_exp"
     export_proof(repo_w, cfg_w, version=c_weird, dest=exp_w, ots_backend=ots)
     vr_w = verify_proof_dir(exp_w / "proof", work_dir=exp_w / "work", ots_backend=ots)
@@ -403,7 +403,7 @@ def test_h01_h02_hostile_global_gitconfig_and_signed_commits(
 
     # Full end-to-end lifecycle under hostile global config
     stamp(repo, cfg, ots_backend=ots)
-    assert len(stamp(repo, cfg, update_only=True, ots_backend=ots).admitted) == 1
+    assert len(update_pending(repo, cfg, ots_backend=ots).admitted) == 1
     epush(repo, cfg, full=True)
     publish_proofs(repo, cfg, publish_all=True, ots_backend=ots)
     exp_dir = tmp_path / "h01_exp"
@@ -569,7 +569,7 @@ def test_h05_non_ascii_repo_key_and_branch_paths_roundtrip(
     ra = WorkRepo.open(dev_a)
     ca = Config.from_repo(ra)
     stamp(ra, ca, ots_backend=ots)
-    assert len(stamp(ra, ca, update_only=True, ots_backend=ots).admitted) == 1
+    assert len(update_pending(ra, ca, ots_backend=ots).admitted) == 1
     assert epush(ra, ca, full=True).mode == "full"
 
     (dev_a / "卷一" / "第一章 café.md").write_text("第二版正文\n", encoding="utf-8")

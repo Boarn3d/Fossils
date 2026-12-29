@@ -48,7 +48,7 @@ from fossils.ots.wire import (
     serialize_ots_proof,
 )
 from fossils.signing import derive_public_key, public_key_fingerprint
-from fossils.stamp import stamp
+from fossils.stamp import stamp, update_pending
 from fossils.status import collect_status
 
 
@@ -401,7 +401,7 @@ def test_p06_p07_p12_inclusion_json_attacks_and_dual_verifier_parity(tmp_path: P
     cfg = Config.from_repo(repo)
     ots = FakeOtsBackend(confirmed=True)
     stamp(repo, cfg, ots_backend=ots)
-    upd = stamp(repo, cfg, update_only=True, ots_backend=ots)
+    upd = update_pending(repo, cfg, ots_backend=ots)
     assert len(upd.admitted) == 1
 
     base_exp = tmp_path / "sel_exp"
