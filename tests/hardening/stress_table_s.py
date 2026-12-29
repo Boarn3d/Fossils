@@ -15,7 +15,6 @@ import json
 import os
 import random
 import re
-import resource
 import shutil
 import signal
 import subprocess
@@ -1342,7 +1341,7 @@ epull(rb, cb, strict=True, ots_backend=ots)
 run_fsck(rb, cb, check_local=True, check_remote=True, check_publish=False, offline=True)
 print("OK_NOFILE_128")
 """
-    w, py_rss, rss, out = run_isolated_python(code)
+    w, py_rss, _, out = run_isolated_python(code)
     assert out == "OK_NOFILE_128"
     return BenchResult(
         "S11",

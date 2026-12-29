@@ -383,8 +383,8 @@ def test_p06_p07_p12_inclusion_json_attacks_and_dual_verifier_parity(tmp_path: P
     fp = public_key_fingerprint(derive_public_key(ssh_key))
 
     rdir = init_repo(tmp_path / "repo")
-    (rdir / "a.txt").write_text("alpha\n", encoding="utf-8")
-    (rdir / "b.txt").write_text("beta\n", encoding="utf-8")
+    (rdir / "a.txt").write_bytes(b"alpha\n")
+    (rdir / "b.txt").write_bytes(b"beta\n")
     git(rdir, "add", "a.txt", "b.txt")
     git(rdir, "commit", "-m", "v1")
     c1 = git(rdir, "rev-parse", "HEAD")

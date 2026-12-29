@@ -185,6 +185,23 @@ def trusted_fingerprint_set(
     return frozenset(trusted)
 
 
+def _stdin_is_interactive_tty() -> bool:
+    """Return True iff `sys.stdin` is a real interactive terminal (rejecting Windows `NUL`)."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return False
+    try:
+        import ctypes
+        import msvcrt
+    except ImportError:
+        return True
+    try:
+        mode = ctypes.c_uint32()
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def sign_digest(digest_bytes: bytes, signing_key: Path) -> bytes:
     """Produce a detached OpenSSH signature for `digest_bytes` under namespace `fossils-v2`."""
     if not signing_key.is_file():
@@ -197,7 +214,7 @@ def sign_digest(digest_bytes: bytes, signing_key: Path) -> bytes:
         proc = _run_ssh_keygen(args)
         if proc.returncode != 0:
             stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-            if sys.stdin.isatty() and "passphrase" in stderr.lower():
+            if _stdin_is_interactive_tty() and "passphrase" in stderr.lower():
                 try:
                     proc = subprocess.run(["ssh-keygen", *args], capture_output=True, check=False)
                 except FileNotFoundError as exc:
