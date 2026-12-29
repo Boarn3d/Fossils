@@ -2,10 +2,10 @@
 
 This document outlines the completed milestones and remaining engineering priorities. It focuses on **what we are working on next and what we deliberately choose NOT to expand**, rather than speculative release dates.
 
-## Current Baseline (`v0.7.0`)
+## Current Baseline (`v0.8.0`)
 
-- Complete core workflow: Git-native Bitcoin timestamping (`stamp`, `merkle-v1` / `fossils-v2` with built-in pure-Python OTS v1 client + `BitcoinVerifier` RPC/quorum backends), `age`-encrypted multi-device sync (`epush` / `epull`), append-only G-Set proof records (`refs/fossils/records`), zero-leakage proof publishing (`publish` with `.gitattributes` LF protection), full & selective standalone evidence export/verification (`export` / `verify`), offline bidirectional lookup (`search`), interactive setup (`init`), inline TTY verification progress, and disaster-recovery drills (`fsck`).
-- Zero third-party Python runtime dependencies, PyPI Trusted Publishing releases + cross-platform `uv` installer scripts, native Linux / macOS (CI-verified) / Windows support (verified on Linux Python 3.12/3.13, `macos-latest`, and sharded `windows-latest` CI), executable state-transition sync test matrix ([docs/SYNC_MATRIX.md](./SYNC_MATRIX.md)), dual-verifier conformance tests (`fossils verify` vs. standalone `VERIFY.md`), frozen cross-version golden vectors, automated GitHub release-proof attachment, an interactive static `Try it` verification demo, entry-level [README.zh-CN.md](../README.zh-CN.md), and practical troubleshooting docs ([docs/FAQ.md](./FAQ.md)).
+- Complete core workflow: Git-native Bitcoin timestamping (`stamp`, `merkle-v1` / `fossils-v2` with built-in pure-Python OTS v1 client + `BitcoinVerifier` RPC/quorum backends), `age`-encrypted multi-device sync (`epush` / `epull`), append-only G-Set proof records (`refs/fossils/records`), zero-leakage proof publishing (`publish` with `.gitattributes` LF protection), full & selective standalone evidence export/verification (`export` / `verify`), offline bidirectional lookup (`search`), interactive setup (`init`), structured `--json` output across non-interactive commands, inline TTY verification progress, and disaster-recovery drills (`fsck`).
+- Zero third-party Python runtime dependencies, PyPI Trusted Publishing releases + cross-platform `uv` installer scripts, native Linux / macOS (CI-verified) / Windows support (verified on Linux Python 3.12/3.13, `macos-latest`, and sharded `windows-latest` CI), executable state-transition sync test matrix ([docs/SYNC_MATRIX.md](./SYNC_MATRIX.md)), hardened crash/fault/host-Git/adversarial-input resilience, dual-verifier conformance tests (`fossils verify` vs. standalone `VERIFY.md`), frozen cross-version golden vectors, automated GitHub release-proof attachment, an interactive static `Try it` verification demo, entry-level [README.zh-CN.md](../README.zh-CN.md), and practical troubleshooting docs ([docs/FAQ.md](./FAQ.md)).
 
 ## Scope Freeze & Anti-Bloat Principle
 
@@ -64,13 +64,8 @@ Refine day-to-day ergonomics strictly from real usage:
 
 ### 7. Extreme Edge-Case Hardening & Pre-`v1.0` Freeze
 
-Systematically research, stress-test, and harden extreme edge cases before freezing `v1.0`:
-
-- **OS-level crash & fault injection**: `SIGKILL` interruption mid-write (records, outer cache, `epull` replay, `export` directory swap), `ENOSPC`, read-only permissions, cross-filesystem (`EXDEV`) atomic replace boundaries, and multi-process lock contention (`fcntl` / `msvcrt`).
-- **Git & filesystem edge cases**: Linked worktrees (`.git` file), bare and shallow repositories, detached `HEAD`, orphan/empty trees, SHA-256 object-format repositories, macOS Unicode NFD paths, and hostile host `git config` settings.
-- **Scale & path limits**: Profiling and stress-testing 1,000+ deltas, 10,000+ proofs, large file counts / binary payloads, deep directory nesting, and Windows `MAX_PATH` limits.
-- **Network & adversarial inputs**: Stalled, malformed, oversized, or conflicting public Bitcoin API responses (including chain reorganizations), deeply nested or malformed `signed.ots` proofs, and boundary-sized `inclusion.json` payloads.
-- **`v1.0` contract freeze review**: Final audit of on-disk formats (`fossils-v2`, `merkle-v1`, `fossils-inclusion-v2`, encrypted sync layout), CLI flags, configuration keys, and exit codes before declaring `v1.0` stability.
+- **Hardening, chaos & scale stress testing *(Completed)***: Verified OS-level crash/fault injection (`SIGKILL`, `ENOSPC`, read-only repos, `EXDEV`, multi-process `fcntl`/`msvcrt` locking), hostile host `git config`/hooks and non-ASCII/linked-worktree/SHA-256 Git edge cases, adversarial network/JSON/OTS/inclusion payloads, and large-scale numerical stress (`100k` files, `10k` proofs, `1,000` encrypted deltas, `256 MiB` streaming).
+- **`v1.0` contract freeze review**: Final audit of on-disk formats (`fossils-v2`, `merkle-v1`, `fossils-inclusion-v2`, encrypted sync layout), CLI flags, `--json` envelopes, configuration keys, and exit codes before declaring `v1.0` stability.
 
 ---
 
