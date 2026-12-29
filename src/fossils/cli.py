@@ -24,11 +24,7 @@ from fossils.progress import progress_scope
 from fossils.publish import publish_proofs
 from fossils.records import format_aligned_commit
 from fossils.search import format_search_report, search_repo, write_search_csv
-from fossils.signing import (
-    derive_public_key,
-    public_key_fingerprint,
-    trusted_fingerprint_set,
-)
+from fossils.signing import derive_public_key, public_key_fingerprint
 from fossils.stamp import (
     PendingSummary,
     StampReport,
@@ -585,16 +581,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     work_raw = args.work_dir if args.work_dir is not None else args.work_opt
     work_path = Path(work_raw) if work_raw is not None else None
 
-    local_trusted: frozenset[str] | None = None
     cfg: Config | None = None
     repo = None
     with contextlib.suppress(ConfigError):
         repo = Repo.open()
     if repo is not None:
         cfg = Config.from_repo(repo)
-        with contextlib.suppress(ConfigError):
-            if fps := trusted_fingerprint_set(repo, cfg):
-                local_trusted = fps
 
     required_fps: frozenset[str] | None = None
     if args.require_signer:
@@ -646,13 +638,6 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         f"bitcoin:     {btc_line}",
         f"work:        {work_line}",
     ]
-    if local_trusted is not None:
-        note = (
-            "matches local trusted fingerprints"
-            if result.author_fingerprint in local_trusted
-            else "NOT in local trusted fingerprints"
-        )
-        lines.append(f"local trust: {note}")
     print("\n".join(lines))
     return 0
 
