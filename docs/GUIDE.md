@@ -191,7 +191,7 @@ ots_bin = "ots"
    git init
    git remote add vault git@github.com:you/my-work-vault.git
    ```
-2. Configure `.git/fossils/config.toml` (`fossils config init` / `edit`) with:
+2. Configure `.git/fossils/config.toml` (`fossils config init`) with:
    - `[keys].signing_key` (and `[keys].trusted_fingerprints` if other devices use different Ed25519 keys),
    - `[keys].age_identities` (and `[keys].age_recipients` listing every other device's `age1...` public key),
    - `[sync]` (`work_branch`, `remote`, `remote_branch`).
@@ -217,7 +217,7 @@ Fossils seals a digest of the intended recipient set inside `base.age` and recor
 
 ### Rotating your Ed25519 signing key
 
-1. Keep the old key's `SHA256:...` fingerprint in `[keys].trusted_fingerprints` so historical proofs remain trusted during `epull --strict`, `publish`, `export`, and `fsck`.
+1. Keep the old key's `SHA256:...` fingerprint in `[keys].trusted_fingerprints` so historical proofs remain trusted during `epull --strict`, `publish`, `export`, and `fsck`. Because `refs/fossils/records` is append-only and Fossils validates proofs fail-closed, removing a retired key's fingerprint will cause commands—including `export --signer <new-key>` on snapshots that still carry the old proof—to fail with exit `3`.
 2. Point `[keys].signing_key` to your new Ed25519 private key.
 3. Future `fossils stamp` runs sign with the new key. Because `stamp` deduplicates per `(merkle_root, signer_fingerprint)`, you can also re-stamp an existing commit with the new key to add a second signature without altering the old proof, and choose which signature to package via `fossils export <version> <dir> --signer SHA256:...`.
 
@@ -316,8 +316,8 @@ Every non-interactive command (`status`, `config`, `stamp`, `epush`, `epull`, `p
 
 ```json
 {
-  "schema_version": 1,
-  "version": "0.7.0",
+  "schema_version": <int>,
+  "fossils_version": "<fossils-version>",
   "ok": true,
   "command": "verify",
   "exit_code": 0,
@@ -331,7 +331,7 @@ On runtime errors (`FossilsError`, `OSError`, or `KeyboardInterrupt`), `stdout` 
 
 - **`epush` refuses delta after changing `age` keys**: Run `fossils epush --full` to re-encrypt `base.age` for the updated recipient set.
 - **`epull --strict` fails with exit `4` on a dirty worktree**: Commit or stash local changes first. `--strict` leaves your work branch, worktree, and `refs/fossils/records` untouched on any verification failure or worktree conflict (and if an external Git lock blocks `refs/fossils/records` after verification passes, the error states the exact partial status so re-running `fossils epull --strict` completes safely).
-- **`epull` without `--strict` reports `records: deferred`**: Your work branch is still recovered; inspect why records verification failed (for example, add a missing device fingerprint to `[keys].trusted_fingerprints` or retry when Bitcoin verification is reachable) and re-run `fossils epull --strict`.
+- **`epull` without `--strict` reports `records: deferred`**: Remote work is still fetched into `refs/fossils/remote/work` (and applied automatically when your work branch is clean and checked out); inspect why records verification failed (for example, add a missing device fingerprint to `[keys].trusted_fingerprints` or retry when Bitcoin verification is reachable) and re-run `fossils epull --strict`.
 - **`Git LFS pointer detected`**: Fossils intentionally rejects Git LFS pointers so encrypted backups and snapshots stay self-contained. Commit the actual files as regular Git blobs instead.
 - **`verify` fails with a digest mismatch even though the files look identical (CRLF vs. LF)**: `merkle-v1` hashes exact raw bytes and intentionally never normalizes line endings. Always use `fossils export <version> <dir>` to package `work/` and `proof/` rather than copying your working directory, and see [docs/FAQ.md](./FAQ.md) for cross-platform line-ending, `core.longpaths`, and workflow pitfalls.
 

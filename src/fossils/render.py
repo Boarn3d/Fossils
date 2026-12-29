@@ -72,6 +72,8 @@ class PushOutcome:
     """CLI outcome for `fossils epush`."""
 
     result: PushResult
+    work_branch: str = ""
+    current_branch: str | None = None
     pending_ids: tuple[str, ...] = ()
 
 
@@ -200,23 +202,45 @@ def _(outcome: StampOutcome) -> str:
 def _(outcome: PushOutcome) -> str:
     result = outcome.result
     lines: list[str] = []
+    work_desc = (
+        f"{outcome.work_branch} @ {result.work_oid[:12]}"
+        if outcome.work_branch
+        else result.work_oid[:12]
+    )
     if result.nothing_to_push:
-        lines.append("up to date: nothing to push")
+        lines.append(f"up to date: nothing to push ({work_desc})")
     else:
+        outer_short = result.outer_commit[:12] if result.outer_commit else ""
         lines.append(
             f"epush ({result.mode}) succeeded: {result.package_name} "
-            f"(outer {result.outer_commit[:12] if result.outer_commit else ''})"
+            f"({work_desc}, outer {outer_short})"
         )
     if result.records_untouched:
-        lines.append(
-            "notice: remote proofs are not yet verified locally; pushed work only "
-            "(remote proofs untouched)."
+        action = (
+            "remote proofs were left untouched"
+            if result.nothing_to_push
+            else "pushed work only (remote proofs untouched)"
         )
+        lines.append(f"notice: remote proofs are not yet verified locally; {action}.")
     if outcome.pending_ids:
         lines.append(
             f"notice: {len(outcome.pending_ids)} local pending request(s) NOT uploaded "
             f"({', '.join(outcome.pending_ids)}); run `fossils stamp --update` to complete them."
         )
+    if outcome.work_branch and outcome.current_branch != outcome.work_branch:
+        lines.append("")
+        if outcome.current_branch is not None:
+            lines.append(
+                f"warning: HEAD is on branch {outcome.current_branch!r}, not configured "
+                f"[sync].work_branch {outcome.work_branch!r}; commits on "
+                f"{outcome.current_branch!r} were NOT backed up."
+            )
+        else:
+            lines.append(
+                f"warning: HEAD is detached, not on configured "
+                f"[sync].work_branch {outcome.work_branch!r}; commits on detached HEAD "
+                "were NOT backed up."
+            )
     return "\n".join(lines)
 
 
@@ -231,7 +255,7 @@ def _(result: PullResult) -> str:
     if result.untrusted_fingerprints:
         lines.append(
             "notice: remote records contain proofs signed by unconfigured key(s); "
-            "work was recovered, but formal records were left in refs/fossils/remote/records:"
+            "formal records remain in refs/fossils/remote/records:"
         )
         lines.extend(f"  - {fp}" for fp in result.untrusted_fingerprints)
         lines.append(
@@ -241,7 +265,7 @@ def _(result: PullResult) -> str:
     if result.deferred_reason is not None:
         lines.append(
             f"notice: remote records verification deferred ({result.deferred_reason}); "
-            "work was recovered while records remain in refs/fossils/remote/records."
+            "formal records remain in refs/fossils/remote/records."
         )
     if result.work_status in ("diverged", "dirty_skipped", "branch_not_checked_out"):
         lines.append(
@@ -500,16 +524,21 @@ def _(outcome: StampOutcome) -> dict[str, object]:
 
 @_json_default.register
 def _(outcome: PushOutcome) -> dict[str, object]:
-    return _pick(
-        outcome.result,
-        "mode",
-        "nothing_to_push",
-        "outer_commit",
-        "package_name",
-        "work_oid",
-        "records_oid",
-        "records_untouched",
-    )
+    return {
+        **_pick(
+            outcome.result,
+            "mode",
+            "nothing_to_push",
+            "outer_commit",
+            "package_name",
+            "work_oid",
+            "records_oid",
+            "records_untouched",
+        ),
+        "work_branch": outcome.work_branch,
+        "current_branch": outcome.current_branch,
+        "pending_ids": list(outcome.pending_ids),
+    }
 
 
 @_json_default.register
@@ -592,7 +621,7 @@ def _format_json_envelope(
 ) -> str:
     payload: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
-        "version": __version__,
+        "fossils_version": __version__,
         "ok": exit_code == 0,
         "command": command,
         "exit_code": exit_code,

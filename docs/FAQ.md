@@ -86,6 +86,8 @@ Yes:
 
 Stamping is **idempotent per `(snapshot digest, signing key)`**: re-stamping the same snapshot with the same key avoids duplicate OTS submissions. Switching to a new signing key (key rotation) or having a second author co-sign the same snapshot appends an additional independent proof under `proofs/merkle-v1/<M>/<proof-id>/`. By default `fossils export` selects the earliest confirmed block height; pass `--signer SHA256:...` to select a specific signer's proof.
 
+When rotating keys, **keep the retired key's `SHA256:...` fingerprint in `[keys].trusted_fingerprints`**. Because `refs/fossils/records` is append-only and verified fail-closed, removing an old fingerprint causes `fsck`, `epull`, `publish`, and `export` (even with `--signer <new-key>` on snapshots carrying the old proof) to reject the untrusted historical proof with exit `3`.
+
 ### Why did `chmod +x` change the Git commit/tree OID without changing the `merkle-v1` digest?
 
 By design, `merkle-v1` binds **relative file paths and exact file bytes**, intentionally ignoring executable mode bits (`100644` vs. `100755`) so Windows and POSIX produce identical digests. Multiple commits whose contents are identical except for file mode share the same `merkle-v1` digest, and both `fossils status` and `fossils search` align them consistently.
@@ -167,7 +169,7 @@ Incremental `delta/*.age` packages decrypt on top of `base.age`, so every device
 
 - **Different active branch**: If you are checked out on a branch other than `[sync].work_branch`, `epull` updates `refs/fossils/remote/work` and refuses to yank your `HEAD` away. Switch to `[sync].work_branch` and merge, or inspect `refs/fossils/remote/work`. (On a fresh unborn repository—even if initialized as `master`—`epull` automatically checks out `[sync].work_branch`, unless the working tree has untracked/dirty files.)
 - **Dirty worktree (`epull --strict`, exit `4`)**: Commit or stash local changes first. `--strict` leaves your work branch, worktree, and `refs/fossils/records` untouched on verification or worktree failures.
-- **`records: deferred` (default `epull` without `--strict`)**: Your work branch was still recovered safely, while formal records verification failed (most commonly a missing device fingerprint in `[keys].trusted_fingerprints` or unreachable Bitcoin verification). Fix the cause and re-run `fossils epull --strict`.
+- **`records: deferred` (default `epull` without `--strict`)**: Remote work is still fetched into `refs/fossils/remote/work` (and applied automatically when your work branch is clean and checked out), while formal records verification failed (most commonly a missing device fingerprint in `[keys].trusted_fingerprints` or unreachable Bitcoin verification). Fix the cause and re-run `fossils epull --strict`.
 
 ### Why does Fossils reject Git LFS pointers and remotes with split fetch/push URLs?
 

@@ -144,9 +144,20 @@ def _cmd_stamp(args: argparse.Namespace) -> StampOutcome | ExitOutcome:
 
 def _cmd_epush(args: argparse.Namespace) -> PushOutcome:
     repo = Repo.open()
-    result = epush(repo, Config.from_repo(repo), full=args.full, delta=args.delta, force=args.force)
-    pending_ids = () if args.json_output else tuple(list_pending_ids(repo))
-    return PushOutcome(result=result, pending_ids=pending_ids)
+    config = Config.from_repo(repo)
+    result = epush(repo, config, full=args.full, delta=args.delta, force=args.force)
+    current_ref = repo.current_branch_ref()
+    current_branch = (
+        current_ref.removeprefix("refs/heads/")
+        if current_ref is not None and current_ref.startswith("refs/heads/")
+        else current_ref
+    )
+    return PushOutcome(
+        result=result,
+        work_branch=config.work_branch or "",
+        current_branch=current_branch,
+        pending_ids=tuple(list_pending_ids(repo)),
+    )
 
 
 def _cmd_epull(args: argparse.Namespace) -> object:

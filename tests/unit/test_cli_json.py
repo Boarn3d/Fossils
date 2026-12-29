@@ -23,7 +23,8 @@ from fossils.config import Config
 from fossils.git import Repo
 from fossils.progress import report_progress
 from fossils.records import RECORDS_REF
-from fossils.render import render_result
+from fossils.render import PushOutcome, render_result
+from fossils.sync import PullResult, PushResult
 
 
 def _patch_ots(monkeypatch: pytest.MonkeyPatch, backend: FakeOtsBackend) -> None:
@@ -45,7 +46,7 @@ def _run_json(capsys: pytest.CaptureFixture[str], argv: list[str]) -> tuple[int,
     assert "\n  " in captured.out, "expected pretty-printed JSON (indent=2)"
     payload = json.loads(captured.out)
     assert payload["schema_version"] == 1
-    assert payload["version"] == __version__
+    assert payload["fossils_version"] == __version__
     assert payload["exit_code"] == code
     assert payload["ok"] is (code == 0)
     return code, payload
@@ -313,7 +314,35 @@ def test_epush_and_epull_json_and_conflict_error(
     assert code == 0
     assert res["data"]["mode"] == "full"
     assert res["data"]["nothing_to_push"] is False
-    assert "pending_ids" not in res["data"]
+    assert res["data"]["work_branch"] == "main"
+    assert res["data"]["current_branch"] == "main"
+    assert res["data"]["pending_ids"] == []
+
+    # Switching off the configured work_branch warns in text output and reports both
+    # `current_branch` and unuploaded `pending_ids` in `--json` output.
+    backend = FakeOtsBackend(block_height=870000, confirmed=False)
+    _patch_ots(monkeypatch, backend)
+    git(dev_a, "checkout", "-b", "draft")
+    commit_file(dev_a, "draft.md", b"wip\n", "draft commit")
+    code, stamp_res = _run_json(capsys, ["stamp", "--json"])
+    assert code == 0
+    pending_id = stamp_res["data"]["created_request_id"]
+    assert pending_id is not None
+
+    assert main(["epush"]) == 0
+    text_out = capsys.readouterr().out
+    assert "up to date: nothing to push (main @ " in text_out
+    assert "\n\nwarning: HEAD is on branch 'draft', not configured [sync].work_branch 'main'" in text_out
+    assert f"1 local pending request(s) NOT uploaded ({pending_id})" in text_out
+
+    code, res = _run_json(capsys, ["epush", "--json"])
+    assert code == 0
+    assert res["data"]["nothing_to_push"] is True
+    assert res["data"]["work_branch"] == "main"
+    assert res["data"]["current_branch"] == "draft"
+    assert res["data"]["pending_ids"] == [pending_id]
+
+    git(dev_a, "checkout", "main")
 
     # Exercise RemoteFsckResult serialization against the synced encrypted remote.
     code, res = _run_json(capsys, ["fsck", "--remote", "--offline", "--json"])
@@ -431,3 +460,52 @@ def test_json_corruption_reporting_and_runtime_boundaries(
     # 3. Raw unredacted `Config` fails closed instead of bypassing `Config.redacted_dict()`.
     with pytest.raises(TypeError, match="unsupported JSON value type"):
         render_result(Config(remote="https://u:secret@example.com/r.git"), command="config", as_json=True)
+
+
+def test_render_epush_and_epull_notices_do_not_contradict() -> None:
+    """Each render notice reports only its own state without contradicting sibling notices."""
+    # Deferred/untrusted records + dirty worktree must not claim "work was recovered".
+    deferred_dirty = PullResult(
+        outer_commit="a" * 40,
+        skipped_download=False,
+        records_status="deferred",
+        work_status="dirty_skipped",
+        deferred_reason="network timeout",
+    )
+    text, code = render_result(deferred_dirty, command="epull", as_json=False)
+    assert code == 0
+    assert "work was recovered" not in text
+    assert "formal records remain in refs/fossils/remote/records." in text
+    assert "working branch was not modified automatically" in text
+
+    untrusted_diverged = PullResult(
+        outer_commit="b" * 40,
+        skipped_download=False,
+        records_status="untrusted_pending",
+        work_status="diverged",
+        untrusted_fingerprints=("SHA256:unknownkey",),
+    )
+    text, _ = render_result(untrusted_diverged, command="epull", as_json=False)
+    assert "work was recovered" not in text
+    assert "formal records remain in refs/fossils/remote/records:" in text
+    assert "working branch was not modified automatically" in text
+
+    # Nothing to push + untouched remote proofs + detached HEAD must stay consistent.
+    noop_untouched = PushOutcome(
+        result=PushResult(
+            mode="delta",
+            outer_commit=None,
+            package_name=None,
+            work_oid="c" * 40,
+            records_oid="d" * 40,
+            nothing_to_push=True,
+            records_untouched=True,
+        ),
+        work_branch="main",
+        current_branch=None,
+    )
+    text, _ = render_result(noop_untouched, command="epush", as_json=False)
+    assert "up to date: nothing to push (main @ cccccccccccc)" in text
+    assert "pushed work only" not in text
+    assert "remote proofs were left untouched." in text
+    assert "\n\nwarning: HEAD is detached, not on configured [sync].work_branch 'main'" in text
