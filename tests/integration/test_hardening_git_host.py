@@ -429,7 +429,7 @@ def test_h01_h02_hostile_global_gitconfig_and_signed_commits(
 
 
 def test_h03_hostile_git_hooks_do_not_break_epush_or_epull(tmp_path: Path) -> None:
-    """Regression for H03: failing/noisy pre-push, post-checkout, and post-merge hooks never break sync."""
+    """Regression for H03: failing/noisy Git hooks never break sync or atomic ref updates."""
     age_key, age_pub = _gen_age_keypair(tmp_path)
     dev_a = init_repo(tmp_path / "h03_a")
     dev_b = init_repo(tmp_path / "h03_b")
@@ -441,7 +441,11 @@ def test_h03_hostile_git_hooks_do_not_break_epush_or_epull(tmp_path: Path) -> No
     write_config(dev_a, age_identities=(age_key,), age_recipients=(age_pub,), work_branch="main", remote=rem, remote_branch="vault")
     write_config(dev_b, age_identities=(age_key,), age_recipients=(age_pub,), work_branch="main", remote=rem, remote_branch="vault")
 
-    for repo_path, hooks in ((dev_a, ("pre-push",)), (dev_b, ("post-checkout", "post-merge"))):
+    for repo_path, hooks in (
+        (dev_a, ("pre-push", "reference-transaction")),
+        (dev_b, ("post-checkout", "post-merge", "reference-transaction")),
+    ):
+        git(repo_path, "config", "core.hooksPath", ".git/hooks")
         for hook_name in hooks:
             hp = repo_path / ".git" / "hooks" / hook_name
             hp.write_text("#!/bin/sh\necho 'HOOK GARBAGE'\nexit 1\n", encoding="utf-8")
@@ -454,7 +458,7 @@ def test_h03_hostile_git_hooks_do_not_break_epush_or_epull(tmp_path: Path) -> No
 
     (dev_a / "x.txt").write_text("v2\n", encoding="utf-8")
     git(dev_a, "add", "x.txt")
-    git(dev_a, "commit", "--no-verify", "-m", "v2")
+    git(dev_a, "-c", f"core.hooksPath={os.devnull}", "commit", "--no-verify", "-m", "v2")
     epush(ra, Config.from_repo(ra))
     assert epull(rb, Config.from_repo(rb), strict=True).work_status == "fast_forwarded"
     assert (dev_b / "x.txt").read_text(encoding="utf-8") == "v2\n"

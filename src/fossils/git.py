@@ -109,6 +109,8 @@ _ISOLATED_GIT_CONFIG_ARGS = (
     "commit.gpgSign=false",
     "-c",
     "tag.gpgSign=false",
+    "-c",
+    f"core.hooksPath={os.devnull}",
 )
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
 
@@ -1259,8 +1261,6 @@ class WorkRepo(Repo):
         _validate_oid(target_oid, "checkout target")
         proc = self._git(
             [
-                "-c",
-                f"core.hooksPath={os.devnull}",
                 "checkout",
                 "--no-overwrite-ignore",
                 "-B",
@@ -1287,8 +1287,6 @@ class WorkRepo(Repo):
         _validate_oid(target_oid, "merge target")
         proc = self._git(
             [
-                "-c",
-                f"core.hooksPath={os.devnull}",
                 "-c",
                 "merge.ff=only",
                 "merge",
