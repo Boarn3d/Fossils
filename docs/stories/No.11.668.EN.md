@@ -1,7 +1,7 @@
 # No. 11.668
 
 Autumn 1939. Sécheval, a small village in the Ardennes of northeastern France. Wolfgang Doeblin was stationed here as a telephone operator in the 3rd Battalion of the 291st Infantry Regiment. He and fourteen other soldiers slept on the straw-covered floor of an old kitchen. The local farmers soon came to know him: the young man in glasses who came every evening at eight for fresh milk. 
-Later he bought a hundred-page school exercise book and began writing out in full the proofs of a short mathematical paper he had published some time before. As the evening snow settled over the courtyard, he sat in the telephone room, committing his work to paper little by little. The following February, he put the exercise book in an envelope, sealed it and sent it to the French Academy of Sciences.
+Later he bought a hundred-page school exercise book and began writing out in full the proofs of a short mathematical paper he had published some time before. Snow drifted into the night; in the telephone room, the pages filled up little by little. The following February, he put the exercise book in an envelope, sealed it and sent it to the French Academy of Sciences.
 As early as 1701, the French Academy of Sciences was accepting sealed submissions (plis cachetés). Researchers could entrust the Academy with discoveries they were not yet ready to publish, to be unsealed when the time was right. On 26 February 1940, the Academy accepted the envelope and registered it under the number 11.668.
 That June, at the age of twenty-five, Doeblin died in the war.
 
