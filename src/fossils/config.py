@@ -260,10 +260,10 @@ class Config:
         return cfg
 
     @classmethod
-    def from_repo(cls, repo: WorkRepo, *, path: Path | None = None) -> Config:
-        """Load and strictly validate `.git/fossils/config.toml` (or an explicit `path`)."""
-        cfg_path = cls.path_for(repo) if path is None else path
-        if path is None and not cfg_path.exists():
+    def from_repo(cls, repo: WorkRepo) -> Config:
+        """Load and strictly validate `.git/fossils/config.toml`."""
+        cfg_path = cls.path_for(repo)
+        if not cfg_path.exists():
             return cls()
         try:
             raw_text = cfg_path.read_text(encoding="utf-8")

@@ -70,7 +70,7 @@ Then initialize Fossils inside your Git repository:
 fossils init
 ```
 
-`fossils init` sets up your Ed25519 signing key (creating `~/.ssh/fossils_ed25519` if needed, or reusing it in other repositories), optionally configures encrypted sync or public proof publishing, and writes `.git/fossils/config.toml`. Re-run `fossils init` (or `fossils config edit`) anytime to update settings.
+`fossils init` sets up your Ed25519 signing key (creating `~/.ssh/fossils_ed25519` if needed, or reusing it in other repositories), optionally configures encrypted sync or public proof publishing, and writes `.git/fossils/config.toml`. Re-run `fossils init` (or edit `.git/fossils/config.toml` directly) anytime to update settings.
 
 ### 1. Commit and stamp
 

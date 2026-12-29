@@ -165,55 +165,20 @@ def test_config_cli_init_path_show_and_template_unconfigured(
     assert main(["config", "init"]) == 2
     assert "already exists" in capsys.readouterr().err
 
-    # Unedited template fails loudly on both `config` and `config edit`.
-    import sys
-
-    noop_editor = tmp_git_repo.parent / "noop_editor.py"
-    noop_editor.write_text("pass\n", encoding="utf-8")
-    noop_cmd = f'"{sys.executable}" "{noop_editor}"'
-
+    # Unedited template fails loudly on `config`.
     assert main(["config"]) == 2
     assert "must be a non-empty string" in capsys.readouterr().err
-    monkeypatch.setenv("VISUAL", noop_cmd)
-    assert main(["config", "edit"]) == 2
-    assert "must be a non-empty string" in capsys.readouterr().err
 
-    # Once filled in, `config` and `config edit` validate and succeed.
+    # Once filled in, `config` validates and displays effective settings.
     write_config(tmp_git_repo, signing_key="/keys/fossils_ed25519")
-    orig_text = cfg_path.read_text(encoding="utf-8")
     assert main(["config"]) == 0
     out = capsys.readouterr().out
     assert "signing_key          = /keys/fossils_ed25519" in out
     assert "work_branch          = (not set)" in out
 
-    assert main(["config", "edit"]) == 0
-    assert "Config:" in capsys.readouterr().out
-
-    # Malformed VISUAL returns exit 2 cleanly without traceback.
-    monkeypatch.setenv("VISUAL", 'vim "')
+    # Removed `config edit` subcommand fails cleanly with exit 2.
     assert main(["config", "edit"]) == 2
-    assert "invalid VISUAL/EDITOR" in capsys.readouterr().err
-
-    # Failed edit (non-zero exit or invalid TOML) leaves original config untouched!
-    bad_editor = tmp_git_repo.parent / "bad_editor.py"
-    bad_editor.write_text(
-        "import pathlib, sys\npathlib.Path(sys.argv[1]).write_text('[keys]\\nbad_key = 1\\n', encoding='utf-8')\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("VISUAL", f'"{sys.executable}" "{bad_editor}"')
-    assert main(["config", "edit"]) == 2
-    assert "unknown config key" in capsys.readouterr().err
-    assert cfg_path.read_text(encoding="utf-8") == orig_text
-
-    abort_editor = tmp_git_repo.parent / "abort_editor.py"
-    abort_editor.write_text(
-        "import pathlib, sys\npathlib.Path(sys.argv[1]).write_text('broken\\n', encoding='utf-8')\nsys.exit(1)\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("VISUAL", f'"{sys.executable}" "{abort_editor}"')
-    assert main(["config", "edit"]) == 1
-    assert "editor exited" in capsys.readouterr().err
-    assert cfg_path.read_text(encoding="utf-8") == orig_text
+    capsys.readouterr()
 
     # `config init` refuses a dangling symlink and never writes through into worktree.
     cfg_path.unlink()
@@ -225,27 +190,21 @@ def test_config_cli_init_path_show_and_template_unconfigured(
     assert main(["config", "init"]) == 2
     assert "symlink" in capsys.readouterr().err
     assert not leaked_target.exists()
-    assert main(["config", "edit"]) == 2
-    assert "symlink" in capsys.readouterr().err
-    assert not leaked_target.exists()
 
 
-def test_config_edit_invalid_utf8_returns_config_error(
+def test_config_invalid_utf8_returns_config_error(
     tmp_git_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    import sys
-
     monkeypatch.chdir(tmp_git_repo)
-    monkeypatch.setenv("VISUAL", f'"{sys.executable}"')
     repo = Repo.open(tmp_git_repo)
     cfg_path = Config.path_for(repo)
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     raw_bytes = b"\xff\xfeinvalid\n"
     cfg_path.write_bytes(raw_bytes)
 
-    assert main(["config", "edit"]) == 2
+    assert main(["config"]) == 2
     err = capsys.readouterr().err
     assert "error:" in err
     assert "cannot read config" in err
@@ -312,50 +271,24 @@ def test_config_display_covers_schema_and_redacts_urls(
     assert "https://***@node.example:8332" in out
 
 
-def test_config_edit_rejects_directory_without_launching_editor(
+def test_config_init_rejects_directory(
     tmp_git_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    import sys
-
     monkeypatch.chdir(tmp_git_repo)
-    marker = tmp_git_repo.parent / "editor_ran.txt"
-    spy_editor = tmp_git_repo.parent / "spy_editor.py"
-    spy_editor.write_text(
-        f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("VISUAL", f'"{sys.executable}" "{spy_editor}"')
-
     repo = Repo.open(tmp_git_repo)
     cfg_path = Config.path_for(repo)
     cfg_path.mkdir(parents=True)
     sentinel = cfg_path / "keep.txt"
     sentinel.write_text("keep", encoding="utf-8")
 
-    assert main(["config", "edit"]) == 2
+    assert main(["config", "init"]) == 2
     err = capsys.readouterr().err
     assert "error:" in err
     assert "directory" in err
-    assert main(["config", "init"]) == 2
-    assert "directory" in capsys.readouterr().err
-    assert not marker.exists()
     assert cfg_path.is_dir()
     assert sentinel.read_text(encoding="utf-8") == "keep"
-
-
-def test_split_editor_command_preserves_windows_backslashes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import fossils.cli as cli_mod
-
-    monkeypatch.setattr(cli_mod.os, "name", "nt")
-    assert cli_mod._split_editor_command(r'"C:\Program Files\VS Code\code.exe" --wait') == [
-        r"C:\Program Files\VS Code\code.exe",
-        "--wait",
-    ]
-    assert cli_mod._split_editor_command(r"C:\Windows\notepad.exe") == [r"C:\Windows\notepad.exe"]
 
 
 def test_find_repo_outside_git_raises_config_error(tmp_path: Path) -> None:

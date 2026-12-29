@@ -53,17 +53,6 @@ Because snapshots must be **deterministically verifiable and exportable on every
 
 In practice: add `.DS_Store` and `._*` to `.gitignore`, run verification from Terminal rather than browsing exported `work/` folders in Finder, and always verify a restored copy of whatever backup format you choose.
 
-### How do I change the editor used by `fossils config edit` (especially with spaces in Windows paths)?
-
-Fossils checks `$VISUAL`, then `$EDITOR`, falling back to `notepad` on Windows and `vi` on POSIX. On Windows, quote paths containing spaces as usual:
-
-```powershell
-$env:EDITOR = '"C:\Program Files\Microsoft VS Code\Code.exe" --wait'
-fossils config edit
-```
-
-You can also edit `.git/fossils/config.toml` directly in any editor and run `fossils config` to validate it.
-
 ---
 
 ## 2. Timestamping, Keys & Public Fingerprints (`stamp` / `publish`)

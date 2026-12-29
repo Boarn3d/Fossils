@@ -435,7 +435,7 @@ def run_init() -> int:
         [
             "",
             "Ready to stamp. Run `fossils stamp` to timestamp HEAD.",
-            "Run `fossils init` or `fossils config edit` anytime to adjust settings.",
+            "Run `fossils init` or edit `.git/fossils/config.toml` anytime to adjust settings.",
         ]
     )
     print("\n".join(lines))

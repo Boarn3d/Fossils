@@ -7,9 +7,7 @@ import contextlib
 import datetime
 import io
 import os
-import shlex
 import shutil
-import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping
@@ -62,14 +60,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     cfg_p = subparsers.add_parser(
         "config",
-        help="Inspect, initialize, or edit .git/fossils/config.toml.",
+        help="Inspect, initialize, or locate .git/fossils/config.toml.",
     )
     cfg_p.add_argument(
         "action",
         nargs="?",
-        choices=("init", "edit", "path"),
+        choices=("init", "path"),
         default=None,
-        help="Optional action: init (create template), edit (open in $EDITOR and validate), path.",
+        help="Optional action: init (create template), path (print config file path).",
     )
 
     stamp_p = subparsers.add_parser(
@@ -328,16 +326,6 @@ def _format_stamp_report(
     return "\n".join(lines) if lines else "no pending requests to update"
 
 
-def _split_editor_command(raw_editor: str) -> list[str]:
-    if os.name == "nt":
-        tokens = shlex.split(raw_editor, posix=False)
-        return [
-            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
-            for tok in tokens
-        ]
-    return shlex.split(raw_editor)
-
-
 @contextlib.contextmanager
 def _atomic_text_stage(dest: Path, *, prefix: str, suffix: str) -> Iterator[Path]:
     """Create a sibling temp file, yield its path, atomically replace `dest` on exit."""
@@ -376,41 +364,8 @@ def _cmd_config(args: argparse.Namespace) -> int:
             raise ConfigError(f"config already exists: {cfg_path}") from exc
         print(
             f"created {cfg_path}\n"
-            "edit it to choose your keys and remotes, then run `fossils config` to verify."
+            "edit it to choose your keys and remotes, then run `fossils status` to check your setup."
         )
-        return 0
-
-    if args.action == "edit":
-        if cfg_path.is_symlink():
-            raise ConfigError(f"refusing to edit symlink config: {cfg_path}")
-        if cfg_path.is_dir():
-            raise ConfigError(f"config path is a directory: {cfg_path}")
-        default_editor = "notepad" if os.name == "nt" else "vi"
-        raw_editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or default_editor
-        try:
-            editor_cmd = _split_editor_command(raw_editor)
-        except ValueError as exc:
-            raise ConfigError(f"invalid VISUAL/EDITOR command: {exc}") from exc
-        if not editor_cmd:
-            raise ConfigError("VISUAL/EDITOR is empty")
-
-        if cfg_path.exists():
-            try:
-                initial_text = cfg_path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise ConfigError(f"cannot read config {cfg_path}: {exc}") from exc
-        else:
-            initial_text = annotate_config(Config.blank().to_toml())
-        with _atomic_text_stage(cfg_path, prefix=".tmp-config-", suffix=".toml") as tmp_path:
-            tmp_path.write_text(initial_text, encoding="utf-8", newline="\n")
-            try:
-                proc = subprocess.run([*editor_cmd, str(tmp_path)], check=False)
-            except FileNotFoundError as exc:
-                raise FossilsError(f"editor not found: {editor_cmd[0]}") from exc
-            if proc.returncode != 0:
-                raise FossilsError(f"editor exited with status {proc.returncode}")
-            cfg = Config.from_repo(repo, path=tmp_path)
-        print(format_config(cfg_path, cfg))
         return 0
 
     if not cfg_path.exists():
