@@ -1,0 +1,334 @@
+/* Noto Serif SC local subset (SIL OFL 1.1) */
+@font-face {
+  font-family: "Noto Serif SC";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/noto-serif-sc-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Noto Serif SC";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("./fonts/noto-serif-sc-600.woff2") format("woff2");
+}
+
+:root {
+  --bg: #ffffff;
+  --quote-bg: #f5f6f7;
+  --quote-border: #d4d8de;
+  --ink: #1f2328;
+  --ink-soft: #4a5058;
+  --muted: #767d86;
+  --link-line: rgba(31, 35, 40, 0.25);
+  --focus: #1f2328;
+
+  --sans-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --serif-latin: Charter, "Sitka Text", "Iowan Old Style", "Palatino Linotype", Georgia, "Times New Roman", serif;
+  --serif-zh: "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 16px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--serif-zh);
+  font-variant-numeric: lining-nums;
+}
+
+html[data-lang="en"] body {
+  font-family: var(--serif-latin);
+}
+
+/* Bilingual visibility (default Chinese even without JS) */
+[data-i18n="en"] {
+  display: none;
+}
+
+html[data-lang="en"] [data-i18n="zh"] {
+  display: none;
+}
+
+html[data-lang="en"] [data-i18n="en"] {
+  display: block;
+}
+
+/* Minimal journal masthead */
+.masthead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1.5rem;
+  max-width: 74rem;
+  margin: 0 auto;
+  padding: 1.65rem clamp(1.25rem, 4.5vw, 3rem) 0;
+  font-family: var(--sans-ui);
+  font-size: 0.9375rem;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.masthead-left {
+  display: flex;
+  align-items: baseline;
+  gap: 1.25rem;
+}
+
+.masthead-brand {
+  color: var(--muted);
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+
+.masthead-brand:hover {
+  color: var(--ink);
+}
+
+.masthead-nav {
+  display: flex;
+  align-items: baseline;
+  gap: 1.25rem;
+}
+
+.masthead-link,
+.lang-toggle {
+  color: var(--muted);
+  text-decoration: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.masthead-link[aria-current="page"] {
+  color: var(--ink);
+}
+
+.masthead-link:hover,
+.lang-toggle:hover {
+  color: var(--ink);
+}
+
+.lang-toggle .lang-sep {
+  margin: 0 0.22rem;
+  opacity: 0.45;
+}
+
+.lang-toggle .lang-zh {
+  color: var(--ink);
+}
+
+.lang-toggle .lang-en {
+  color: var(--muted);
+}
+
+html[data-lang="en"] .lang-toggle .lang-zh {
+  color: var(--muted);
+}
+
+html[data-lang="en"] .lang-toggle .lang-en {
+  color: var(--ink);
+}
+
+a:focus-visible,
+button:focus-visible {
+  outline: 1.5px solid var(--focus);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+
+/* Reading column (~780px text width at 19px) */
+.sheet {
+  max-width: 52rem;
+  margin: 0 auto;
+  padding: clamp(3.5rem, 9vh, 6rem) 1.5rem clamp(10rem, 26vh, 18rem);
+}
+
+.essay-title {
+  margin: 0 0 2rem;
+  font-family: var(--serif-latin);
+  font-size: clamp(1.85rem, 2.8vw, 2.15rem);
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  color: var(--ink);
+}
+
+/* Prose typography: justified alignment, balanced paragraph spacing */
+.essay > div > p {
+  margin: 0 0 0.58em;
+  font-size: 1.1875rem;
+  line-height: 1.62;
+  letter-spacing: 0.01em;
+  color: var(--ink);
+  text-align: justify;
+  text-justify: inter-ideograph;
+  line-break: strict;
+}
+
+html[data-lang="en"] .essay > div > p {
+  margin: 0 0 0.68em;
+  font-size: 1.22rem;
+  line-height: 1.52;
+  letter-spacing: 0;
+  text-align: justify;
+  text-justify: inter-word;
+  hyphens: auto;
+  -webkit-hyphens: auto;
+}
+
+.essay > div > p.pause-before {
+  margin-top: 1.2em;
+}
+
+.essay strong {
+  font-weight: 600;
+}
+
+.essay em {
+  font-style: italic;
+}
+
+.essay > div > p:last-child {
+  margin-bottom: 0;
+}
+
+/* Manuscript blockquote: soft gray surface, indentation, slightly smaller type */
+.manuscript-quote {
+  margin: 1rem 0 1.65rem 0.75rem;
+  padding: 1.05rem 1.45rem;
+  background: var(--quote-bg);
+  border-left: 3px solid var(--quote-border);
+  border-radius: 0 4px 4px 0;
+}
+
+.manuscript-quote p {
+  font-size: 1.03125rem;
+  line-height: 1.55;
+  letter-spacing: 0;
+}
+
+html[data-lang="en"] .manuscript-quote p {
+  font-size: 1.0625rem;
+  line-height: 1.48;
+}
+
+.manuscript-quote .quote-original {
+  margin: 0 0 0.45rem;
+  font-family: var(--serif-latin);
+  font-style: italic;
+  color: var(--ink);
+  text-align: justify;
+  text-justify: inter-word;
+  hyphens: auto;
+  -webkit-hyphens: auto;
+}
+
+.manuscript-quote .quote-translation {
+  margin: 0 0 0.5rem;
+  color: var(--ink-soft);
+  text-align: justify;
+  text-justify: inter-ideograph;
+  line-break: strict;
+}
+
+html[data-lang="en"] .manuscript-quote .quote-translation {
+  text-justify: inter-word;
+  hyphens: auto;
+  -webkit-hyphens: auto;
+}
+
+.manuscript-quote .quote-sig {
+  margin: 0;
+  font-family: var(--serif-latin);
+  font-size: 0.96875rem;
+  color: var(--muted);
+  text-align: left;
+}
+
+/* About page */
+.section-heading {
+  margin: 2.1rem 0 0.9rem;
+  font-family: var(--sans-ui);
+  font-size: 0.90625rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.sources-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.sources-list li {
+  margin: 0 0 0.6rem;
+  padding-left: 1.25rem;
+  position: relative;
+  font-family: var(--serif-latin);
+  font-size: 1.09375rem;
+  line-height: 1.6;
+  color: var(--ink-soft);
+}
+
+.sources-list li::before {
+  content: "–";
+  position: absolute;
+  left: 0;
+  color: var(--muted);
+}
+
+.sources-list a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--link-line);
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+  transition: color 0.15s ease, text-decoration-color 0.15s ease;
+}
+
+.sources-list a:hover {
+  color: var(--ink);
+  text-decoration-color: var(--ink);
+}
+
+@media (max-width: 640px) {
+  .masthead {
+    padding-top: 1.25rem;
+  }
+
+  .sheet {
+    padding: 2.75rem 1.25rem 10rem;
+  }
+
+  .manuscript-quote {
+    margin-left: 0;
+    padding: 0.95rem 1.15rem;
+  }
+}
