@@ -22,7 +22,7 @@ Fossils 是一款基于 Git 的命令行工具，为学生、作家、研究者�
 
 Fossils 对已 Commit 的内容进行签名，再通过 [OpenTimestamps](https://opentimestamps.org/) 将这些信息锚定到比特币区块链上。跨设备同步时，Fossils 将作品打包成 Git bundle，再用 `age` 加密。需要对外分享时，你可以只公开证明，也可以从当初存证的快照中选择要披露的文件。
 
-[试试看。](https://boarn3d.github.io/Fossils/try/)
+[试试看。](https://boarn3d.github.io/Fossils/try/) · [No. 11.668](https://boarn3d.github.io/Fossils/no-11.668/)
 
 ## 设计哲学
 
