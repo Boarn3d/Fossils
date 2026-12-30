@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import io
 import json
 import os
+import re
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -19,7 +22,7 @@ from fossils.git import ConfigError, Repo, TreeEntry
 from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF
-from fossils.search import format_search_report, search_repo, write_search_csv
+from fossils.search import _CSV_COLUMNS, format_search_report, search_repo, write_search_csv
 from fossils.signing import derive_public_key, public_key_fingerprint
 from fossils.stamp import stamp, update_pending
 
@@ -421,3 +424,38 @@ def test_search_single_digest_ignores_unrelated_corrupt_record_and_worktree_pend
     assert Path(p_wt.source) == wt_repo.common_dir / "fossils" / "pending" / pending_rep.request_id
     assert not p_wt.source.startswith(".git/")
 
+
+def test_attach_proofs_workflow_csv_columns_match_search_contract() -> None:
+    """`.github/workflows/attach-proofs.yml` only reads CSV columns emitted by `fossils search --csv`."""
+    workflow = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "attach-proofs.yml"
+    text = workflow.read_text(encoding="utf-8")
+    match = re.search(r"python - <<'PY'\n(.*?)\n[ \t]*PY\b", text, re.DOTALL)
+    assert match is not None
+    tree = ast.parse(textwrap.dedent(match.group(1)), filename=str(workflow))
+
+    keys: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "row"
+            and node.func.attr == "get"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            keys.add(node.args[0].value)
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "row"
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+        ):
+            keys.add(node.slice.value)
+
+    assert keys, "expected at least one CSV row column lookup in attach-proofs.yml"
+    assert keys <= set(_CSV_COLUMNS), (
+        f"unknown CSV columns in attach-proofs.yml: {sorted(keys - set(_CSV_COLUMNS))}"
+    )

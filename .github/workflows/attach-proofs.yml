@@ -101,7 +101,7 @@ jobs:
               for row in csv.DictReader(handle):
                   if row.get("signer_fingerprint") != signer_fp:
                       continue
-                  block_raw = (row.get("bitcoin_block") or "").strip()
+                  block_raw = (row.get("block_height") or "").strip()
                   if not block_raw.isdigit():
                       continue
                   block_height = int(block_raw)
