@@ -688,3 +688,76 @@ def test_render_epush_and_epull_notices_do_not_contradict() -> None:
     assert "pushed work only" not in text
     assert "remote proofs were left untouched." in text
     assert "\n\nwarning: HEAD is detached, not on configured [sync].work_branch 'main'" in text
+
+
+def test_standalone_verify_and_export_succeed_without_git_while_repo_cmd_fails(
+    tmp_path: Path,
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Standalone `verify` and `export --work --proof` work without `git`; repo commands still fail."""
+    import shutil
+    import subprocess
+
+    monkeypatch.chdir(tmp_git_repo)
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
+    oid = commit_files(tmp_git_repo, {"a.md": b"alpha\n", "b.md": b"beta\n"}, "v1")
+    backend = FakeOtsBackend(block_height=890000, confirmed=True)
+    _patch_ots(monkeypatch, backend)
+    target_digest, _ = admit_commit_for_test(
+        tmp_git_repo, oid, ssh_ed25519_key, backend, block_height=890000
+    )
+
+    bundle_dir = tmp_path / "bundle"
+    code, _ = _run_json(capsys, ["export", oid, str(bundle_dir), "--json"])
+    assert code == 0
+
+    orig_which = shutil.which
+    orig_run = subprocess.run
+
+    def _run_without_git(
+        cmd: list[str], *args: object, **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        if cmd and cmd[0] == "git":
+            raise FileNotFoundError("git")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: None if cmd == "git" else orig_which(cmd))
+    monkeypatch.setattr(subprocess, "run", _run_without_git)
+
+    # Standalone verify succeeds without git.
+    code, verify_res = _run_json(
+        capsys, ["verify", str(bundle_dir / "proof"), str(bundle_dir / "work"), "--json"]
+    )
+    assert code == 0
+    assert verify_res["data"]["digest_hex"] == target_digest
+    assert verify_res["data"]["work_verified"] is True
+
+    # Standalone export --work --proof succeeds without git.
+    re_export_dir = tmp_path / "re_export"
+    code, export_res = _run_json(
+        capsys,
+        [
+            "export",
+            "--work",
+            str(bundle_dir / "work"),
+            "--proof",
+            str(bundle_dir / "proof"),
+            str(re_export_dir),
+            "--only",
+            "a.md",
+            "--json",
+        ],
+    )
+    assert code == 0
+    assert export_res["data"]["digest_hex"] == target_digest
+    assert export_res["data"]["selective"] is True
+    assert export_res["data"]["file_count"] == 1
+
+    # Repo-requiring command still exits 1 with error.type == "error".
+    code, err_res = _run_json(capsys, ["config", "path", "--json"])
+    assert code == 1
+    assert err_res["error"]["type"] == "error"
+    assert "git executable not found in PATH" in err_res["error"]["message"]

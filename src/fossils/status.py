@@ -213,6 +213,8 @@ def _compute_sync_state(repo: Repo, local_ref: str, remote_ref: str) -> SyncStat
 
 def collect_status(cwd: Path | None = None) -> StatusReport:
     """Collect a read-only, offline status report for the current directory."""
+    if shutil.which("git") is None:
+        return StatusReport(in_repo=False, tools=_probe_tools())
     try:
         repo = Repo.open(cwd=cwd)
     except ConfigError:
