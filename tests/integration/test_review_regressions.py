@@ -236,7 +236,7 @@ def test_05_gset_fast_forward_blocks_proof_deletion(
     assert rec1 is not None
 
     # Create a child commit of rec1 with an empty tree (fast-forward descendant dropping h1!).
-    empty_child = _git(dev_a, "commit-tree", repo_a.empty_tree_oid(), "-p", rec1, "-m", "drop")
+    empty_child = _git(dev_a, "commit-tree", repo_a.mktree([]), "-p", rec1, "-m", "drop")
     with pytest.raises(VerificationError, match="G-Set violation"):
         RecordsCommit.load(repo_a, rec1).merge_from(
             RecordsCommit.load(repo_a, empty_child),

@@ -346,7 +346,7 @@ def test_fsck_local_and_remote_reject_gset_history_proof_stripping(
     # Craft a fast-forward descendant of RECORDS_REF that drops all proofs (empty tip tree).
     rec1 = repo_a.resolve_ref(RECORDS_REF)
     assert rec1 is not None
-    stripped = repo_a.commit_tree(repo_a.empty_tree_oid(), [rec1], "drop proofs")
+    stripped = repo_a.commit_tree(repo_a.mktree([]), [rec1], "drop proofs")
     repo_a.update_refs_atomic([(RECORDS_REF, stripped, rec1)])
 
     # 1. fsck --local (both strict and --offline) rejects the stripped records history!

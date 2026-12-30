@@ -197,7 +197,7 @@ def test_normalize_snapshot_tree_reuses_unchanged_and_rebuilds_only_affected(
 
 def test_validate_normalized_snapshot_rejects_empty_subtrees(tmp_git_repo: Path) -> None:
     repo = Repo.open(tmp_git_repo)
-    empty_oid = repo.empty_tree_oid()
+    empty_oid = repo.mktree([])
     blob_oid = repo.hash_object_write(b"hello\n")
 
     # Valid empty root snapshot tree (0 files) is accepted and returns an empty MerkleTree.
@@ -1111,7 +1111,7 @@ def test_select_earliest_proof_picks_earliest_and_fails_closed(
         mat_b.signed_ots,
     )
     bad_trees = [
-        repo.empty_tree_oid(),
+        repo.mktree([]),
         repo.mktree([TreeEntry("040000", "tree", valid_leaf, b"not-hex64")]),
         repo.mktree([TreeEntry("100644", "blob", blob_oid, pid_a_bytes)]),
         _wrap(
@@ -1505,7 +1505,7 @@ def test_align_digests_and_normalize_snapshot_tree_agree_on_canonical_rules(
     """`align_digests_to_commits` ranks newest commits first, places unmatched last, and matches normalized 100755 trees."""
     repo = Repo.open(tmp_git_repo)
     blob_oid = repo.hash_object_write(b"#!/bin/sh\necho hi\n")
-    empty_oid = repo.empty_tree_oid()
+    empty_oid = repo.mktree([])
 
     sub_755 = repo.mktree([TreeEntry("100755", "blob", blob_oid, b"run.sh")])
     nested_empty = repo.mktree([TreeEntry("040000", "tree", empty_oid, b"inner")])
@@ -1596,7 +1596,7 @@ def test_records_map_proof_blobs_immutability_and_snapshot_single_pass_validatio
 
     with pytest.raises(VerificationError, match="snapshot digest mismatch"):
         validate_normalized_snapshot(repo, canon_root, "0" * 64)
-    empty_parent = repo.mktree([TreeEntry("040000", "tree", repo.empty_tree_oid(), b"empty")])
+    empty_parent = repo.mktree([TreeEntry("040000", "tree", repo.mktree([]), b"empty")])
     with pytest.raises(VerificationError, match="empty subtree"):
         validate_normalized_snapshot(repo, empty_parent, canon_hex)
     exec_tree = repo.mktree([TreeEntry("100755", "blob", blob_oid, b"run.sh")])
@@ -1616,5 +1616,42 @@ def test_records_map_proof_blobs_immutability_and_snapshot_single_pass_validatio
         )
         with pytest.raises(VerificationError, match="unsupported tree mode"):
             validate_normalized_snapshot(repo, canon_root, canon_hex)
+
+
+def test_records_rejects_empty_proofs_scheme_tree(tmp_git_repo: Path) -> None:
+    """An empty `proofs/merkle-v1/` container must be rejected fail-closed so it cannot poison merges."""
+    repo = Repo.open(tmp_git_repo)
+    empty = repo.mktree([])
+    empty_scheme = repo.mktree([TreeEntry("040000", "tree", empty, b"merkle-v1")])
+    evil_root = repo.mktree(
+        [
+            TreeEntry("040000", "tree", empty_scheme, b"proofs"),
+            TreeEntry("040000", "tree", empty_scheme, b"snapshots"),
+        ]
+    )
+    evil_commit = repo.commit_tree(evil_root, [], "empty scheme container")
+
+    with pytest.raises(VerificationError, match="must contain at least one digest"):
+        load_records_map(repo, evil_commit)
+    with pytest.raises(VerificationError, match="cannot build empty proofs tree"):
+        build_proofs_subtree(repo, {})
+
+
+def test_validate_normalized_snapshot_is_read_only_and_wraps_corrupt_tree(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`validate_normalized_snapshot` never invokes `mktree` and converts tree read errors into `VerificationError`."""
+    repo = Repo.open(tmp_git_repo)
+    blob_oid = repo.hash_object_write(b"read-only\n")
+    snap_oid = repo.mktree([TreeEntry("100644", "blob", blob_oid, b"a.md")])
+    snap_hex = digest_hex(merkle_from_tree(repo, snap_oid).root)
+
+    monkeypatch.setattr(Repo, "mktree", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not write ODB")))
+    tree = validate_normalized_snapshot(repo, snap_oid, snap_hex)
+    assert digest_hex(tree.root) == snap_hex
+
+    with pytest.raises(VerificationError, match="cannot read snapshot tree"):
+        validate_normalized_snapshot(repo, blob_oid, snap_hex)
 
 

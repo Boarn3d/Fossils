@@ -293,7 +293,7 @@ def test_e12_e13_e14_e15_e16_e17_e18_e19_records_degradation_strict_precedence_a
     # for BOTH existing device B and fresh empty device C!
     cur_rec_a = repo_a.resolve_ref(RECORDS_REF)
     assert cur_rec_a is not None
-    stripped_commit = repo_a.commit_tree(repo_a.empty_tree_oid(), [cur_rec_a], "drop all proofs")
+    stripped_commit = repo_a.commit_tree(repo_a.mktree([]), [cur_rec_a], "drop all proofs")
     repo_a.update_refs_atomic([(RECORDS_REF, stripped_commit, cur_rec_a)])
     with pytest.raises(VerificationError, match="G-Set violation"):
         epush(repo_a, Config.from_repo(repo_a))

@@ -955,8 +955,8 @@ class Repo:
         return proc.stdout.strip().decode("ascii")
 
     def empty_tree_oid(self) -> str:
-        """Return the canonical empty tree OID for this repo (SHA-1 and SHA-256 compatible)."""
-        return self.mktree([])
+        """Return the read-only empty tree OID for this repo's object format (no ODB write)."""
+        return hash_tree_entries((), 32 if self.object_format() == "sha256" else 20)
 
     def hash_object_write(self, data: bytes) -> str:
         """Store raw bytes as a Git blob object and return its OID."""

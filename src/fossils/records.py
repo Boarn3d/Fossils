@@ -189,10 +189,7 @@ def compute_proof_id(materials: ProofMaterials) -> str:
 
 def list_record_digests(repo: Repo) -> set[str]:
     """Return all valid 64-hex `merkle-v1` digest keys under `refs/fossils/records`."""
-    records_oid = repo.resolve_ref(RECORDS_REF)
-    if records_oid is None:
-        return set()
-    scheme_oid = repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}")
+    scheme_oid = repo.resolve_ref(f"{RECORDS_REF}:proofs/{DIGEST_SCHEME}/")
     if scheme_oid is None:
         return set()
     return {
@@ -205,10 +202,7 @@ def list_record_digests(repo: Repo) -> set[str]:
 
 def count_record_proofs(repo: Repo) -> dict[str, int]:
     """Return `{m_hex: proof_count}` for valid 64-hex proof directories under `refs/fossils/records`."""
-    records_oid = repo.resolve_ref(RECORDS_REF)
-    if records_oid is None:
-        return {}
-    scheme_oid = repo.resolve_ref(f"{records_oid}:proofs/{DIGEST_SCHEME}")
+    scheme_oid = repo.resolve_ref(f"{RECORDS_REF}:proofs/{DIGEST_SCHEME}/")
     if scheme_oid is None:
         return {}
     counts: dict[str, int] = {}
@@ -288,10 +282,7 @@ class AlignedDigest:
 
 def _load_snapshot_tree_oids(repo: Repo) -> dict[str, str]:
     """Return `{m_hex: snap_tree_oid}` from `refs/fossils/records` snapshots, if present."""
-    records_oid = repo.resolve_ref(RECORDS_REF)
-    if records_oid is None:
-        return {}
-    snaps_oid = repo.resolve_ref(f"{records_oid}:snapshots/{DIGEST_SCHEME}")
+    snaps_oid = repo.resolve_ref(f"{RECORDS_REF}:snapshots/{DIGEST_SCHEME}/")
     if snaps_oid is None:
         return {}
     return {
@@ -455,14 +446,23 @@ def _normalize_tree_dag_oids(
     return out
 
 
-def _normalize_tree_recursive(repo: Repo, tree_oid: str, empty_oid: str) -> str:
+def _normalize_tree_recursive(
+    repo: Repo,
+    tree_oid: str,
+    empty_oid: str,
+    dag: Mapping[str, list[TreeEntry]],
+    memo: dict[str, str],
+) -> str:
+    if (cached := memo.get(tree_oid)) is not None:
+        return cached
+
     changed = False
     normalized: list[TreeEntry] = []
 
-    for entry in repo.ls_tree(tree_oid):
+    for entry in dag[tree_oid]:
         norm = _normalize_snapshot_entry(entry)
         if norm.obj_type == "tree":
-            sub_oid = _normalize_tree_recursive(repo, norm.oid, empty_oid)
+            sub_oid = _normalize_tree_recursive(repo, norm.oid, empty_oid, dag, memo)
             if sub_oid == empty_oid:
                 changed = True
                 continue
@@ -474,7 +474,9 @@ def _normalize_tree_recursive(repo: Repo, tree_oid: str, empty_oid: str) -> str:
                 changed = True
             normalized.append(norm)
 
-    return tree_oid if not changed else repo.mktree(normalized)
+    result = tree_oid if not changed else repo.mktree(normalized)
+    memo[tree_oid] = result
+    return result
 
 
 def normalize_snapshot_tree(repo: Repo, tree_oid: str) -> str:
@@ -482,8 +484,9 @@ def normalize_snapshot_tree(repo: Repo, tree_oid: str) -> str:
     resolved_tree = repo.resolve_ref(f"{tree_oid}^{{tree}}")
     if resolved_tree is None:
         raise VerificationError(f"cannot resolve tree object: {tree_oid!r}")
+    dag = repo.read_tree_dag([resolved_tree])
     try:
-        return _normalize_tree_recursive(repo, resolved_tree, repo.empty_tree_oid())
+        return _normalize_tree_recursive(repo, resolved_tree, repo.empty_tree_oid(), dag, {})
     except RecursionError as exc:
         raise VerificationError("snapshot tree is too deep") from exc
 
@@ -625,7 +628,10 @@ def _scan_proofs_subtree(
     proofs_tree_oid: str,
 ) -> tuple[dict[str, dict[str, str]], dict[tuple[str, str], dict[bytes, str]]]:
     """Parse an entire `proofs/` tree in ONE `git ls-tree -r -t -z` subprocess."""
-    entries = repo.ls_tree_recursive_with_trees(proofs_tree_oid)
+    try:
+        entries = repo.ls_tree_recursive_with_trees(proofs_tree_oid)
+    except FossilsError as exc:
+        raise VerificationError(f"cannot read proofs/ tree: {exc}") from exc
     seen_scheme = False
     proofs: dict[str, dict[str, str]] = {}
     blobs_by_m: dict[str, dict[str, dict[bytes, str]]] = {}
@@ -660,6 +666,8 @@ def _scan_proofs_subtree(
 
     if not seen_scheme:
         raise VerificationError(f"expected single directory {_SCHEME_BYTES!r} under proofs/")
+    if not proofs:
+        raise VerificationError(f"proofs/{DIGEST_SCHEME}/ must contain at least one digest")
     blob_oids: dict[tuple[str, str], dict[bytes, str]] = {}
     for m_hex, pid_map in proofs.items():
         m_blobs = blobs_by_m.get(m_hex, {})
@@ -746,6 +754,8 @@ def read_proofs_subtree_batch(
 
 def build_proofs_subtree(repo: Repo, proofs_by_hash: Mapping[str, Mapping[str, str]]) -> str:
     """Build a `proofs/` tree (`merkle-v1/<M>/<proof-id>`) from `{M: {proof_id: tree_oid}}`."""
+    if not proofs_by_hash:
+        raise VerificationError("cannot build empty proofs tree")
     m_entries: list[TreeEntry] = []
     for m_hex in sorted(proofs_by_hash):
         pid_map = proofs_by_hash[m_hex]
@@ -892,7 +902,7 @@ def _merge_rmaps(base: RecordsMap, extra: RecordsMap) -> tuple[RecordsMap, bool]
 
 def _build_records_tree(repo: Repo, rmap: RecordsMap) -> str:
     if not rmap.snapshots and not rmap.proofs:
-        return repo.empty_tree_oid()
+        return repo.mktree([])
     if set(rmap.snapshots) != set(rmap.proofs):
         raise VerificationError("cannot build records tree with mismatched snapshot/proof keys")
 
@@ -920,7 +930,11 @@ def validate_normalized_snapshot(
     """Validate that a snapshot tree contains only canonical `100644` blobs and non-empty `040000` subtrees matching `expected_hex`, returning its `MerkleTree`."""
     empty_oid = repo.empty_tree_oid()
     leaf_entries: list[TreeEntry] = []
-    for entry in repo.ls_tree_recursive_with_trees(snap_tree_oid):
+    try:
+        entries = repo.ls_tree_recursive_with_trees(snap_tree_oid)
+    except FossilsError as exc:
+        raise VerificationError(f"cannot read snapshot tree {snap_tree_oid}: {exc}") from exc
+    for entry in entries:
         if entry.obj_type == "tree":
             if entry.mode != "040000":
                 raise VerificationError(
@@ -1150,7 +1164,7 @@ def ensure_records_root(repo: Repo) -> str:
     if existing is not None:
         return existing
 
-    root_commit = repo.commit_tree(repo.empty_tree_oid(), [], "fossils: initialize records")
+    root_commit = repo.commit_tree(repo.mktree([]), [], "fossils: initialize records")
     try:
         repo.update_refs_atomic([(RECORDS_REF, root_commit, None)])
         return root_commit

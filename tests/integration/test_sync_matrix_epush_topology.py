@@ -46,7 +46,7 @@ def _expected_outcome(mode: str, work_rel: str, records_rel: str) -> tuple[str, 
 
 
 def _commit_empty_records_child(repo: Repo, parent: str | None, msg: str) -> str:
-    empty_tree = repo.empty_tree_oid()
+    empty_tree = repo.mktree([])
     parents = [parent] if parent is not None else []
     return repo.commit_tree(empty_tree, parents, msg)
 
