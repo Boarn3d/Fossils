@@ -191,6 +191,7 @@ def _cmd_publish(args: argparse.Namespace) -> PublishOutcome:
         publish_all=args.publish_all,
         remote=args.remote,
         branch=args.branch,
+        message=args.message,
     )
     target_remote = args.remote if args.remote is not None else config.publish_remote
     display_target = redact_url(target_remote) if target_remote else result.remote_url
@@ -475,6 +476,12 @@ def _build_parser(*, raise_on_error: bool = False) -> argparse.ArgumentParser:
     pub_p.add_argument("--all", dest="publish_all", action="store_true", help="Publish all proofs")
     pub_p.add_argument("--remote", default=None, help="Target Git remote name or URL")
     pub_p.add_argument("--branch", default=None, help="Target public branch")
+    pub_p.add_argument(
+        "-m",
+        "--message",
+        default=None,
+        help="Optional commit message on the public proofs branch (defaults to 'fossils: publish proofs').",
+    )
 
     export_p = add_cmd(
         "export",

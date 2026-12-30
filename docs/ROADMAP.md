@@ -55,17 +55,17 @@ Continuous simplification, invariant tightening, and hardening passes ("spring c
 - Ongoing passes across core modules (`sync.py`, `records.py`, `cli.py`, `ots/verifier.py`, `git.py`, `stamp.py`) to flatten flows, unify batched Git plumbing, enforce valid-by-construction boundaries (`RecordsCommit`, `PendingReceipt`), and delete dead paths without speculative abstractions (see [docs/dev/REFACTOR.md](./dev/REFACTOR.md)).
 - Keep architecture guardrails (`tests/unit/test_guardrails.py`) and cross-version golden vectors tight as the codebase evolves.
 
-### 6. Workflow QoL Polish
+### 6. Workflow QoL Polish *(Ongoing)*
 
 Refine day-to-day ergonomics strictly from real usage:
 
-- Clearer recovery hints in CLI errors and readable summaries across daily commands (inline TTY verification progress already landed).
-- Documentation-level automation recipes (e.g., scheduled `fossils stamp --update --strict` and reusable release-proof workflows) while keeping Fossils itself daemon-free.
+- Clearer recovery hints in CLI errors, readable daily command summaries, inline TTY verification progress, and explicit opt-in public commit labels (`fossils publish -m/--message`, keeping `"fossils: publish proofs"` as the zero-leakage default).
+- Keep Fossils daemon-free and avoid unnecessary local scheduler/cron setup: Bitcoin block heights are locked in when OTS calendars anchor them, so running `fossils stamp --update` opportunistically on the next session (or via CI for automated releases) is sufficient.
 
 ### 7. Extreme Edge-Case Hardening & Pre-`v1.0` Freeze
 
 - **Hardening, chaos & scale stress testing *(Completed)***: Verified OS-level crash/fault injection (`SIGKILL`, `ENOSPC`, read-only repos, `EXDEV`, multi-process `fcntl`/`msvcrt` locking), hostile host `git config`/hooks and non-ASCII/linked-worktree/SHA-256 Git edge cases, adversarial network/JSON/OTS/inclusion payloads, and large-scale numerical stress (`100k` files, `10k` proofs, `1,000` encrypted deltas, `256 MiB` streaming).
-- **`v1.0` contract freeze review**: Final audit of on-disk formats (`fossils-v2`, `merkle-v1`, `fossils-inclusion-v2`, encrypted sync layout), CLI flags, `--json` envelopes, configuration keys, and exit codes before declaring `v1.0` stability.
+- **`v1.0` contract freeze review *(Completed)***: Audited and pinned on-disk formats (`fossils-v2`, `merkle-v1`, `fossils-inclusion-v2`, encrypted sync layout, durable vs. local runtime boundaries), CLI flags, `--json` schema v1 envelopes & exact key-set tests ([docs/dev/CLI_CONTRACT.md](./dev/CLI_CONTRACT.md)), `search --csv` columns, configuration keys, and exit codes. Remaining release step for `v1.0.0`: bake in real-world usage and bump package classifier from `Beta` to `Production/Stable`.
 
 ---
 

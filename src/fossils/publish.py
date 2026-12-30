@@ -252,6 +252,7 @@ def publish_proofs(
     publish_all: bool = False,
     remote: str | None = None,
     branch: str | None = None,
+    message: str | None = None,
     ots_backend: OtsBackend | None = None,
 ) -> PublishResult:
     """Strictly verify local proofs and publish them onto an independent public Git branch."""
@@ -259,6 +260,12 @@ def publish_proofs(
         raise ConfigError("--all cannot be combined with a version")
     if not publish_all and version is None:
         raise ConfigError("specify a <version> to publish or pass --all")
+
+    commit_message = "fossils: publish proofs"
+    if message is not None:
+        if "\x00" in message or not message.strip():
+            raise ConfigError("--message must be a non-empty string without NUL bytes")
+        commit_message = message.strip()
 
     target_url, target_branch = _resolve_publish_target(
         repo, config, remote=remote, branch=branch, push=True
@@ -330,7 +337,7 @@ def publish_proofs(
 
         parent_oid = remote_tip.commit_oid if remote_tip is not None else None
         parents = [parent_oid] if parent_oid is not None else []
-        new_commit = pub_repo.commit_tree(new_root_tree, parents, "fossils: publish proofs")
+        new_commit = pub_repo.commit_tree(new_root_tree, parents, commit_message)
         pub_repo.push_ref(
             target_url,
             f"{new_commit}:refs/heads/{target_branch}",

@@ -1105,3 +1105,55 @@ def test_audit_public_branch_rejects_tampered_gitattributes_and_publish_heals_it
     audit = audit_public_branch(repo, cfg, strict_ots=False, ots_backend=backend)
     assert audit.proof_count == 1
 
+
+def test_publish_message_option_default_custom_and_validation(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`publish -m/--message` sets an explicit public commit message while keeping default zero-leakage."""
+    dev = _init_repo(tmp_path / "dev")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        publish_remote=bare_git_repo,
+        publish_branch="proofs",
+    )
+    backend = FakeOtsBackend(confirmed=True)
+    c1 = _commit_file(dev, "ch1.md", b"chapter 1\n", "private draft subject")
+    _git(dev, "tag", "v0.1")
+    _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=899300)
+
+    c2 = _commit_file(dev, "ch2.md", b"chapter 2\n", "second secret draft")
+    _git(dev, "tag", "v0.2")
+    _admit_commit(dev, c2, ssh_ed25519_key, backend, block_height=899301)
+
+    monkeypatch.setattr("fossils.publish.build_ots_backend", lambda _cfg=None: backend)
+    monkeypatch.chdir(dev)
+
+    # 1. Without -m: commit message stays generic (never leaks private tag/subject).
+    assert main(["publish", "v0.1"]) == 0
+    capsys.readouterr()
+    assert _git(bare_git_repo, "log", "-1", "--format=%B", "refs/heads/proofs").strip() == (
+        "fossils: publish proofs"
+    )
+
+    # 2. With -m: explicit public message is written verbatim (trimmed).
+    custom_msg = f"Release v0.2 ({c2[:7]}) — 第二章"
+    assert main(["publish", "v0.2", "-m", f"  {custom_msg}  "]) == 0
+    capsys.readouterr()
+    assert _git(bare_git_repo, "log", "-1", "--format=%B", "refs/heads/proofs").strip() == custom_msg
+    head_before = _git(bare_git_repo, "rev-parse", "refs/heads/proofs")
+
+    # 3. Re-publishing already-present proof with -m is a no-op (no empty commit).
+    assert main(["publish", "v0.2", "--message", "ignored noop"]) == 0
+    assert "up to date:" in capsys.readouterr().out
+    assert _git(bare_git_repo, "rev-parse", "refs/heads/proofs") == head_before
+
+    # 4. Empty/whitespace or NUL-byte messages fail closed with exit 2.
+    for bad_msg in ("", "   \n\t ", "bad\x00msg"):
+        assert main(["publish", "v0.2", "-m", bad_msg]) == 2
+        assert "--message" in capsys.readouterr().err
+
