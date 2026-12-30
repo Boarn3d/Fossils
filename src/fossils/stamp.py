@@ -41,14 +41,14 @@ from fossils.records import (
     ProofMaterials,
     collect_tree_fingerprints,
     commit_admitted_proof,
+    compute_proof_id,
     read_bounded_regular_file,
     read_proof_dir,
     validate_digest_merkle_v1,
-    verify_proof_materials,
 )
 from fossils.signing import (
+    AuthorPublicKey,
     derive_public_key,
-    normalize_public_key,
     public_key_fingerprint,
     sign_digest,
     trusted_fingerprint_set,
@@ -158,12 +158,12 @@ class PendingReceipt:
             raise VerificationError(
                 f"meta.json digest_hex {meta_hex} does not match {DIGEST_FILENAME} {m_hex}"
             )
-        if materials.author_pub != normalize_public_key(materials.author_pub):
-            raise VerificationError("author.pub must be strictly normalized without comments")
-        signer_fp = public_key_fingerprint(materials.author_pub)
-        if trusted_fps is not None and signer_fp not in trusted_fps:
-            raise VerificationError(f"untrusted author public key fingerprint: {signer_fp}")
-        verify_signature(materials.digest_merkle_v1, materials.author_pub, materials.work_sig)
+        author_key = AuthorPublicKey.parse_strict(materials.author_pub)
+        if trusted_fps is not None and author_key.fingerprint not in trusted_fps:
+            raise VerificationError(
+                f"untrusted author public key fingerprint: {author_key.fingerprint}"
+            )
+        author_key.verify_signature(materials.digest_merkle_v1, materials.work_sig)
         ots_tree = parse_ots_proof(
             materials.signed_ots,
             expected_signed_sha256=hashlib.sha256(materials.signed_bytes).digest(),
@@ -188,9 +188,30 @@ class PendingReceipt:
             pending_ref=pending_ref,
             commit_oid=commit_oid,
             digest_hex=m_hex,
-            signer_fingerprint=signer_fp,
+            signer_fingerprint=author_key.fingerprint,
             materials=materials,
         )
+
+    def verify_upgraded_ots(
+        self,
+        upgraded_ots: bytes,
+        *,
+        ots_backend: OtsBackend,
+    ) -> tuple[ProofMaterials, str, int]:
+        """Verify newly upgraded OTS bytes against this already-verified receipt."""
+        candidate = ProofMaterials(
+            digest_merkle_v1=self.materials.digest_merkle_v1,
+            author_pub=self.materials.author_pub,
+            work_sig=self.materials.work_sig,
+            signed_ots=upgraded_ots,
+        )
+        # Offline structure precheck: pending receipts fail fast without contacting bitcoind.
+        ots_backend.inspect_structure(
+            candidate.signed_ots,
+            expected_signed_sha256=hashlib.sha256(candidate.signed_bytes).digest(),
+        )
+        ots_res = ots_backend.verify_strict(candidate.signed_bytes, candidate.signed_ots)
+        return candidate, compute_proof_id(candidate), ots_res.block_height
 
 
 def _pending_root(repo: Repo) -> Path:
@@ -351,29 +372,15 @@ def _advance_pending_item(
             trusted_fps=trusted_fps,
         )
         upgraded_ots = backend.upgrade(receipt.materials.signed_ots)
-        candidate = ProofMaterials(
-            digest_merkle_v1=receipt.materials.digest_merkle_v1,
-            author_pub=receipt.materials.author_pub,
-            work_sig=receipt.materials.work_sig,
-            signed_ots=upgraded_ots,
-        )
-        # Offline structure precheck: pending receipts fail fast without contacting bitcoind.
-        backend.inspect_structure(
-            candidate.signed_ots,
-            expected_signed_sha256=hashlib.sha256(candidate.signed_bytes).digest(),
-        )
-        m_hex, proof_id, ots_res = verify_proof_materials(
-            candidate,
-            trusted_fps=trusted_fps,
+        candidate, proof_id, block_height = receipt.verify_upgraded_ots(
+            upgraded_ots,
             ots_backend=backend,
-            strict_ots=True,
         )
-        block_height = ots_res.block_height
         commit_admitted_proof(
             repo,
             commit_oid=receipt.commit_oid,
             materials=candidate,
-            m_hex=m_hex,
+            m_hex=receipt.digest_hex,
             proof_id=proof_id,
         )
     except PendingOtsError:
@@ -388,7 +395,7 @@ def _advance_pending_item(
         repo.update_refs_atomic([(receipt.pending_ref, None, "")])
     rmtree_force(req_dir, ignore_errors=True)
     return AdmittedProof(
-        digest_hex=m_hex,
+        digest_hex=receipt.digest_hex,
         proof_id=proof_id,
         block_height=block_height,
         commit_oid=receipt.commit_oid,

@@ -39,10 +39,9 @@ from fossils.git import (
 from fossils.ots import MAX_OTS_BYTES, OtsBackend, OtsResult, build_ots_backend
 from fossils.progress import report_progress
 from fossils.signing import (
-    normalize_public_key,
+    AuthorPublicKey,
     public_key_fingerprint,
     trusted_fingerprint_set,
-    verify_signature,
 )
 
 ProofVerifier: TypeAlias = OtsBackend
@@ -79,12 +78,25 @@ _SUBJECT_MAX_CHARS = 60
 
 @dataclass(frozen=True)
 class ProofMaterials:
-    """The four immutable files comprising a single `fossils-v2` proof."""
+    """The four immutable, size-bounded files comprising a single `fossils-v2` proof."""
 
     digest_merkle_v1: bytes
     author_pub: bytes
     work_sig: bytes
     signed_ots: bytes
+
+    def __post_init__(self) -> None:
+        for fname, data in (
+            (DIGEST_FILENAME, self.digest_merkle_v1),
+            ("author.pub", self.author_pub),
+            ("work.sig", self.work_sig),
+            ("signed.ots", self.signed_ots),
+        ):
+            max_bytes = PROOF_MAX_SIZES[fname]
+            if len(data) > max_bytes:
+                raise VerificationError(
+                    f"proof file {fname!r} size {len(data)} exceeds maximum allowed {max_bytes} bytes"
+                )
 
     @property
     def signed_bytes(self) -> bytes:
@@ -491,20 +503,6 @@ def normalize_snapshot_tree(repo: Repo, tree_oid: str) -> str:
         raise VerificationError("snapshot tree is too deep") from exc
 
 
-def _validate_proof_sizes(materials: ProofMaterials) -> None:
-    for fname, data in (
-        (DIGEST_FILENAME, materials.digest_merkle_v1),
-        ("author.pub", materials.author_pub),
-        ("work.sig", materials.work_sig),
-        ("signed.ots", materials.signed_ots),
-    ):
-        max_bytes = PROOF_MAX_SIZES[fname]
-        if len(data) > max_bytes:
-            raise VerificationError(
-                f"proof file {fname!r} size {len(data)} exceeds maximum allowed {max_bytes} bytes"
-            )
-
-
 def verify_proof_materials(
     materials: ProofMaterials,
     *,
@@ -515,7 +513,6 @@ def verify_proof_materials(
     expected_pid: str | None = None,
 ) -> tuple[str, str, OtsResult]:
     """Verify digest, public key format/trust, OpenSSH signature, and OTS attestation."""
-    _validate_proof_sizes(materials)
     m_hex = validate_digest_merkle_v1(materials.digest_merkle_v1)
     if expected_m is not None and m_hex != expected_m:
         raise VerificationError(
@@ -526,15 +523,13 @@ def verify_proof_materials(
         raise VerificationError(
             f"proof-id {proof_id} does not match directory name {expected_pid}"
         )
-    if materials.author_pub != normalize_public_key(materials.author_pub):
-        raise VerificationError("author.pub must be strictly normalized without comments")
+    author_key = AuthorPublicKey.parse_strict(materials.author_pub)
+    if trusted_fps is not None and author_key.fingerprint not in trusted_fps:
+        raise VerificationError(
+            f"untrusted author public key fingerprint: {author_key.fingerprint}"
+        )
 
-    if trusted_fps is not None:
-        fp = public_key_fingerprint(materials.author_pub)
-        if fp not in trusted_fps:
-            raise VerificationError(f"untrusted author public key fingerprint: {fp}")
-
-    verify_signature(materials.digest_merkle_v1, materials.author_pub, materials.work_sig)
+    author_key.verify_signature(materials.digest_merkle_v1, materials.work_sig)
 
     if strict_ots:
         ots_result = ots_backend.verify_strict(materials.signed_bytes, materials.signed_ots)
@@ -811,7 +806,6 @@ def load_records_map(repo: Repo, treeish: str) -> RecordsMap:
 
 def write_proof_tree(repo: Repo, materials: ProofMaterials) -> str:
     """Store the 4 canonical proof blobs and return their `100644` leaf tree OID."""
-    _validate_proof_sizes(materials)
     blobs = {
         b"author.pub": materials.author_pub,
         _DIGEST_FILENAME_BYTES: materials.digest_merkle_v1,

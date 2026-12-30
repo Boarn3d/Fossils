@@ -741,17 +741,17 @@ def test_publish_all_incremental_verifies_only_new_proofs(
     assert init_backend.verify_strict_calls == 3
     assert not any("snapshots" in spec for spec in touched_specs)
 
-    from fossils import records as records_mod
+    from fossils.signing import AuthorPublicKey
 
-    real_verify_sig = records_mod.verify_signature
+    real_verify_sig = AuthorPublicKey.verify_signature
     sig_calls = 0
 
-    def _spy_verify_sig(digest_m1: bytes, author_pub: bytes, work_sig: bytes) -> None:
+    def _spy_verify_sig(self: AuthorPublicKey, digest_m1: bytes, work_sig: bytes) -> None:
         nonlocal sig_calls
         sig_calls += 1
-        real_verify_sig(digest_m1, author_pub, work_sig)
+        real_verify_sig(self, digest_m1, work_sig)
 
-    monkeypatch.setattr(records_mod, "verify_signature", _spy_verify_sig)
+    monkeypatch.setattr(AuthorPublicKey, "verify_signature", _spy_verify_sig)
 
     # Repeat `publish --all` with no new proofs runs zero OTS or ssh-keygen checks.
     offline_backend = FakeOtsBackend(no_bitcoin_node=True)

@@ -1342,12 +1342,6 @@ class WorkRepo(Repo):
             if line.strip()
         )
 
-    def _normalize_local_target(self, target: str) -> str:
-        _validate_remote_url(target)
-        if is_local_path(target):
-            return _validate_remote_url(str(self.resolve_path(target).resolve()))
-        return target
-
     def resolve_remote_url(self, remote_or_url: str, *, push: bool = False) -> str:
         """Resolve a Git remote alias (fetch or push URL) or raw URL into a validated target."""
         _require_safe_arg(
@@ -1363,12 +1357,12 @@ class WorkRepo(Repo):
             else ["remote", "get-url", "--", remote_or_url]
         )
         proc = self._git(cmd, check=False)
-        target = (
+        target = _validate_remote_url(
             proc.stdout.decode("utf-8", errors="surrogateescape").strip()
             if proc.returncode == 0
             else remote_or_url
         )
-        return self._normalize_local_target(target)
+        return str(self.resolve_path(target).resolve()) if is_local_path(target) else target
 
     def resolve_sync_remote_url(self, remote_or_url: str) -> str:
         """Resolve a sync remote URL, rejecting remotes with split fetch/push URLs."""

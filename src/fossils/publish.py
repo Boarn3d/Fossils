@@ -81,7 +81,8 @@ def _resolve_publish_target(
         raise ConfigError(
             "no publish branch specified and [publish].branch is not configured"
         )
-    repo.validate_branch_name(target_branch, "publish branch")
+    if branch is not None:
+        repo.validate_branch_name(target_branch, "publish branch")
     return repo.resolve_remote_url(target_remote, push=push), target_branch
 
 

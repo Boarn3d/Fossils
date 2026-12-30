@@ -49,7 +49,6 @@ from fossils.records import (
     select_earliest_proof,
     validate_digest_merkle_v1,
     validate_normalized_snapshot,
-    verify_proof_materials,
     write_proof_tree,
 )
 from fossils.signing import (
@@ -804,26 +803,21 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
     cfg = Config.from_repo(repo)
     backend = FakeOtsBackend(block_height=808000, confirmed=False)
     mat = _make_materials(tmp_git_repo, c1, ssh_ed25519_key, block_height=808000)
-    trusted = frozenset({public_key_fingerprint(mat.author_pub)})
 
-    oversized_ots = ProofMaterials(
-        digest_merkle_v1=mat.digest_merkle_v1,
-        author_pub=mat.author_pub,
-        work_sig=mat.work_sig,
-        signed_ots=b"x" * (PROOF_MAX_SIZES["signed.ots"] + 1),
-    )
-    oversized_sig = ProofMaterials(
-        digest_merkle_v1=mat.digest_merkle_v1,
-        author_pub=mat.author_pub,
-        work_sig=b"x" * (PROOF_MAX_SIZES["work.sig"] + 1),
-        signed_ots=mat.signed_ots,
-    )
-
-    for bad in (oversized_ots, oversized_sig):
-        with pytest.raises(VerificationError, match="exceeds maximum allowed"):
-            verify_proof_materials(bad, trusted_fps=trusted, ots_backend=backend, strict_ots=True)
-        with pytest.raises(VerificationError, match="exceeds maximum allowed"):
-            write_proof_tree(repo, bad)
+    with pytest.raises(VerificationError, match="exceeds maximum allowed"):
+        ProofMaterials(
+            digest_merkle_v1=mat.digest_merkle_v1,
+            author_pub=mat.author_pub,
+            work_sig=mat.work_sig,
+            signed_ots=b"x" * (PROOF_MAX_SIZES["signed.ots"] + 1),
+        )
+    with pytest.raises(VerificationError, match="exceeds maximum allowed"):
+        ProofMaterials(
+            digest_merkle_v1=mat.digest_merkle_v1,
+            author_pub=mat.author_pub,
+            work_sig=b"x" * (PROOF_MAX_SIZES["work.sig"] + 1),
+            signed_ots=mat.signed_ots,
+        )
 
     # Exact-limit signed.ots (1048576 bytes) must still pass the size check.
     exact_ots = ProofMaterials(
@@ -983,21 +977,16 @@ def test_batch_validate_merge_and_fail_closed(
         )
 
     # Oversized proof blob fails validate_proofs.
-    oversized_mat = ProofMaterials(
-        digest_merkle_v1=batch_materials[(h2, pid2)].digest_merkle_v1,
-        author_pub=batch_materials[(h2, pid2)].author_pub,
-        work_sig=b"x" * (PROOF_MAX_SIZES["work.sig"] + 1),
-        signed_ots=batch_materials[(h2, pid2)].signed_ots,
-    )
-    oversized_pid = compute_proof_id(oversized_mat)
+    base_mat = batch_materials[(h2, pid2)]
+    oversized_pid = "a" * 64
     oversized_leaf = repo.mktree(
         [
             TreeEntry("100644", "blob", repo.hash_object_write(data), name)
             for name, data in (
-                (b"author.pub", oversized_mat.author_pub),
-                (b"digest.merkle-v1", oversized_mat.digest_merkle_v1),
-                (b"signed.ots", oversized_mat.signed_ots),
-                (b"work.sig", oversized_mat.work_sig),
+                (b"author.pub", base_mat.author_pub),
+                (b"digest.merkle-v1", base_mat.digest_merkle_v1),
+                (b"signed.ots", base_mat.signed_ots),
+                (b"work.sig", b"x" * (PROOF_MAX_SIZES["work.sig"] + 1)),
             )
         ]
     )

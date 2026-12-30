@@ -264,8 +264,8 @@ def encrypt_stream_to_tree(
     identities: Sequence[str] = (),
     chunk_size_bytes: int,
     age_bin: str = "age",
-) -> None:
-    """Encrypt `src_stream` with `age`, writing either a single file or `000001.part` directory."""
+) -> tuple[Path, ...]:
+    """Encrypt `src_stream` with `age`, returning `(target,)` or ordered `.part` paths."""
     if not recipients and not identities:
         raise ConfigError("no age identities or recipients configured")
     if chunk_size_bytes <= 0:
@@ -341,6 +341,9 @@ def encrypt_stream_to_tree(
                     with contextlib.suppress(OSError):
                         backup.replace(target)
                 raise
+        if chunked:
+            return tuple(target / f"{i:06d}.part" for i in range(1, part_num + 1))
+        return (target,)
 
 
 def decrypt_git_blobs_to_file(

@@ -513,25 +513,21 @@ def _is_valid_pkg_entry(entry: TreeEntry) -> bool:
     )
 
 
-def _store_encrypted_entry(outer_repo: Repo, pkg_path: Path) -> TreeEntry:
-    """Write a generated ciphertext file or `.part` directory into bare `outer_repo`."""
-    name_b = pkg_path.name.encode("ascii")
-    if pkg_path.is_file() and not pkg_path.is_symlink():
-        return TreeEntry("100644", "blob", outer_repo.hash_files_write([pkg_path])[0], name_b)
-    if pkg_path.is_dir() and not pkg_path.is_symlink():
-        items: list[tuple[str, Path]] = []
-        for child in pkg_path.iterdir():
-            if child.is_symlink() or not child.is_file():
-                raise FossilsError(f"unexpected entry in generated ciphertext dir: {child}")
-            items.append((child.name, child))
-        parts = ordered_part_items(items, str(pkg_path))
-        oids = outer_repo.hash_files_write(parts)
-        part_entries = [
-            TreeEntry("100644", "blob", oid, part.name.encode("ascii"))
-            for part, oid in zip(parts, oids, strict=True)
-        ]
-        return TreeEntry("040000", "tree", outer_repo.mktree(part_entries), name_b)
-    raise FossilsError(f"missing generated ciphertext output: {pkg_path}")
+def _store_encrypted_entry(
+    outer_repo: Repo,
+    name: str,
+    part_paths: tuple[Path, ...],
+) -> TreeEntry:
+    """Write generated ciphertext file or ordered `.part` files into bare `outer_repo`."""
+    name_b = name.encode("ascii")
+    oids = outer_repo.hash_files_write(part_paths)
+    if len(part_paths) == 1:
+        return TreeEntry("100644", "blob", oids[0], name_b)
+    part_entries = [
+        TreeEntry("100644", "blob", oid, part.name.encode("ascii"))
+        for part, oid in zip(part_paths, oids, strict=True)
+    ]
+    return TreeEntry("040000", "tree", outer_repo.mktree(part_entries), name_b)
 
 
 def _create_verified_encrypted_bundle(
@@ -546,7 +542,7 @@ def _create_verified_encrypted_bundle(
     chunk_size_bytes: int,
     age_bin: str,
     verify_standalone: bool = False,
-) -> Path:
+) -> tuple[Path, ...]:
     """Build bundle, verify heads (and standalone importability for full), and encrypt."""
     tmp_bundle = dest_dir / f".plain-{pkg_name}.bundle"
     try:
@@ -573,7 +569,7 @@ def _create_verified_encrypted_bundle(
                         )
                 verify_repo.fsck_full()
         with tmp_bundle.open("rb") as bundle_stream:
-            encrypt_stream_to_tree(
+            return encrypt_stream_to_tree(
                 bundle_stream,
                 dest_dir,
                 pkg_name,
@@ -584,7 +580,6 @@ def _create_verified_encrypted_bundle(
             )
     finally:
         tmp_bundle.unlink(missing_ok=True)
-    return dest_dir / pkg_name
 
 
 def _create_recipients_commit(repo: Repo, targets_digest: str) -> str:
@@ -734,7 +729,7 @@ def _epush_full(
 
             staged_bundle_rec = _create_recipients_commit(repo, targets_digest)
             with session.stage_ref(BUNDLE_RECIPIENTS_REF, staged_bundle_rec):
-                pkg_path = _create_verified_encrypted_bundle(
+                part_paths = _create_verified_encrypted_bundle(
                     repo,
                     [session.work_ref, RECORDS_REF, BUNDLE_RECIPIENTS_REF],
                     {
@@ -750,7 +745,7 @@ def _epush_full(
                     age_bin=config.age_bin,
                     verify_standalone=True,
                 )
-            new_entry = _store_encrypted_entry(outer_repo, pkg_path)
+            new_entry = _store_encrypted_entry(outer_repo, "base.age", part_paths)
 
         new_outer_tree = outer_repo.mktree([new_entry])
         new_outer_oid = _push_outer_commit(
@@ -887,7 +882,7 @@ def _epush_delta(
             bundle_args.extend([RECORDS_REF, f"^{remote_records}"])
             expected_heads.add((new_records_to_push, RECORDS_REF))
 
-        pkg_path = _create_verified_encrypted_bundle(
+        part_paths = _create_verified_encrypted_bundle(
             repo,
             bundle_args,
             expected_heads,
@@ -899,7 +894,7 @@ def _epush_delta(
             age_bin=config.age_bin,
             verify_standalone=False,
         )
-        new_entry = _store_encrypted_entry(outer_repo, pkg_path)
+        new_entry = _store_encrypted_entry(outer_repo, pkg_name, part_paths)
 
     new_delta_tree = outer_repo.mktree([*(pkg.entry for pkg in prev_outer.deltas), new_entry])
     new_outer_tree = outer_repo.mktree(
@@ -1258,10 +1253,7 @@ def epull(
                 # already-synced repo.
                 new_baseline: tuple[str, str] | None = None
                 if is_fresh_sync or is_new_remote_base:
-                    if sealed_targets_digest is None:
-                        raise VerificationError(
-                            "base.age missing sealed recipient baseline (refs/fossils/recipients)"
-                        )
+                    assert sealed_targets_digest is not None
                     new_baseline = (new_outer.base.entry.oid, sealed_targets_digest)
                     effective_baseline = new_baseline
                 session.commit_pulled_tracking(

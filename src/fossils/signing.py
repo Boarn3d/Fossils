@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from fossils.config import Config
@@ -93,6 +94,61 @@ def _parse_ed25519_key(raw: bytes) -> tuple[bytes, bytes]:
     return _KEY_TYPE + b" " + key_b64 + b"\n", blob
 
 
+def _fingerprint_from_blob(blob: bytes) -> str:
+    digest_b64 = base64.b64encode(hashlib.sha256(blob).digest()).rstrip(b"=").decode("ascii")
+    return f"SHA256:{digest_b64}"
+
+
+@dataclass(frozen=True)
+class AuthorPublicKey:
+    """Strictly normalized OpenSSH Ed25519 public key (valid by construction)."""
+
+    raw: bytes
+    fingerprint: str
+
+    @classmethod
+    def parse_strict(cls, raw: bytes) -> AuthorPublicKey:
+        """Parse and enforce strictly normalized `ssh-ed25519 <base64>\\n` bytes."""
+        normalized, blob = _parse_ed25519_key(raw)
+        if raw != normalized:
+            raise VerificationError(
+                "author.pub must be strictly normalized (`ssh-ed25519 <base64>\\n` without comment)"
+            )
+        return cls(raw=normalized, fingerprint=_fingerprint_from_blob(blob))
+
+    def verify_signature(self, digest_bytes: bytes, work_sig: bytes) -> None:
+        """Verify a detached OpenSSH signature against this validated key and `digest_bytes`."""
+        if not work_sig:
+            raise VerificationError("empty signature")
+
+        with tempfile.TemporaryDirectory(prefix="fossils-verify-") as tmpdir:
+            tmp_path = Path(tmpdir)
+            allowed = tmp_path / "allowed_signers"
+            sig_file = tmp_path / "work.sig"
+            allowed.write_bytes(b"writer " + self.raw)
+            sig_file.write_bytes(work_sig)
+
+            proc = _run_ssh_keygen(
+                [
+                    "-Y",
+                    "verify",
+                    "-f",
+                    str(allowed),
+                    "-I",
+                    "writer",
+                    "-n",
+                    SIGNATURE_NAMESPACE,
+                    "-s",
+                    str(sig_file),
+                ],
+                input_bytes=digest_bytes,
+            )
+
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise VerificationError(f"OpenSSH signature verification failed: {stderr}")
+
+
 def normalize_public_key(raw: bytes) -> bytes:
     """Validate and normalize an OpenSSH Ed25519 public key to `ssh-ed25519 <base64>\\n`."""
     normalized, _ = _parse_ed25519_key(raw)
@@ -102,8 +158,7 @@ def normalize_public_key(raw: bytes) -> bytes:
 def public_key_fingerprint(author_pub: bytes) -> str:
     """Return the OpenSSH `SHA256:...` fingerprint of an Ed25519 public key (pure Python)."""
     _, blob = _parse_ed25519_key(author_pub)
-    digest_b64 = base64.b64encode(hashlib.sha256(blob).digest()).rstrip(b"=").decode("ascii")
-    return f"SHA256:{digest_b64}"
+    return _fingerprint_from_blob(blob)
 
 
 def _read_normalized_pub_file(pub_path: Path) -> bytes:
@@ -230,37 +285,4 @@ def sign_digest(digest_bytes: bytes, signing_key: Path) -> bytes:
 
 def verify_signature(digest_bytes: bytes, author_pub: bytes, work_sig: bytes) -> None:
     """Verify a detached OpenSSH signature against normalized `author_pub` and `digest_bytes`."""
-    normalized = normalize_public_key(author_pub)
-    if author_pub != normalized:
-        raise VerificationError(
-            "author.pub must be strictly normalized (`ssh-ed25519 <base64>\\n` without comment)"
-        )
-    if not work_sig:
-        raise VerificationError("empty signature")
-
-    with tempfile.TemporaryDirectory(prefix="fossils-verify-") as tmpdir:
-        tmp_path = Path(tmpdir)
-        allowed = tmp_path / "allowed_signers"
-        sig_file = tmp_path / "work.sig"
-        allowed.write_bytes(b"writer " + normalized)
-        sig_file.write_bytes(work_sig)
-
-        proc = _run_ssh_keygen(
-            [
-                "-Y",
-                "verify",
-                "-f",
-                str(allowed),
-                "-I",
-                "writer",
-                "-n",
-                SIGNATURE_NAMESPACE,
-                "-s",
-                str(sig_file),
-            ],
-            input_bytes=digest_bytes,
-        )
-
-    if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise VerificationError(f"OpenSSH signature verification failed: {stderr}")
+    AuthorPublicKey.parse_strict(author_pub).verify_signature(digest_bytes, work_sig)
