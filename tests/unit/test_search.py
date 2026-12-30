@@ -79,7 +79,22 @@ def test_search_bidirectional_local_confirmed_pending_and_csv(
     # 4. CSV export via CLI (`--csv -` and `--csv <file>`), plus symlink refusal.
     monkeypatch.chdir(tmp_git_repo)
     assert main(["search", c1[:8], "--csv", "-"]) == 0
-    rows = list(csv.DictReader(io.StringIO(capsys.readouterr().out)))
+    reader = csv.DictReader(io.StringIO(capsys.readouterr().out))
+    assert reader.fieldnames == [
+        "digest_hex",
+        "digest_merkle_v1",
+        "commit_oid",
+        "commit_short",
+        "tags",
+        "commit_date",
+        "commit_subject",
+        "proof_status",
+        "proof_id",
+        "signer_fingerprint",
+        "block_height",
+        "proof_source",
+    ]
+    rows = list(reader)
     assert len(rows) == 1
     assert rows[0]["digest_hex"] == m1
     assert rows[0]["commit_short"] == c1[:8]

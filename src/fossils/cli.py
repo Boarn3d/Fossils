@@ -11,6 +11,7 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import NoReturn
 
 from fossils import __version__
 from fossils.config import Config, annotate_config
@@ -312,10 +313,55 @@ def _cmd_search(args: argparse.Namespace) -> object:
 # -- CLI argument parser (each subcommand binds its handler & `--json` support in one place) --
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+_JSON_COMMANDS: frozenset[str] = frozenset(
+    {
+        "status",
+        "config",
+        "stamp",
+        "epush",
+        "epull",
+        "publish",
+        "export",
+        "verify",
+        "fsck",
+        "search",
+    }
+)
+
+
+class _UsageError(Exception):
+    """Internal signal for argparse usage errors when `--json` output was requested."""
+
+
+class _CliParser(argparse.ArgumentParser):
+    """ArgumentParser that converts usage errors into `_UsageError` when `--json` is active."""
+
+    def __init__(self, *args: object, raise_on_error: bool = False, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self._raise_on_error = raise_on_error
+
+    def error(self, message: str) -> NoReturn:
+        if self._raise_on_error:
+            raise _UsageError(message)
+        super().error(message)
+
+
+def _json_error_command(raw_argv: list[str]) -> str | None:
+    """Return the JSON-capable command name if `--json` was passed before `--`."""
+    before_dd = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
+    if "--json" not in before_dd:
+        return None
+    for token in before_dd:
+        if not token.startswith("-"):
+            return token if token in _JSON_COMMANDS else None
+    return None
+
+
+def _build_parser(*, raise_on_error: bool = False) -> argparse.ArgumentParser:
+    parser = _CliParser(
         prog="fossils",
         description="Git-based work timestamping, encrypted sync, and proof publishing.",
+        raise_on_error=raise_on_error,
     )
     parser.add_argument("--version", action="version", version=f"fossils {__version__}")
 
@@ -340,6 +386,7 @@ def _build_parser() -> argparse.ArgumentParser:
             name,
             help=help_text,
             parents=[json_parent] if supports_json else [],
+            raise_on_error=raise_on_error,
         )
         sub.set_defaults(handler=handler)
         return sub
@@ -587,9 +634,23 @@ def _terminal_progress() -> Iterator[None]:
 def main(argv: list[str] | None = None) -> int:
     """Run the Fossils CLI and return the process exit code."""
     _configure_safe_stdio()
-    parser = _build_parser()
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    json_err_cmd = _json_error_command(raw_argv)
+    parser = _build_parser(raise_on_error=json_err_cmd is not None)
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(raw_argv)
+    except _UsageError as err:
+        assert json_err_cmd is not None
+        print(
+            render_error(
+                command=json_err_cmd,
+                exit_code=ConfigError.exit_code,
+                message=str(err),
+                as_json=True,
+            ),
+            file=sys.stdout,
+        )
+        return ConfigError.exit_code
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 1
 

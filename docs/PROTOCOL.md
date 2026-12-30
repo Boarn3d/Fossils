@@ -62,6 +62,7 @@ digest.merkle-v1 = "merkle-v1:" || base64(raw_root) || "\n"          # 55 bytes
       || frame(signed.ots)
   ))
   ```
+- **Protocol file size bounds (fail-closed)**: `digest.merkle-v1` ≤ 64 bytes (exact valid wire size: 55 bytes), `author.pub` ≤ 1 KiB (1,024 bytes), `work.sig` ≤ 64 KiB (65,536 bytes), `signed.ots` ≤ 1 MiB (1,048,576 bytes).
 
 ### 2.3 Selective File-Level Disclosure (`proof/inclusion.json`)
 
@@ -120,11 +121,25 @@ refs/fossils/records
 
 The public branch never contains `snapshots/`, `inclusion.json`, work content, or private commit history.
 
+### 2.5 Cross-Version Durable Contracts vs. Local Runtime State
+
+To keep long-term storage and verification stable across Fossils upgrades, the protocol explicitly separates **cross-version durable formats** from **local rebuildable or ephemeral runtime state**:
+
+- **Cross-version durable contracts** (frozen across `v1.x`):
+  - Local formal records commit/tree format at `refs/fossils/records` (`snapshots/merkle-v1/<M>/` and `proofs/merkle-v1/<M>/<proof-id>/`);
+  - Public proofs branch layout (`.gitattributes`, `README.md`, `VERIFY.md`, `proofs/merkle-v1/<M>/<proof-id>/`);
+  - Standalone export bundle layout (`work/`, `proof/`, `VERIFY.md`, optional `proof/inclusion.json` in `fossils-inclusion-v2`);
+  - Encrypted sync outer branch layout (`base.age`, `delta/NNNNNN.age`, `NNNNNN.part`, sealed `refs/fossils/recipients` -> `recipients.sha256`).
+- **Local runtime / rebuildable internal state** (not archival formats; never published or uploaded):
+  - `.git/fossils/pending/<request-id>/` (ephemeral unconfirmed OTS requests + `meta.json`) and `refs/fossils/pending/<request-id>`;
+  - `.git/fossils/outer_cache.git` (rebuildable bare sync cache) and `.git/fossils/*.lock` (process locks);
+  - Local tracking and temporary Git refs: `refs/fossils/remote/{work,records,recipients}`, `refs/fossils/synced/{head,work-branch}`, `refs/fossils/outer/<branch>`, and transient `refs/fossils/tmp/*`.
+
 ---
 
 ## 3. Encrypted Multi-Device Sync (`epush` / `epull`)
 
-> For the exhaustive state-space and edge-case decision matrices covering `epush` and `epull`, see [SYNC_MATRIX.md](./SYNC_MATRIX.md).
+> For the exhaustive state-space and edge-case decision matrices covering `epush` and `epull`, see [docs/dev/SYNC_MATRIX.md](./dev/SYNC_MATRIX.md).
 
 ### 3.1 Outer Encrypted Branch Layout
 

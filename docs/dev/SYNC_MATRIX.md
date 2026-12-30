@@ -1,6 +1,6 @@
 # Encrypted Sync State-Space Matrix (`epush` / `epull`)
 
-This document defines the formal state-space and transition specification for Fossils encrypted sync (`fossils epush` and `fossils epull`). It is scoped strictly to the sync subsystem (orthogonal workflows such as `stamp`, `export`, and `publish` are specified in [PROTOCOL.md](./PROTOCOL.md)).
+This document defines the formal state-space and transition specification for Fossils encrypted sync (`fossils epush` and `fossils epull`). It is scoped strictly to the sync subsystem (orthogonal workflows such as `stamp`, `export`, and `publish` are specified in [PROTOCOL.md](../PROTOCOL.md)).
 
 Every table maps **1-to-1** to a dedicated integration test file under `tests/integration/`, and every numbered cell ID (`A01`, `B01`, …) corresponds directly to a test case.
 

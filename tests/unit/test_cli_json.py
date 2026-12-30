@@ -76,7 +76,8 @@ def test_config_json_actions_redaction_and_error(
     # Re-running `config init --json` fails with structured JSON error and exit 2.
     code, res = _run_json(capsys, ["config", "init", "--json"])
     assert code == 2
-    assert "data" not in res
+    assert set(res) == {"schema_version", "fossils_version", "ok", "command", "exit_code", "error"}
+    assert set(res["error"]) == {"type", "message"}
     assert res["error"]["type"] == "config_error"
     assert "already exists" in res["error"]["message"]
 
@@ -147,6 +148,28 @@ def test_status_json_outside_repo_and_untruncated_full_ids(
     code, res = _run_json(capsys, ["status", "--json"])
     assert code == 0
     data = res["data"]
+    assert set(data) == {
+        "in_repo",
+        "repo_root",
+        "config_path",
+        "config_exists",
+        "work_branch",
+        "tools",
+        "signing_key_exists",
+        "signing_key_fingerprint",
+        "effective_trusted_fingerprints",
+        "proof_count",
+        "confirmed",
+        "pending",
+        "work_sync",
+        "records_sync",
+    }
+    assert set(data["tools"][0]) == {"name", "available", "version", "error"}
+    assert set(data["confirmed"][0]) == {"digest_hex", "proof_count", "commit"}
+    assert set(data["confirmed"][0]["commit"]) == {"oid", "tree_oid", "date_iso", "tags", "subject"}
+    assert set(data["pending"][0]) == {"request_id", "digest_hex", "commit_oid", "commit", "unreadable"}
+    assert set(data["work_sync"]) == {"state", "ahead", "behind"}
+    assert set(data["records_sync"]) == {"state", "ahead", "behind"}
     assert data["in_repo"] is True
     assert data["work_branch"] == "main"
     assert data["proof_count"] == 7
@@ -256,23 +279,42 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
         capsys, ["export", "v1.0", str(export_dir), "--only", "笔记/草稿.md", "--json"]
     )
     assert code == 0
+    assert set(res["data"]) == {
+        "dest",
+        "digest_hex",
+        "proof_id",
+        "block_height",
+        "file_count",
+        "total_files",
+        "selective",
+    }
     assert res["data"]["digest_hex"] == target_digest
     assert res["data"]["selective"] is True
     assert res["data"]["file_count"] == 1
     assert res["data"]["total_files"] == 2
-    assert "digest_merkle_v1" not in res["data"]
 
     code, res = _run_json(
         capsys,
         ["verify", str(export_dir / "proof"), str(export_dir / "work" / "笔记" / "草稿.md"), "--json"],
     )
     assert code == 0
+    assert set(res["data"]) == {
+        "digest_hex",
+        "proof_id",
+        "author_fingerprint",
+        "block_height",
+        "block_time",
+        "verified_by",
+        "work_verified",
+        "work_mode",
+        "verified_files",
+        "total_files",
+        "matched_path",
+    }
     assert res["data"]["digest_hex"] == target_digest
     assert res["data"]["work_verified"] is True
     assert res["data"]["work_mode"] == "selective"
     assert res["data"]["matched_path"] == "笔记/草稿.md"
-    assert "local_trusted" not in res["data"]
-    assert "digest_merkle_v1" not in res["data"]
 
     code, res = _run_json(
         capsys,
@@ -290,13 +332,19 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
     # 4. search (Unicode commit subject round-trip) + --csv mutual exclusion.
     code, res = _run_json(capsys, ["search", "v1.0", "--json"])
     assert code == 0
-    assert "batch" not in res["data"]
+    assert set(res["data"]) == {"query", "entries"}
     assert len(res["data"]["entries"]) == 1
+    assert set(res["data"]["entries"][0]) == {"digest_hex", "commits", "proofs"}
+    assert set(res["data"]["entries"][0]["proofs"][0]) == {
+        "status",
+        "proof_id",
+        "signer_fingerprint",
+        "block_height",
+        "source",
+    }
     assert res["data"]["entries"][0]["digest_hex"] == target_digest
     assert res["data"]["entries"][0]["commits"][0]["subject"] == "中文草稿 café"
     assert res["data"]["entries"][0]["proofs"][0]["block_height"] == 860000
-    assert "bitcoin_block" not in res["data"]["entries"][0]["proofs"][0]
-    assert "digest_merkle_v1" not in res["data"]["entries"][0]
 
     code, res = _run_json(capsys, ["search", "v1.0", "--csv", "-", "--json"])
     assert code == 2
@@ -305,12 +353,35 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
     # 5. publish + fsck.
     code, res = _run_json(capsys, ["publish", "v1.0", "--json"])
     assert code == 0
+    assert set(res["data"]) == {
+        "remote_url",
+        "branch",
+        "commit_oid",
+        "published_paths",
+        "nothing_to_publish",
+    }
     assert res["data"]["branch"] == "proofs"
     assert res["data"]["nothing_to_publish"] is False
     assert len(res["data"]["published_paths"]) == 1
 
     code, res = _run_json(capsys, ["fsck", "--local", "--publish", "--offline", "--json"])
     assert code == 0
+    assert set(res["data"]) == {"offline_ots", "ots_source", "skipped", "local", "remote", "publish"}
+    assert set(res["data"]["local"]) == {
+        "object_format",
+        "records_present",
+        "snapshot_count",
+        "proof_count",
+        "pending_healthy",
+        "work_commit_date",
+    }
+    assert set(res["data"]["publish"]) == {
+        "remote_url",
+        "branch",
+        "commit_oid",
+        "snapshot_count",
+        "proof_count",
+    }
     assert res["data"]["offline_ots"] is True
     assert res["data"]["local"]["proof_count"] == 1
     assert res["data"]["remote"] is None
@@ -347,6 +418,18 @@ def test_epush_and_epull_json_and_conflict_error(
     monkeypatch.chdir(dev_a)
     code, res = _run_json(capsys, ["epush", "--json"])
     assert code == 0
+    assert set(res["data"]) == {
+        "mode",
+        "nothing_to_push",
+        "outer_commit",
+        "package_name",
+        "work_oid",
+        "records_oid",
+        "records_untouched",
+        "work_branch",
+        "current_branch",
+        "pending_ids",
+    }
     assert res["data"]["mode"] == "full"
     assert res["data"]["nothing_to_push"] is False
     assert res["data"]["work_branch"] == "main"
@@ -384,6 +467,20 @@ def test_epush_and_epull_json_and_conflict_error(
     assert code == 0
     assert res["data"]["local"] is None
     assert res["data"]["publish"] is None
+    assert set(res["data"]["remote"]) == {
+        "remote_url",
+        "remote_branch",
+        "outer_commit",
+        "delta_count",
+        "inner_object_format",
+        "work_oid",
+        "records_oid",
+        "work_commit_date",
+        "snapshot_count",
+        "proof_count",
+        "work_relation",
+        "records_relation",
+    }
     assert res["data"]["remote"]["remote_branch"] == "main"
     assert res["data"]["remote"]["delta_count"] == 0
     assert res["data"]["remote"]["work_relation"] == "synced"
@@ -391,6 +488,15 @@ def test_epush_and_epull_json_and_conflict_error(
     monkeypatch.chdir(dev_b)
     code, res = _run_json(capsys, ["epull", "--json"])
     assert code == 0
+    assert set(res["data"]) == {
+        "outer_commit",
+        "skipped_download",
+        "records_status",
+        "work_status",
+        "untrusted_fingerprints",
+        "deferred_reason",
+        "recipients_mismatch",
+    }
     assert res["data"]["work_status"] == "checked_out"
     assert res["data"]["skipped_download"] is False
 
@@ -495,6 +601,44 @@ def test_json_corruption_reporting_and_runtime_boundaries(
     # 3. Raw unredacted `Config` fails closed instead of bypassing `Config.redacted_dict()`.
     with pytest.raises(TypeError, match="unsupported JSON value type"):
         render_result(Config(remote="https://u:secret@example.com/r.git"), command="config", as_json=True)
+
+
+def test_json_argparse_usage_errors_emit_json_envelope(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI usage errors on JSON-capable commands emit schema-v1 JSON on stdout with exit 2."""
+    # Missing required positional argument.
+    code, res = _run_json(capsys, ["verify", "--json"])
+    assert code == 2
+    assert res["command"] == "verify"
+    assert res["error"]["type"] == "config_error"
+    assert "proof_dir" in res["error"]["message"]
+
+    # Mutually exclusive flags.
+    code, res = _run_json(capsys, ["epush", "--full", "--delta", "--json"])
+    assert code == 2
+    assert res["command"] == "epush"
+    assert res["error"]["type"] == "config_error"
+    assert "not allowed with" in res["error"]["message"]
+
+    # Unknown option caught by root parser.
+    code, res = _run_json(capsys, ["status", "--unknown-flag", "--json"])
+    assert code == 2
+    assert res["command"] == "status"
+    assert res["error"]["type"] == "config_error"
+    assert "--unknown-flag" in res["error"]["message"]
+
+    # `--help` with `--json` still prints help and exits 0 cleanly.
+    assert main(["status", "--json", "--help"]) == 0
+    help_cap = capsys.readouterr()
+    assert "usage:" in help_cap.out
+    assert help_cap.err == ""
+
+    # Interactive `init` rejects `--json` on stderr as before.
+    assert main(["init", "--json"]) == 2
+    init_cap = capsys.readouterr()
+    assert init_cap.out == ""
+    assert "--json" in init_cap.err
 
 
 def test_render_epush_and_epull_notices_do_not_contradict() -> None:

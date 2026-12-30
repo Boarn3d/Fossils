@@ -165,12 +165,13 @@ Fossils 存证生命周期的最后一步是为证明更新时间戳。此后的
 
 - [安全说明](./docs/SECURITY.md) — 威胁模型、验证所依赖的假设，以及哪些元数据可能泄露。
 - [协议规范](./docs/PROTOCOL.md) — 证明格式、存储布局，以及如何在没有 Fossils 的情况下手动恢复数据。
-- [同步行为对照表](./docs/SYNC_MATRIX.md) — `epush` 和 `epull` 如何处理分支历史分歧、冲突和重试。
-- [边缘情况与压测表](./docs/HARDENING_MATRIX.md) — 事务崩溃恢复、敌意宿主环境、对抗性负载与规模压力基准。
+- [同步行为对照表](./docs/dev/SYNC_MATRIX.md) — `epush` 和 `epull` 如何处理分支历史分歧、冲突和重试。
+- [边缘情况与压测表](./docs/dev/HARDENING_MATRIX.md) — 事务崩溃恢复、敌意宿主环境、对抗性负载与规模压力基准。
 
 ### 开发者文档
 
 - [搭建开发环境](#开发) — 安装开发依赖，运行检查和测试。
+- [CLI 交互契约](./docs/dev/CLI_CONTRACT.md) — 面向脚本与插件的 `--json`（schema v1）、`--csv` 与退出码规范。
 - [架构与重构](./docs/dev/REFACTOR.md) — 设计原则及实现中的取舍。
 - [路线图](./docs/ROADMAP.md) — 开发工作的优先级和项目范围。
 

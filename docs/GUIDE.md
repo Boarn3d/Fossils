@@ -69,7 +69,7 @@ fossils config        # prints effective settings (including defaults)
 | `work_branch` | branch name | unset | Local Git branch synced by `epush` / `epull` (e.g. `"main"`). |
 | `remote` | remote name or URL | unset | Git remote hosting the encrypted outer repository (`base.age` + `delta/*.age`). |
 | `remote_branch` | branch name | unset | Branch name on the encrypted outer remote (e.g. `"main"`). |
-| `chunk_size_mib` | positive integer | `32` | Split encrypted bundle files larger than this threshold into `.partNNNNNN` chunks (keeps files well below Git host size limits such as GitHub's 100 MiB cap). |
+| `chunk_size_mib` | positive integer | `32` | Split encrypted bundle files larger than this threshold into `NNNNNN.part` chunks (e.g., `000001.part`), keeping files well below Git host size limits such as GitHub's 100 MiB cap. |
 
 ### `[publish]`
 
@@ -325,7 +325,9 @@ Every non-interactive command (`status`, `config`, `stamp`, `epush`, `epull`, `p
 }
 ```
 
-On runtime errors (`FossilsError`, `OSError`, or `KeyboardInterrupt`), `stdout` still receives a valid envelope with `"ok": false` and `"error": {"type": "...", "message": "..."}` (`config_error`, `verification_error`, `conflict_error`, `pending`, `interrupted`, or `error`). For `fossils stamp --update --strict --json`, non-zero exits include both `data` and `error` so callers do not lose admitted or remaining pending items. (`init` is interactive-only, and `search --json` cannot be combined with `--csv`.)
+On runtime or CLI usage errors (`FossilsError`, `OSError`, `KeyboardInterrupt`, or `argparse` flag/argument errors on JSON-capable commands), `stdout` still receives a valid envelope with `"ok": false` and `"error": {"type": "...", "message": "..."}` (`config_error`, `verification_error`, `conflict_error`, `pending`, `interrupted`, or `error`). For `fossils stamp --update --strict --json`, non-zero exits include both `data` and `error` so callers do not lose admitted or remaining pending items. (`init` is interactive-only and rejects `--json` on `stderr`; `search --json` cannot be combined with `--csv`.)
+
+For the full per-command `--json` field reference and `search --csv` column contract, see [docs/dev/CLI_CONTRACT.md](./dev/CLI_CONTRACT.md).
 
 ### Common situations
 
@@ -347,7 +349,7 @@ On runtime errors (`FossilsError`, `OSError`, or `KeyboardInterrupt`), `stdout` 
 | `fossils stamp [<commit>]` / `fossils stamp --update [--strict]` | Create a new timestamp request (default `HEAD`) without contacting calendars for unrelated pending items; use `--update` to upgrade and admit existing pending OTS receipts. `--update --strict` exits `0` when all pending items are admitted (or queue is empty), `5` when waiting for Bitcoin confirmation without errors, `1` on network/I/O errors, and `3` on corrupt receipts or verification/trust failures (`3` takes precedence over `1` and `5`) |
 | `fossils epush [--full [--force] \| --delta]` | Encrypt work + formal records Git bundles with `age` and push to the encrypted remote (fast-forward by default; `--full --force` replaces rewritten work history with lease check) |
 | `fossils epull [--strict] [<remote>]` | Fetch, decrypt, verify, and merge work + formal records from the encrypted remote (default recovers work even if records verification is deferred; `--strict` enforces verify-before-apply and leaves local `work_branch`, worktree, and `refs/fossils/records` untouched on any verification or worktree failure; individual ref updates use CAS, and a concurrent external Git lock on `refs/fossils/records` reports the partial state for idempotent retry) |
-| `fossils publish <version> [--remote <r>] [--branch <b>]`<br>`fossils publish --all [--remote <r>] [--branch <b>]` | Strictly verify and publish formal proofs to an independent public Git branch |
+| `fossils publish <version> [--remote <r>] [--branch <b>]`<br>`fossils publish --all [--remote <r>] [--branch <b>]` | Strictly verify and publish formal proofs to an independent public Git branch (`<version>` selects the earliest confirmed proof for that snapshot; `--all` publishes all local formal proofs) |
 | `fossils export <version> <dir> [--only <path>...] [--signer <fp>]`<br>`fossils export --work <dir> --proof <dir> <dest> [--only <path>...]` | Offline-verify and export full or selectively disclosed `work/`, `proof/`, and standalone `VERIFY.md` (from a Git repo or any plain folder + proof directory; `--signer` selects a specific trusted `SHA256:...` signer when a snapshot has multiple proofs) |
 | `fossils verify <proof_dir> [<work_path> \| --work <work_path>] [--require-signer <fp>...]` | Independently verify a proof directory and optionally verify a full `work/` snapshot, selectively disclosed `work/` subset, or single file (`--require-signer` fails with exit `3` unless the proof was signed by a listed `SHA256:...` fingerprint) |
 | `fossils search <target> [--proofs <dir>] [--csv <path\|->]` | Offline read-only bidirectional lookup between commits and proofs (accepts a proof file/directory, public `proofs/` tree, Git tag, or 8+ char commit/digest hex; does not cryptographically verify) |

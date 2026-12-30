@@ -153,12 +153,13 @@ Encrypted backups are recoverable with `git`, `age`, and your decryption key alo
 
 - [Security](./docs/SECURITY.md) — Threat model, verification assumptions, and metadata exposure.
 - [Protocol](./docs/PROTOCOL.md) — Proof formats, storage layout, and manual recovery without Fossils.
-- [Sync matrix](./docs/SYNC_MATRIX.md) — How `epush` and `epull` handle divergence, conflicts, and retries.
-- [Hardening matrix](./docs/HARDENING_MATRIX.md) — Crash recovery, hostile environments, adversarial payloads, and scale stress benchmarks.
+- [Sync matrix](./docs/dev/SYNC_MATRIX.md) — How `epush` and `epull` handle divergence, conflicts, and retries.
+- [Hardening matrix](./docs/dev/HARDENING_MATRIX.md) — Crash recovery, hostile environments, adversarial payloads, and scale stress benchmarks.
 
 ### For Developers
 
 - [Development setup](#development) — Install development dependencies and run the checks.
+- [CLI contract](./docs/dev/CLI_CONTRACT.md) — Machine-readable `--json` (schema v1), `--csv`, and exit-code specification.
 - [Architecture and refactoring](./docs/dev/REFACTOR.md) — Design principles and implementation trade-offs.
 - [Roadmap](./docs/ROADMAP.md) — Engineering priorities and project scope.
 

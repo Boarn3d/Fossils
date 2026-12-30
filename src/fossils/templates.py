@@ -289,7 +289,7 @@ while pending:
         else:
             raise ValueError(f"unsupported file type: {path}")
 
-expected_digest = read_regular_bounded(Path("proof/digest.merkle-v1"), 128)
+expected_digest = read_regular_bounded(Path("proof/digest.merkle-v1"), 64)
 if not DIGEST_RE.fullmatch(expected_digest):
     if b"\\r\\n" in expected_digest:
         raise ValueError("invalid digest.merkle-v1 format: CRLF line endings detected (re-clone with git clone -c core.autocrlf=false)")

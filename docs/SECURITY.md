@@ -2,7 +2,7 @@
 
 This document describes what Fossils enforces cryptographically and at the network/process boundary, alongside the non-obvious limits where users must make deliberate architectural trade-offs.
 
-For wire/storage formats and manual disaster recovery, see [docs/PROTOCOL.md](./PROTOCOL.md). For sync state transitions, see [docs/SYNC_MATRIX.md](./SYNC_MATRIX.md).
+For wire/storage formats and manual disaster recovery, see [docs/PROTOCOL.md](./PROTOCOL.md). For sync state transitions, see [docs/dev/SYNC_MATRIX.md](./dev/SYNC_MATRIX.md).
 
 ---
 
@@ -49,7 +49,7 @@ These are properties users often assume a timestamping or encrypted-backup tool 
    Fossils separates three distinct guarantees:
    - **Verify-before-apply**: Authoritative local state (`refs/heads/<work_branch>`, working tree, `refs/fossils/records`) is not modified when verification or worktree precondition checks fail (e.g. `epull --strict`).
    - **Per-object atomic updates**: Individual Git ref moves use compare-and-swap (`old_oid`), and `pending/` / `export` / cache swaps use staged directory renames.
-   - **No cross-object transaction or explicit `fsync`**: Updating working-tree files, `refs/heads/<work_branch>`, and `refs/fossils/records` is not a single multi-object ACID transaction (a concurrent external Git lock on `refs/fossils/records` during apply reports the partial state and retries idempotently; see `E19` in [docs/SYNC_MATRIX.md](./SYNC_MATRIX.md)), and Fossils does not issue explicit `fsync` barriers or override Git's `core.fsync`. Sudden hardware power-loss durability depends on the host OS, filesystem, and Git settings.
+   - **No cross-object transaction or explicit `fsync`**: Updating working-tree files, `refs/heads/<work_branch>`, and `refs/fossils/records` is not a single multi-object ACID transaction (a concurrent external Git lock on `refs/fossils/records` during apply reports the partial state and retries idempotently; see `E19` in [docs/dev/SYNC_MATRIX.md](./dev/SYNC_MATRIX.md)), and Fossils does not issue explicit `fsync` barriers or override Git's `core.fsync`. Sudden hardware power-loss durability depends on the host OS, filesystem, and Git settings.
 
 ---
 
