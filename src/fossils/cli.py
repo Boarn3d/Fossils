@@ -200,6 +200,8 @@ def _cmd_publish(args: argparse.Namespace) -> PublishOutcome:
 
 def _optional_repo_config() -> Config | None:
     """Load `.git/fossils/config.toml` if inside a Git repo; fail closed if config is invalid."""
+    if shutil.which("git") is None:
+        return None
     try:
         repo = Repo.open()
     except ConfigError:

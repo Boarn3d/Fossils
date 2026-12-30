@@ -123,6 +123,41 @@ def test_status_missing_tools_degrade_gracefully(
     assert "missing" in format_status(report2)
 
 
+def test_status_missing_git_reports_not_in_repo_and_git_unavailable(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    orig_which = shutil.which
+    orig_run = subprocess.run
+
+    def _run_without_git(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd and cmd[0] == "git":
+            raise FileNotFoundError("git")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: None if cmd == "git" else orig_which(cmd))
+    monkeypatch.setattr(subprocess, "run", _run_without_git)
+
+    report = collect_status(tmp_git_repo)
+    assert report.in_repo is False
+    by_name = {t.name: t for t in report.tools}
+    assert by_name["git"].available is False
+    assert by_name["git"].error == "not found"
+    assert "not inside a Git repository" in format_status(report)
+
+    monkeypatch.chdir(tmp_git_repo)
+    assert main(["status", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["in_repo"] is False
+    git_tool = next(t for t in payload["data"]["tools"] if t["name"] == "git")
+    assert git_tool["available"] is False
+    assert git_tool["error"] == "not found"
+
+
 def test_status_synthetic_records_pending_and_trusted_dedup(
     tmp_git_repo: Path,
     tmp_path: Path,
