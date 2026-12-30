@@ -532,3 +532,88 @@ def test_d17_d18_partial_deltas_and_explicit_remote_override(
     assert (dev_b / "doc.md").read_bytes() == b"v2\n"
     assert repo_b.resolve_ref(REMOTE_WORK_REF) == c2
     assert repo_b.resolve_ref(REMOTE_RECORDS_REF) is not None
+
+
+def test_cache_self_heal_preserves_synced_head_and_baseline_mismatch_forces_base_replay(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+    age_keypair: tuple[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Self-healing outer_cache.git preserves SYNCED_HEAD_REF on epush, and stale baseline forces full replay on epull."""
+    from fossils.sync import SYNCED_HEAD_REF
+
+    _recipient, identity = age_keypair
+    dev_a = init_repo(tmp_path / "dev_a")
+    write_config(
+        dev_a,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    commit_file(dev_a, "doc.md", b"v1\n", "v1")
+    repo_a = Repo.open(dev_a)
+    cfg_a = Config.from_repo(repo_a)
+    p1 = epush(repo_a, cfg_a)
+    assert p1.outer_commit is not None
+
+    # 1. Corrupt outer_cache.git objects AND make in-place fetch_ref fail so fetch_outer_head
+    #    must rebuild the staged cache during a no-op epush. SYNCED_HEAD_REF must survive.
+    cache_dir = repo_a.common_dir / "fossils" / "outer_cache.git"
+    cache_repo = Repo.open_bare(cache_dir)
+    base_oid = cache_repo.resolve_ref(f"{p1.outer_commit}:base.age")
+    assert base_oid is not None
+    obj_path = cache_dir / "objects" / base_oid[:2] / base_oid[2:]
+    obj_path.chmod(0o644)
+    obj_path.unlink()
+
+    orig_fetch = Repo.fetch_ref
+
+    def _fail_inplace_only(self: Repo, *args: object, **kwargs: object) -> bool:
+        if self.common_dir == cache_dir:
+            return False
+        return orig_fetch(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Repo, "fetch_ref", _fail_inplace_only)
+    noop = epush(repo_a, cfg_a)
+    assert noop.nothing_to_push is True
+    monkeypatch.undo()
+
+    rebuilt_cache = Repo.open_bare(cache_dir)
+    assert rebuilt_cache.resolve_ref(SYNCED_HEAD_REF) == p1.outer_commit
+    # Subsequent epush still succeeds without falsely demanding `epull first`.
+    assert epush(repo_a, cfg_a).nothing_to_push is True
+
+    # 2. If REMOTE_RECIPIENTS_REF holds a different base OID than outer_cache.git,
+    #    epull must fall back to full base.age replay instead of hitting an AssertionError.
+    dev_b = init_repo(tmp_path / "dev_b")
+    write_config(
+        dev_b,
+        signing_key=ssh_ed25519_key,
+        work_branch="main",
+        remote=bare_git_repo,
+        remote_branch="main",
+        age_identities=[identity],
+    )
+    repo_b = Repo.open(dev_b)
+    cfg_b = Config.from_repo(repo_b)
+    epull(repo_b, cfg_b, strict=True)
+
+    # Push a delta from A so B has new tail delta on the same base.age.
+    commit_file(dev_a, "doc.md", b"v2\n", "v2")
+    epush(repo_a, cfg_a)
+
+    # Simulate stale/mismatched base OID in B's durable REMOTE_RECIPIENTS_REF.
+    cur_rec = repo_b.resolve_ref(REMOTE_RECIPIENTS_REF)
+    assert cur_rec is not None
+    stale_blob = repo_b.hash_object_write(f"{'0' * 40} {'1' * 64}\n".encode("ascii"))
+    repo_b.update_refs_atomic([(REMOTE_RECIPIENTS_REF, stale_blob, cur_rec)])
+
+    pr = epull(repo_b, cfg_b, strict=True)
+    assert pr.work_status == "fast_forwarded"
+    assert pr.recipients_mismatch is False
+    refreshed = repo_b.resolve_ref(REMOTE_RECIPIENTS_REF)
+    assert refreshed is not None and refreshed != stale_blob

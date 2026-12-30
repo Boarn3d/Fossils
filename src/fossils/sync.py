@@ -103,46 +103,101 @@ class RemoteReplaySummary:
 
 
 @dataclass(frozen=True)
+class _OuterPackage:
+    """Validated encrypted outer package (`base.age` or `delta/NNNNNN.age`) with ordered blob OIDs."""
+
+    name: str
+    entry: TreeEntry
+    blob_oids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class _OuterCommit:
     """Deeply immutable, validated outer encrypted commit (`base.age` + ordered `delta/`)."""
 
     commit_oid: str
-    base: TreeEntry
-    deltas: tuple[TreeEntry, ...]
+    base: _OuterPackage
+    deltas: tuple[_OuterPackage, ...]
 
     @classmethod
     def load(cls, outer_repo: Repo, commit_oid: str) -> _OuterCommit:
-        """Validate outer encrypted tree layout once and return its frozen commit snapshot."""
-        root = {e.path: e for e in outer_repo.ls_tree(commit_oid)}
-        if set(root) - {b"base.age", b"delta"} or b"base.age" not in root:
-            raise VerificationError(f"invalid outer encrypted branch layout: {sorted(root)!r}")
+        """Validate the full outer encrypted tree (including `.part` chunks) in one Git call."""
+        entries = outer_repo.ls_tree_recursive_with_trees(commit_oid)
+        root: dict[bytes, TreeEntry] = {}
+        base_parts: list[tuple[str, str]] = []
+        delta_indexed: dict[int, tuple[str, TreeEntry]] = {}
+        delta_parts: dict[str, list[tuple[str, str]]] = {}
 
-        base = root[b"base.age"]
-        if not _is_valid_pkg_entry(base):
-            raise VerificationError(f"invalid base.age entry ({base.mode} {base.obj_type})")
-
-        deltas: list[TreeEntry] = []
-        if b"delta" in root:
-            delta_dir = root[b"delta"]
-            if delta_dir.mode != "040000" or delta_dir.obj_type != "tree":
-                raise VerificationError("outer branch delta entry must be a directory")
-            indexed: list[tuple[int, TreeEntry]] = []
-            for entry in outer_repo.ls_tree(delta_dir.oid):
+        for entry in entries:
+            parts = entry.path.split(b"/")
+            depth = len(parts)
+            if depth == 1:
+                root[parts[0]] = entry
+            elif depth == 2 and parts[0] == b"base.age":
+                if entry.obj_type != "blob" or entry.mode not in _VALID_BLOB_MODES:
+                    raise VerificationError(f"invalid part object in base.age: {entry.path!r}")
+                base_parts.append((parts[1].decode("utf-8", errors="replace"), entry.oid))
+            elif depth == 2 and parts[0] == b"delta":
                 if not _is_valid_pkg_entry(entry):
                     raise VerificationError(
                         f"invalid entry ({entry.mode} {entry.obj_type}) in outer delta/: {entry.path!r}"
                     )
-                name = entry.path.decode("utf-8", errors="replace")
+                name = parts[1].decode("utf-8", errors="replace")
                 match = _DELTA_NAME_RE.fullmatch(name)
                 if match is None:
                     raise VerificationError(f"unexpected file in outer delta/: {name!r}")
-                indexed.append((int(match.group(1)), entry))
-            indexed.sort(key=lambda item: item[0])
-            if [num for num, _ in indexed] != list(range(1, len(indexed) + 1)):
-                raise VerificationError("outer delta/ packages must be numbered consecutively from 1")
-            deltas = [entry for _, entry in indexed]
+                delta_indexed[int(match.group(1))] = (
+                    name,
+                    TreeEntry(entry.mode, entry.obj_type, entry.oid, parts[1]),
+                )
+            elif depth == 3 and parts[0] == b"delta":
+                name = parts[1].decode("utf-8", errors="replace")
+                if _DELTA_NAME_RE.fullmatch(name) is None:
+                    raise VerificationError(f"unexpected file in outer delta/: {name!r}")
+                if entry.obj_type != "blob" or entry.mode not in _VALID_BLOB_MODES:
+                    raise VerificationError(
+                        f"invalid part object in delta/{name}: {entry.path!r}"
+                    )
+                delta_parts.setdefault(name, []).append(
+                    (parts[2].decode("utf-8", errors="replace"), entry.oid)
+                )
+            else:
+                raise VerificationError(f"unexpected nested entry in outer tree: {entry.path!r}")
 
-        return cls(commit_oid=commit_oid, base=base, deltas=tuple(deltas))
+        if set(root) - {b"base.age", b"delta"} or b"base.age" not in root:
+            raise VerificationError(f"invalid outer encrypted branch layout: {sorted(root)!r}")
+
+        base_entry = root[b"base.age"]
+        if not _is_valid_pkg_entry(base_entry):
+            raise VerificationError(
+                f"invalid base.age entry ({base_entry.mode} {base_entry.obj_type})"
+            )
+        base_blobs = (
+            (base_entry.oid,)
+            if base_entry.obj_type == "blob"
+            else tuple(ordered_part_items(base_parts, "base.age"))
+        )
+        base_pkg = _OuterPackage(name="base.age", entry=base_entry, blob_oids=base_blobs)
+
+        deltas: list[_OuterPackage] = []
+        if b"delta" in root:
+            delta_dir = root[b"delta"]
+            if delta_dir.mode != "040000" or delta_dir.obj_type != "tree":
+                raise VerificationError("outer branch delta entry must be a directory")
+            ordered_nums = sorted(delta_indexed)
+            if ordered_nums != list(range(1, len(ordered_nums) + 1)):
+                raise VerificationError("outer delta/ packages must be numbered consecutively from 1")
+            for num in ordered_nums:
+                name, d_entry = delta_indexed[num]
+                label = f"delta/{name}"
+                d_blobs = (
+                    (d_entry.oid,)
+                    if d_entry.obj_type == "blob"
+                    else tuple(ordered_part_items(delta_parts.get(name, ()), label))
+                )
+                deltas.append(_OuterPackage(name=label, entry=d_entry, blob_oids=d_blobs))
+
+        return cls(commit_oid=commit_oid, base=base_pkg, deltas=tuple(deltas))
 
 
 @dataclass(frozen=True)
@@ -331,6 +386,11 @@ class _SyncSession:
                 if _has_readable_outer_head(outer, outer_head):
                     return outer
 
+        prev_synced: str | None = None
+        prev_wb: str | None = None
+        if outer is not None:
+            prev_synced, prev_wb = self.read_synced_state(object_format=fmt)
+
         with self.temp_stage(".tmp-cache-") as tmp_root:
             staged_path = tmp_root / "outer_cache.git"
             staged = Repo.init_bare(
@@ -339,6 +399,11 @@ class _SyncSession:
                 git_config=_OUTER_CACHE_CONFIG,
             )
             _fetch_checked_outer_head(staged, remote_url, self.remote_branch, outer_head)
+            if prev_synced == outer_head:
+                if prev_wb is not None:
+                    self.record_synced(staged, outer_head, work_branch=prev_wb)
+                else:
+                    staged.update_refs_atomic([(SYNCED_HEAD_REF, outer_head, "")])
             self.swap_outer_cache(staged_path, tmp_root)
         return self.outer_repo(object_format=fmt)
 
@@ -369,9 +434,16 @@ class _SyncSession:
             with contextlib.suppress(FossilsError):
                 self.repo.update_refs_atomic(updates)
 
-    def record_synced(self, outer_repo: Repo, outer_oid: str) -> None:
+    def record_synced(
+        self,
+        outer_repo: Repo,
+        outer_oid: str,
+        *,
+        work_branch: str | None = None,
+    ) -> None:
         """Record the synced outer commit and work branch inside `outer_cache.git`."""
-        wb_blob = outer_repo.hash_object_write(self.work_branch.encode("utf-8"))
+        wb = self.work_branch if work_branch is None else work_branch
+        wb_blob = outer_repo.hash_object_write(wb.encode("utf-8"))
         outer_repo.update_refs_atomic(
             [
                 (f"refs/fossils/outer/{self.remote_branch}", outer_oid, ""),
@@ -408,20 +480,6 @@ def _is_valid_pkg_entry(entry: TreeEntry) -> bool:
     return (entry.obj_type == "blob" and entry.mode in _VALID_BLOB_MODES) or (
         entry.obj_type == "tree" and entry.mode == "040000"
     )
-
-
-def _entry_blob_oids(outer_repo: Repo, entry: TreeEntry, label: str) -> list[str]:
-    """Return ordered ciphertext blob OIDs for a single-blob or `.part`-tree outer entry."""
-    if entry.obj_type == "blob" and entry.mode in _VALID_BLOB_MODES:
-        return [entry.oid]
-    if entry.obj_type != "tree" or entry.mode != "040000":
-        raise VerificationError(f"unsupported outer ciphertext entry {label}: {entry.mode}")
-    parts: list[tuple[str, str]] = []
-    for part in outer_repo.ls_tree(entry.oid):
-        if part.obj_type != "blob" or part.mode not in _VALID_BLOB_MODES:
-            raise VerificationError(f"invalid part object in {label}: {part.path!r}")
-        parts.append((part.path.decode("utf-8", errors="replace"), part.oid))
-    return ordered_part_items(parts, label)
 
 
 def _store_encrypted_entry(outer_repo: Repo, pkg_path: Path) -> TreeEntry:
@@ -727,7 +785,7 @@ def _epush_delta(
             "from scratch"
         )
     baseline_base_oid, baseline_digest = recipient_baseline
-    if baseline_base_oid != prev_outer.base.oid:
+    if baseline_base_oid != prev_outer.base.entry.oid:
         raise ConflictError(
             "local age encryption recipient baseline does not match current remote "
             "base.age; run epush --full so every current device can decrypt the full "
@@ -812,9 +870,9 @@ def _epush_delta(
         )
         new_entry = _store_encrypted_entry(outer_repo, pkg_path)
 
-    new_delta_tree = outer_repo.mktree([*prev_outer.deltas, new_entry])
+    new_delta_tree = outer_repo.mktree([*(pkg.entry for pkg in prev_outer.deltas), new_entry])
     new_outer_tree = outer_repo.mktree(
-        [prev_outer.base, TreeEntry("040000", "tree", new_delta_tree, b"delta")]
+        [prev_outer.base.entry, TreeEntry("040000", "tree", new_delta_tree, b"delta")]
     )
     new_outer_oid = _push_outer_commit(
         outer_repo,
@@ -828,7 +886,7 @@ def _epush_delta(
     session.advance_tracking(
         outer_repo,
         new_outer_oid=new_outer_oid,
-        new_base_oid=prev_outer.base.oid,
+        new_base_oid=prev_outer.base.entry.oid,
         local_work=local_work,
         new_remote_records=new_remote_records,
         targets_digest=targets_digest,
@@ -882,12 +940,6 @@ def epush(
 
         remote_url = repo.resolve_sync_remote_url(remote)
         outer_head = ls_remote_head(remote_url, remote_branch)
-        remote_fmt = detect_remote_object_format(remote_url, outer_head)
-
-        synced_oid, synced_work_branch = session.read_synced_state(object_format=remote_fmt)
-        targets_digest = age_recipient_targets_digest(
-            config.age_recipients, session.identity_paths, age_bin=config.age_bin
-        )
         eff_chunk_bytes = (
             chunk_size_bytes if chunk_size_bytes is not None else config.chunk_size_mib * 1024 * 1024
         )
@@ -895,6 +947,10 @@ def epush(
         if outer_head is None:
             if delta:
                 raise ConfigError("cannot run --delta on an empty remote branch; run epush --full")
+            remote_fmt = detect_remote_object_format(remote_url, None)
+            targets_digest = age_recipient_targets_digest(
+                config.age_recipients, session.identity_paths, age_bin=config.age_bin
+            )
             with session.temp_stage(".tmp-cache-") as tmp_root:
                 staged_path = tmp_root / "outer_cache.git"
                 staged_outer = Repo.init_bare(
@@ -914,6 +970,12 @@ def epush(
                 )
                 session.swap_outer_cache(staged_path, tmp_root)
                 return result
+
+        remote_fmt = _oid_object_format(outer_head)
+        synced_oid, synced_work_branch = session.read_synced_state(object_format=remote_fmt)
+        targets_digest = age_recipient_targets_digest(
+            config.age_recipients, session.identity_paths, age_bin=config.age_bin
+        )
 
         remote_work = session.tracking.work
         remote_records = session.tracking.records
@@ -1010,13 +1072,15 @@ def _select_replay_entries(
     work_branch: str,
     cur_remote_work: str | None,
     cur_remote_records: str | None,
-) -> tuple[list[tuple[str, TreeEntry]], str | None, str | None]:
-    """Choose incremental tail-delta replay when base/branch/prefix match, else full replay."""
+    expected_base_oid: str | None = None,
+) -> tuple[list[tuple[str, _OuterPackage | Path]], str | None, str | None]:
+    """Choose incremental tail-delta replay when base/branch/baseline/prefix match, else full replay."""
     if (
         synced_oid is not None
         and synced_work_branch == work_branch
         and cur_remote_work is not None
         and cur_remote_records is not None
+        and (expected_base_oid is None or expected_base_oid == new_outer.base.entry.oid)
         and outer_repo.resolve_commit(synced_oid) is not None
     ):
         with contextlib.suppress(FossilsError):
@@ -1027,14 +1091,14 @@ def _select_replay_entries(
                 and n_old <= len(new_outer.deltas)
                 and new_outer.deltas[:n_old] == old_outer.deltas
             ):
-                tail = [
-                    (f"delta/{e.path.decode('ascii')}", e) for e in new_outer.deltas[n_old:]
+                tail: list[tuple[str, _OuterPackage | Path]] = [
+                    (pkg.name, pkg) for pkg in new_outer.deltas[n_old:]
                 ]
                 return tail, cur_remote_work, cur_remote_records
 
-    full_entries = [
-        ("base.age", new_outer.base),
-        *((f"delta/{e.path.decode('ascii')}", e) for e in new_outer.deltas),
+    full_entries: list[tuple[str, _OuterPackage | Path]] = [
+        (new_outer.base.name, new_outer.base),
+        *((pkg.name, pkg) for pkg in new_outer.deltas),
     ]
     return full_entries, None, None
 
@@ -1135,6 +1199,15 @@ def epull(
         else:
             outer_repo = session.fetch_outer_head(remote_url, outer_head)
             new_outer = _OuterCommit.load(outer_repo, outer_head)
+            is_fresh_sync = (
+                cur_remote_work is None
+                and cur_remote_records is None
+                and cur_remote_recipients is None
+            )
+            is_new_remote_base = (
+                existing_baseline is not None
+                and existing_baseline[0] != new_outer.base.entry.oid
+            )
             replay_entries, tmp_work, tmp_records = _select_replay_entries(
                 outer_repo,
                 new_outer,
@@ -1143,6 +1216,7 @@ def epull(
                 work_branch=work_branch,
                 cur_remote_work=cur_remote_work,
                 cur_remote_records=cur_remote_records,
+                expected_base_oid=existing_baseline[0] if existing_baseline is not None else None,
             )
 
             with session.temp_stage(".tmp-epull-") as tmp_root:
@@ -1170,24 +1244,18 @@ def epull(
                 # Never overwrite a stored baseline for the same `base.age` (e.g. after cache
                 # deletion/rebuild), and never silently heal a missing/corrupted baseline on an
                 # already-synced repo.
-                is_fresh_sync = (
-                    cur_remote_work is None
-                    and cur_remote_records is None
-                    and cur_remote_recipients is None
-                )
-                is_new_remote_base = (
-                    existing_baseline is not None
-                    and existing_baseline[0] != new_outer.base.oid
-                )
                 if is_fresh_sync or is_new_remote_base:
-                    assert sealed_targets_digest is not None
+                    if sealed_targets_digest is None:
+                        raise VerificationError(
+                            "base.age missing sealed recipient baseline (refs/fossils/recipients)"
+                        )
                     rec_baseline_blob = _write_recipient_baseline_blob(
-                        repo, new_outer.base.oid, sealed_targets_digest
+                        repo, new_outer.base.entry.oid, sealed_targets_digest
                     )
                     atomic_updates.append(
                         (REMOTE_RECIPIENTS_REF, rec_baseline_blob, cur_remote_recipients)
                     )
-                    effective_baseline = (new_outer.base.oid, sealed_targets_digest)
+                    effective_baseline = (new_outer.base.entry.oid, sealed_targets_digest)
                 atomic_updates.extend(session.tmp_ref_deletes())
                 repo.update_refs_atomic(atomic_updates)
 
@@ -1250,7 +1318,7 @@ def epull(
 def _replay_encrypted_bundles(
     outer_repo: Repo,
     target_repo: Repo,
-    entries: Sequence[tuple[str, TreeEntry | Path]],
+    entries: Sequence[tuple[str, _OuterPackage | Path]],
     *,
     tmp_root: Path,
     work_ref: str,
@@ -1277,7 +1345,7 @@ def _replay_encrypted_bundles(
             bundle_path = tmp_root / f"pkg-{idx}.bundle"
             decrypt_git_blobs_to_file(
                 outer_repo,
-                _entry_blob_oids(outer_repo, source, label),
+                source.blob_oids,
                 bundle_path,
                 identities=identity_paths,
                 age_bin=age_bin,
@@ -1395,7 +1463,7 @@ def open_replayed_remote(
         base_bundle = tmp_root / "pkg-0.bundle"
         decrypt_git_blobs_to_file(
             outer_repo,
-            _entry_blob_oids(outer_repo, outer_commit.base, "base.age"),
+            outer_commit.base.blob_oids,
             base_bundle,
             identities=identity_paths,
             age_bin=config.age_bin,
@@ -1403,9 +1471,9 @@ def open_replayed_remote(
         inner_fmt = _detect_bundle_object_format(base_bundle)
 
         with Repo.temporary(object_format=inner_fmt) as restored_repo:
-            replay_entries: list[tuple[str, TreeEntry | Path]] = [
+            replay_entries: list[tuple[str, _OuterPackage | Path]] = [
                 ("base.age", base_bundle),
-                *((f"delta/{e.path.decode('ascii')}", e) for e in outer_commit.deltas),
+                *((pkg.name, pkg) for pkg in outer_commit.deltas),
             ]
             work_oid, records_oid, _sealed_digest = _replay_encrypted_bundles(
                 outer_repo,
