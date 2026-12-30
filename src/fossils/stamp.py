@@ -6,7 +6,6 @@ import contextlib
 import hashlib
 import json
 import secrets
-import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +26,7 @@ from fossils.git import (
     VerificationError,
     WorkRepo,
     rmtree_force,
+    temp_dir,
 )
 from fossils.ots import (
     OtsBackend,
@@ -350,11 +350,6 @@ def _advance_pending_item(
             pending_refs=pending_refs,
             trusted_fps=trusted_fps,
         )
-    except (FossilsError, OSError) as exc:
-        code = exc.exit_code if isinstance(exc, FossilsError) else FossilsError.exit_code
-        return UpgradeError(request_id, str(exc), code)
-
-    try:
         upgraded_ots = backend.upgrade(receipt.materials.signed_ots)
         candidate = ProofMaterials(
             digest_merkle_v1=receipt.materials.digest_merkle_v1,
@@ -520,7 +515,6 @@ def stamp(
         pending_ref = f"{PENDING_REF_PREFIX}{request_id}"
         repo.update_refs_atomic([(pending_ref, commit_oid, None)])
 
-        stage_dir: Path | None = None
         try:
             work_sig = sign_digest(digest_bytes, signing_key_path)
             verify_signature(digest_bytes, author_pub, work_sig)
@@ -534,24 +528,20 @@ def stamp(
             if pending_root is None:
                 pending_root = _pending_root(repo)
                 pending_root.mkdir(parents=True, exist_ok=True)
-            stage_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=pending_root))
-            meta_obj = {"request_id": request_id, "commit_oid": commit_oid, "digest_hex": m_hex}
-            (stage_dir / "meta.json").write_text(
-                json.dumps(meta_obj, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-            (stage_dir / DIGEST_FILENAME).write_bytes(digest_bytes)
-            (stage_dir / "author.pub").write_bytes(author_pub)
-            (stage_dir / "work.sig").write_bytes(work_sig)
-            (stage_dir / "signed.ots").write_bytes(signed_ots)
-
-            stage_dir.replace(pending_root / request_id)
-            stage_dir = None
+            with temp_dir(prefix=".tmp-", dir=pending_root) as stage_dir:
+                meta_obj = {"request_id": request_id, "commit_oid": commit_oid, "digest_hex": m_hex}
+                (stage_dir / "meta.json").write_text(
+                    json.dumps(meta_obj, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                (stage_dir / DIGEST_FILENAME).write_bytes(digest_bytes)
+                (stage_dir / "author.pub").write_bytes(author_pub)
+                (stage_dir / "work.sig").write_bytes(work_sig)
+                (stage_dir / "signed.ots").write_bytes(signed_ots)
+                stage_dir.replace(pending_root / request_id)
         except BaseException:
-            if stage_dir is not None and stage_dir.exists():
-                rmtree_force(stage_dir, ignore_errors=True)
             with contextlib.suppress(FossilsError):
-                repo.update_refs_atomic([(pending_ref, None, "")])
+                repo.update_refs_atomic([(pending_ref, None, commit_oid)])
             raise
 
         return StampResult(

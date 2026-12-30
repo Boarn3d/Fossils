@@ -198,6 +198,15 @@ def _cmd_publish(args: argparse.Namespace) -> PublishOutcome:
     return PublishOutcome(result=result, display_target=display_target)
 
 
+def _optional_repo_config() -> Config | None:
+    """Load `.git/fossils/config.toml` if inside a Git repo; fail closed if config is invalid."""
+    try:
+        repo = Repo.open()
+    except ConfigError:
+        return None
+    return Config.from_repo(repo)
+
+
 def _cmd_export(args: argparse.Namespace) -> object:
     if args.work is not None or args.proof is not None:
         if args.work is None or args.proof is None:
@@ -209,16 +218,12 @@ def _cmd_export(args: argparse.Namespace) -> object:
                 "standalone export expects exactly one destination argument: "
                 "fossils export --work <work_dir> --proof <proof_dir> <dest> [--only ...]"
             )
-        repo = None
-        with contextlib.suppress(ConfigError):
-            repo = Repo.open()
-        cfg = Config.from_repo(repo) if repo is not None else None
         return export_proof_from_dir(
             work_dir=Path(args.work),
             proof_dir=Path(args.proof),
             dest=Path(args.args[0]),
             only=args.only,
-            ots_backend=build_ots_backend(cfg),
+            ots_backend=build_ots_backend(_optional_repo_config()),
         )
     if len(args.args) != 2:
         raise ConfigError(
@@ -243,13 +248,6 @@ def _cmd_verify(args: argparse.Namespace) -> object:
     work_raw = args.work_dir if args.work_dir is not None else args.work_opt
     work_path = Path(work_raw) if work_raw is not None else None
 
-    cfg: Config | None = None
-    repo = None
-    with contextlib.suppress(ConfigError):
-        repo = Repo.open()
-    if repo is not None:
-        cfg = Config.from_repo(repo)
-
     required_fps: frozenset[str] | None = None
     if args.require_signer:
         cleaned = [fp.strip() for fp in args.require_signer]
@@ -261,7 +259,7 @@ def _cmd_verify(args: argparse.Namespace) -> object:
         Path(args.proof_dir),
         work_dir=work_path,
         trusted_fps=required_fps,
-        ots_backend=build_ots_backend(cfg),
+        ots_backend=build_ots_backend(_optional_repo_config()),
     )
 
 

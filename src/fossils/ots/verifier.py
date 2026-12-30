@@ -176,12 +176,9 @@ def _fetch_blockcypher_header(height: int, timeout: float) -> BlockHeader:
         or _HEX64_RE.fullmatch(block_hash) is None
         or _HEX64_RE.fullmatch(prev_block) is None
         or _HEX64_RE.fullmatch(mrkl_root) is None
-        or isinstance(version, bool)
-        or not isinstance(version, int)
-        or isinstance(bits, bool)
-        or not isinstance(bits, int)
-        or isinstance(nonce, bool)
-        or not isinstance(nonce, int)
+        or type(version) is not int
+        or type(bits) is not int
+        or type(nonce) is not int
         or not isinstance(time_raw, str)
     ):
         raise VerificationError(f"missing or malformed block header fields from {label}")

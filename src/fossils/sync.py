@@ -349,7 +349,7 @@ class _SyncSession:
                 synced_work_branch = None
         return synced_head, synced_work_branch
 
-    def swap_outer_cache(self, staged_path: Path, tmp_root: Path) -> None:
+    def _swap_outer_cache(self, staged_path: Path, tmp_root: Path) -> None:
         """Atomically swap a verified staged bare cache into `self.cache_path`."""
         backup_path = tmp_root / "prev_cache.git"
         moved_old = False
@@ -367,6 +367,19 @@ class _SyncSession:
                 backup_path.replace(self.cache_path)
             raise
         self._outer = None
+
+    @contextlib.contextmanager
+    def staged_outer_cache(self, *, object_format: str | None) -> Iterator[Repo]:
+        """Stage a fresh bare `outer_cache.git` and atomically swap it into place on clean exit."""
+        with self.temp_stage(".tmp-cache-") as tmp_root:
+            staged_path = tmp_root / "outer_cache.git"
+            staged = Repo.init_bare(
+                staged_path,
+                object_format=object_format,
+                git_config=_OUTER_CACHE_CONFIG,
+            )
+            yield staged
+            self._swap_outer_cache(staged_path, tmp_root)
 
     def fetch_outer_head(self, remote_url: str, outer_head: str) -> Repo:
         """Fetch outer tip into bare cache repo, self-healing non-destructively on failure."""
@@ -391,20 +404,13 @@ class _SyncSession:
         if outer is not None:
             prev_synced, prev_wb = self.read_synced_state(object_format=fmt)
 
-        with self.temp_stage(".tmp-cache-") as tmp_root:
-            staged_path = tmp_root / "outer_cache.git"
-            staged = Repo.init_bare(
-                staged_path,
-                object_format=fmt,
-                git_config=_OUTER_CACHE_CONFIG,
-            )
+        with self.staged_outer_cache(object_format=fmt) as staged:
             _fetch_checked_outer_head(staged, remote_url, self.remote_branch, outer_head)
             if prev_synced == outer_head:
                 if prev_wb is not None:
                     self.record_synced(staged, outer_head, work_branch=prev_wb)
                 else:
                     staged.update_refs_atomic([(SYNCED_HEAD_REF, outer_head, "")])
-            self.swap_outer_cache(staged_path, tmp_root)
         return self.outer_repo(object_format=fmt)
 
     @contextlib.contextmanager
@@ -421,7 +427,7 @@ class _SyncSession:
     def mark_tmp_refs_touched(self) -> None:
         self._touched_tmp_refs = True
 
-    def tmp_ref_deletes(self) -> list[tuple[str, str | None, str | None]]:
+    def _tmp_ref_deletes(self) -> list[tuple[str, str | None, str | None]]:
         """Return atomic delete operations for any existing `refs/fossils/tmp/*` staging refs."""
         return [
             (ref, None, oid)
@@ -429,7 +435,7 @@ class _SyncSession:
         ]
 
     def _cleanup_tmp_refs(self) -> None:
-        updates = self.tmp_ref_deletes()
+        updates = self._tmp_ref_deletes()
         if updates:
             with contextlib.suppress(FossilsError):
                 self.repo.update_refs_atomic(updates)
@@ -451,6 +457,31 @@ class _SyncSession:
                 (SYNCED_WORK_BRANCH_REF, wb_blob, ""),
             ]
         )
+
+    def commit_pulled_tracking(
+        self,
+        outer_repo: Repo,
+        *,
+        outer_head: str,
+        remote_work: str,
+        remote_records: str,
+        recipient_baseline: tuple[str, str] | None = None,
+    ) -> None:
+        """Atomically advance pulled tracking refs, delete staging tmp refs, and update cache."""
+        atomic_updates: list[tuple[str, str | None, str | None]] = [
+            (REMOTE_WORK_REF, remote_work, self.tracking.work),
+            (REMOTE_RECORDS_REF, remote_records, self.tracking.records),
+        ]
+        if recipient_baseline is not None:
+            base_oid, targets_digest = recipient_baseline
+            rec_baseline_blob = _write_recipient_baseline_blob(self.repo, base_oid, targets_digest)
+            atomic_updates.append(
+                (REMOTE_RECIPIENTS_REF, rec_baseline_blob, self.tracking.recipients_ref)
+            )
+        atomic_updates.extend(self._tmp_ref_deletes())
+        self.repo.update_refs_atomic(atomic_updates)
+        self._touched_tmp_refs = False
+        self.record_synced(outer_repo, outer_head)
 
     def advance_tracking(
         self,
@@ -951,14 +982,8 @@ def epush(
             targets_digest = age_recipient_targets_digest(
                 config.age_recipients, session.identity_paths, age_bin=config.age_bin
             )
-            with session.temp_stage(".tmp-cache-") as tmp_root:
-                staged_path = tmp_root / "outer_cache.git"
-                staged_outer = Repo.init_bare(
-                    staged_path,
-                    object_format=remote_fmt,
-                    git_config=_OUTER_CACHE_CONFIG,
-                )
-                result = _epush_full(
+            with session.staged_outer_cache(object_format=remote_fmt) as staged_outer:
+                return _epush_full(
                     session,
                     staged_outer,
                     local_work=local_work,
@@ -968,8 +993,6 @@ def epush(
                     targets_digest=targets_digest,
                     eff_chunk_bytes=eff_chunk_bytes,
                 )
-                session.swap_outer_cache(staged_path, tmp_root)
-                return result
 
         remote_fmt = _oid_object_format(outer_head)
         synced_oid, synced_work_branch = session.read_synced_state(object_format=remote_fmt)
@@ -1063,7 +1086,7 @@ def _update_pulled_work(
     return status
 
 
-def _select_replay_entries(
+def _select_replay_packages(
     outer_repo: Repo,
     new_outer: _OuterCommit,
     *,
@@ -1073,7 +1096,7 @@ def _select_replay_entries(
     cur_remote_work: str | None,
     cur_remote_records: str | None,
     expected_base_oid: str | None = None,
-) -> tuple[list[tuple[str, _OuterPackage | Path]], str | None, str | None]:
+) -> tuple[list[_OuterPackage], str | None, str | None]:
     """Choose incremental tail-delta replay when base/branch/baseline/prefix match, else full replay."""
     if (
         synced_oid is not None
@@ -1091,16 +1114,9 @@ def _select_replay_entries(
                 and n_old <= len(new_outer.deltas)
                 and new_outer.deltas[:n_old] == old_outer.deltas
             ):
-                tail: list[tuple[str, _OuterPackage | Path]] = [
-                    (pkg.name, pkg) for pkg in new_outer.deltas[n_old:]
-                ]
-                return tail, cur_remote_work, cur_remote_records
+                return list(new_outer.deltas[n_old:]), cur_remote_work, cur_remote_records
 
-    full_entries: list[tuple[str, _OuterPackage | Path]] = [
-        (new_outer.base.name, new_outer.base),
-        *((pkg.name, pkg) for pkg in new_outer.deltas),
-    ]
-    return full_entries, None, None
+    return [new_outer.base, *new_outer.deltas], None, None
 
 
 def _apply_pulled_strict(
@@ -1208,7 +1224,7 @@ def epull(
                 existing_baseline is not None
                 and existing_baseline[0] != new_outer.base.entry.oid
             )
-            replay_entries, tmp_work, tmp_records = _select_replay_entries(
+            replay_packages, tmp_work, tmp_records = _select_replay_packages(
                 outer_repo,
                 new_outer,
                 synced_oid=synced_oid,
@@ -1224,7 +1240,7 @@ def epull(
                 tmp_work, tmp_records, sealed_targets_digest = _replay_encrypted_bundles(
                     outer_repo,
                     repo,
-                    replay_entries,
+                    replay_packages,
                     tmp_root=tmp_root,
                     work_ref=session.work_ref,
                     stage_prefix=_TMP_REF_PREFIX,
@@ -1234,32 +1250,28 @@ def epull(
                     initial_records_oid=tmp_records,
                 )
 
-                atomic_updates: list[tuple[str, str | None, str | None]] = [
-                    (REMOTE_WORK_REF, tmp_work, cur_remote_work),
-                    (REMOTE_RECORDS_REF, tmp_records, cur_remote_records),
-                ]
                 # Initialize durable recipient baseline on a fresh device pull, or advance it
                 # when the remote switched to a brand-new `base.age`, using the authoritative
                 # digest sealed inside encrypted `base.age` (never guessing from local config).
                 # Never overwrite a stored baseline for the same `base.age` (e.g. after cache
                 # deletion/rebuild), and never silently heal a missing/corrupted baseline on an
                 # already-synced repo.
+                new_baseline: tuple[str, str] | None = None
                 if is_fresh_sync or is_new_remote_base:
                     if sealed_targets_digest is None:
                         raise VerificationError(
                             "base.age missing sealed recipient baseline (refs/fossils/recipients)"
                         )
-                    rec_baseline_blob = _write_recipient_baseline_blob(
-                        repo, new_outer.base.entry.oid, sealed_targets_digest
-                    )
-                    atomic_updates.append(
-                        (REMOTE_RECIPIENTS_REF, rec_baseline_blob, cur_remote_recipients)
-                    )
-                    effective_baseline = (new_outer.base.entry.oid, sealed_targets_digest)
-                atomic_updates.extend(session.tmp_ref_deletes())
-                repo.update_refs_atomic(atomic_updates)
+                    new_baseline = (new_outer.base.entry.oid, sealed_targets_digest)
+                    effective_baseline = new_baseline
+                session.commit_pulled_tracking(
+                    outer_repo,
+                    outer_head=outer_head,
+                    remote_work=tmp_work,
+                    remote_records=tmp_records,
+                    recipient_baseline=new_baseline,
+                )
 
-            session.record_synced(outer_repo, outer_head)
             cur_remote_work = tmp_work
             cur_remote_records = tmp_records
 
@@ -1318,13 +1330,14 @@ def epull(
 def _replay_encrypted_bundles(
     outer_repo: Repo,
     target_repo: Repo,
-    entries: Sequence[tuple[str, _OuterPackage | Path]],
+    packages: Sequence[_OuterPackage],
     *,
     tmp_root: Path,
     work_ref: str,
     stage_prefix: str,
     identity_paths: Sequence[str],
     age_bin: str,
+    predecrypted_base: Path | None = None,
     initial_work_oid: str | None = None,
     initial_records_oid: str | None = None,
 ) -> tuple[str, str, str | None]:
@@ -1338,14 +1351,15 @@ def _replay_encrypted_bundles(
     updated_work = False
     updated_records = False
 
-    for idx, (label, source) in enumerate(entries):
-        if isinstance(source, Path):
-            bundle_path = source
+    for idx, pkg in enumerate(packages):
+        label = pkg.name
+        if predecrypted_base is not None and label == "base.age":
+            bundle_path = predecrypted_base
         else:
             bundle_path = tmp_root / f"pkg-{idx}.bundle"
             decrypt_git_blobs_to_file(
                 outer_repo,
-                source.blob_oids,
+                pkg.blob_oids,
                 bundle_path,
                 identities=identity_paths,
                 age_bin=age_bin,
@@ -1471,19 +1485,16 @@ def open_replayed_remote(
         inner_fmt = _detect_bundle_object_format(base_bundle)
 
         with Repo.temporary(object_format=inner_fmt) as restored_repo:
-            replay_entries: list[tuple[str, _OuterPackage | Path]] = [
-                ("base.age", base_bundle),
-                *((pkg.name, pkg) for pkg in outer_commit.deltas),
-            ]
             work_oid, records_oid, _sealed_digest = _replay_encrypted_bundles(
                 outer_repo,
                 restored_repo,
-                replay_entries,
+                [outer_commit.base, *outer_commit.deltas],
                 tmp_root=tmp_root,
                 work_ref=work_ref,
                 stage_prefix="refs/fossils/drill",
                 identity_paths=identity_paths,
                 age_bin=config.age_bin,
+                predecrypted_base=base_bundle,
             )
 
             restored_repo.fsck_full()
