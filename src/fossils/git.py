@@ -110,6 +110,8 @@ _ISOLATED_GIT_CONFIG_ARGS = (
     "-c",
     "tag.gpgSign=false",
     "-c",
+    "push.gpgSign=false",
+    "-c",
     f"core.hooksPath={os.devnull}",
 )
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
@@ -206,6 +208,11 @@ def _git_env(env: dict[str, str] | None) -> dict[str, str]:
     child_env = os.environ.copy() if env is None else env.copy()
     for key in _ISOLATED_GIT_ENV_KEYS:
         child_env.pop(key, None)
+    if "LC_ALL" in child_env:
+        child_env.setdefault("LC_CTYPE", child_env["LC_ALL"])
+        child_env.pop("LC_ALL", None)
+    child_env["LC_MESSAGES"] = "C"
+    child_env["LANGUAGE"] = "C"
     child_env["GIT_TERMINAL_PROMPT"] = "0"
     child_env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return child_env
@@ -293,28 +300,27 @@ def _strip_git_suffix(path: str) -> str:
 def _parse_network_url(url: str) -> tuple[str, int | None, str]:
     """Parse network URL (`scheme://...` or SCP `host:path`) into `(host, port, path)`."""
     text = url.strip()
-    if "://" in text:
-        try:
-            parsed = urlsplit(text)
-            scheme = parsed.scheme.lower()
-            host = (parsed.hostname or "").lower().rstrip(".")
-            raw_port = parsed.port
-        except ValueError as exc:
-            raise ConfigError(f"invalid URL: {redact_url(url)!r}") from exc
-        if not host:
-            raise ConfigError(f"missing host in URL: {redact_url(url)!r}")
-        port = None if raw_port == _DEFAULT_PORTS.get(scheme) else raw_port
-        path = _strip_git_suffix(unquote(parsed.path)).lstrip("/")
-        return host, port, path
-
-    host_part, path_part = text.split(":", 1)
-    host = host_part.rsplit("@", 1)[-1].lower().rstrip(".")
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1].rstrip(".")
+    if "://" not in text:
+        head = text.split("/", 1)[0]
+        after_user = head.rsplit("@", 1)[-1]
+        if after_user.startswith("["):
+            if "]:" not in head:
+                raise ConfigError(f"invalid URL: {redact_url(url)!r}")
+            text = "ssh://" + text.replace("]:", "]/", 1)
+        else:
+            text = "ssh://" + text.replace(":", "/", 1)
+    try:
+        parsed = urlsplit(text)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"invalid URL: {redact_url(url)!r}") from exc
     if not host:
         raise ConfigError(f"missing host in URL: {redact_url(url)!r}")
-    path = _strip_git_suffix(unquote(path_part)).lstrip("/")
-    return host, None, path
+    port = None if raw_port == _DEFAULT_PORTS.get(scheme) else raw_port
+    path = _strip_git_suffix(unquote(parsed.path)).lstrip("/")
+    return host, port, path
 
 
 def normalize_url_key(url: str) -> str:
@@ -736,9 +742,9 @@ class Repo:
                 "--decorate=short",
                 "--decorate-refs=refs/tags/*",
                 f"--format={_COMMIT_LOG_FORMAT}",
-                "--end-of-options",
-                *existing,
+                "--stdin",
             ],
+            input_bytes=("\n".join(existing) + "\n").encode("ascii"),
             check=False,
         )
         if proc.returncode != 0:
@@ -1293,6 +1299,7 @@ class WorkRepo(Repo):
                 "--ff-only",
                 "--no-squash",
                 "--commit",
+                "--no-verify-signatures",
                 "--no-overwrite-ignore",
                 target_oid,
             ],

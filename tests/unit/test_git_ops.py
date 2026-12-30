@@ -848,3 +848,54 @@ def test_read_tree_dag_returns_tree_entries_and_hash_tree_entries_matches_mktree
     with pytest.raises(FossilsError, match="unsupported Git OID byte length"):
         hash_tree_entries([], 16)
 
+
+def test_normalize_url_key_handles_ipv6_scp_and_rejects_malformed_brackets() -> None:
+    """Bracketed IPv6 SCP URLs normalize identically to `ssh://` and `https://` URLs."""
+    from fossils.git import normalize_url_key
+
+    expected = normalize_url_key("https://[2001:db8::1]/org/vault.git")
+    assert normalize_url_key("ssh://git@[2001:db8::1]/org/vault.git") == expected
+    assert normalize_url_key("git@[2001:db8::1]:org/vault.git") == expected
+    assert normalize_url_key("[2001:db8::1]:org/vault.git") == expected
+    assert normalize_url_key("git@[2001:db8::1]:/org/vault.git") == expected
+
+    with pytest.raises(ConfigError, match="invalid URL"):
+        normalize_url_key("git@[2001:db8::1/org/vault.git")
+
+
+def test_git_env_isolates_locale_and_host_gpg_push_merge_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Git subprocesses force English messages (preserving `LC_CTYPE`) and ignore host push/merge GPG rules."""
+    from fossils.git import _git_env
+
+    isolated = _git_env({"LC_ALL": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8", "LANGUAGE": "zh_CN"})
+    assert "LC_ALL" not in isolated
+    assert isolated["LC_CTYPE"] == "zh_CN.UTF-8"
+    assert isolated["LC_MESSAGES"] == "C"
+    assert isolated["LANGUAGE"] == "C"
+
+    # Host global push.gpgSign=true and merge.verifySignatures=true must not break push_ref or merge_ff_only.
+    host_cfg = tmp_path / "host.gitconfig"
+    host_cfg.write_text(
+        "[push]\n\tgpgSign = true\n[merge]\n\tverifySignatures = true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(host_cfg))
+
+    bare = Repo.init_bare(tmp_path / "remote.git")
+    work_dir = tmp_path / "work"
+    git(tmp_path, "init", "-b", "main", str(work_dir))
+    git(work_dir, "config", "user.name", "Tester")
+    git(work_dir, "config", "user.email", "tester@example.com")
+    c1 = commit_file(work_dir, "a.txt", b"v1\n", "c1")
+    c2 = commit_file(work_dir, "a.txt", b"v2\n", "c2")
+
+    repo = Repo.open(work_dir)
+    repo.push_ref(str(bare.common_dir), f"{c1}:refs/heads/main", lease=("refs/heads/main", None))
+    # Reset HEAD back to c1 and fast-forward to c2 despite host merge.verifySignatures=true.
+    git(work_dir, "reset", "--hard", c1)
+    repo.merge_ff_only(c2)
+    assert repo.resolve_commit("refs/heads/main") == c2
+
