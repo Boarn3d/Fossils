@@ -185,7 +185,9 @@ pytest
 
 ## 许可
 
-Fossils 采用 [MIT 许可证](./LICENSE)。
+Fossils 软件代码与技术文档（含 `site/try/`）采用 [MIT 许可证](./LICENSE)。
+
+`docs/stories/` 以及 `site/` 下故事页面（如 `site/no-11.668/`）中的原创故事文字采用 [CC BY-NC-SA 4.0](./docs/stories/LICENSE) 协议授权；内嵌的第三方字体资源（如 Noto Serif SC）沿用其上游许可（SIL OFL 1.1）。
 
 ### 一点感想
 

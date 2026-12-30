@@ -173,7 +173,9 @@ pytest
 
 ## License
 
-Fossils is licensed under the [MIT License](./LICENSE).
+Fossils software and technical documentation (including `site/try/`) are licensed under the [MIT License](./LICENSE).
+
+Original story manuscripts and prose in `docs/stories/` and story pages under `site/` (such as `site/no-11.668/`) are licensed under [CC BY-NC-SA 4.0](./docs/stories/LICENSE). Bundled third-party fonts (such as Noto Serif SC) remain under their upstream licenses (SIL OFL 1.1).
 
 ### A Few Thoughts
 

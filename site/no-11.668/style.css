@@ -304,7 +304,8 @@ html[data-lang="en"] .manuscript-quote .quote-translation {
   color: var(--muted);
 }
 
-.sources-list a {
+.sources-list a,
+.license-note a {
   color: inherit;
   text-decoration: underline;
   text-decoration-color: var(--link-line);
@@ -313,7 +314,8 @@ html[data-lang="en"] .manuscript-quote .quote-translation {
   transition: color 0.15s ease, text-decoration-color 0.15s ease;
 }
 
-.sources-list a:hover {
+.sources-list a:hover,
+.license-note a:hover {
   color: var(--ink);
   text-decoration-color: var(--ink);
 }
