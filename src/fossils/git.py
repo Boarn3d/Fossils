@@ -94,7 +94,7 @@ _ISOLATED_GIT_ENV_KEYS = (
     "GIT_COMMON_DIR",
     "GIT_NAMESPACE",
 )
-_PUSH_CONFLICT_TOKENS = ("rejected", "non-fast-forward", "fetch first", "stale info")
+_PUSH_CONFLICT_TOKENS = ("[rejected]", "non-fast-forward", "fetch first", "stale info")
 _NO_AUTO_MAINTENANCE_ARGS = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
 _ISOLATED_GIT_CONFIG_ARGS = (
     "-c",
@@ -1160,8 +1160,13 @@ class Repo:
         if proc.returncode == 0:
             return
         stderr = redact_url(proc.stderr.decode("utf-8", errors="replace").strip())
-        if any(tok in stderr.lower() for tok in _PUSH_CONFLICT_TOKENS):
+        stderr_low = stderr.lower()
+        if any(tok in stderr_low for tok in _PUSH_CONFLICT_TOKENS):
             raise ConflictError(f"{context} push rejected (concurrent update): {stderr}")
+        if "[remote rejected]" in stderr_low:
+            raise FossilsError(
+                f"{context} push rejected by remote (hook, branch rule, or server error): {stderr}"
+            )
         raise FossilsError(f"git push to {context} failed: {stderr}")
 
     def is_shallow(self) -> bool:

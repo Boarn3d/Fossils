@@ -899,3 +899,42 @@ def test_git_env_isolates_locale_and_host_gpg_push_merge_settings(
     repo.merge_ff_only(c2)
     assert repo.resolve_commit("refs/heads/main") == c2
 
+
+def test_push_ref_distinguishes_concurrent_conflict_from_remote_server_rejection(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`push_ref` classifies `[remote rejected]` server/ruleset errors as `FossilsError` (1), not `ConflictError` (4)."""
+    import subprocess
+
+    repo = Repo.open(tmp_git_repo)
+    c1 = commit_file(tmp_git_repo, "a.txt", b"v1\n", "c1")
+
+    def _fake_stderr(stderr_bytes: bytes) -> None:
+        monkeypatch.setattr(
+            Repo,
+            "_git",
+            lambda _self, *_a, **_k: subprocess.CompletedProcess(["git"], 1, b"", stderr_bytes),
+        )
+
+    # Server/ruleset failure must NOT be misclassified as a concurrent update conflict.
+    _fake_stderr(
+        b"remote: fatal error in commit_refs_rules\n"
+        b" ! [remote rejected] abc -> proofs (fatal error in commit_refs_rules)\n"
+    )
+    with pytest.raises(FossilsError, match="rejected by remote") as exc_srv:
+        repo.push_ref("https://example.com/org/repo.git", f"{c1}:refs/heads/proofs", context="public branch")
+    assert not isinstance(exc_srv.value, ConflictError)
+    assert exc_srv.value.exit_code == 1
+
+    # Lease / fast-forward rejection raises ConflictError (exit 4).
+    _fake_stderr(b" ! [rejected] abc -> proofs (stale info)\n")
+    with pytest.raises(ConflictError, match="concurrent update") as exc_lease:
+        repo.push_ref("https://example.com/org/repo.git", f"{c1}:refs/heads/proofs", context="public branch")
+    assert exc_lease.value.exit_code == 4
+
+    # Remote-side non-fast-forward rejection still raises ConflictError (exit 4).
+    _fake_stderr(b" ! [remote rejected] abc -> proofs (non-fast-forward)\n")
+    with pytest.raises(ConflictError, match="concurrent update"):
+        repo.push_ref("https://example.com/org/repo.git", f"{c1}:refs/heads/proofs", context="public branch")
+
