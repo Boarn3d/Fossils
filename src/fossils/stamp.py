@@ -130,14 +130,48 @@ class PendingRequestItem:
     commit: CommitSummary | None
     upgrade_error: UpgradeError | None = None
 
+    @property
+    def request_id(self) -> str:
+        return self.summary.request_id
+
+    @property
+    def unreadable(self) -> bool:
+        return self.summary.unreadable
+
+    @property
+    def short_id(self) -> str:
+        digest = self.summary.digest_hex
+        return digest[:8] if digest else self.request_id
+
+    @property
+    def commit_missing(self) -> bool:
+        return self.commit is None and self.summary.commit_oid is not None
+
+    @property
+    def short_commit_oid(self) -> str | None:
+        oid = self.summary.commit_oid
+        return oid[:8] if oid is not None else None
+
 
 @dataclass(frozen=True)
 class AdmittedProofItem:
     proof: AdmittedProof
     commit: CommitSummary | None
 
+    @property
+    def short_digest(self) -> str:
+        return self.proof.digest_hex[:8]
 
-def _bind_pending_requests(
+    @property
+    def short_proof_id(self) -> str:
+        return self.proof.proof_id[:8]
+
+    @property
+    def short_commit_oid(self) -> str:
+        return self.proof.commit_oid[:8]
+
+
+def bind_pending_requests(
     summaries: tuple[PendingSummary, ...],
     commits: Mapping[str, CommitSummary],
     upgrade_errors: tuple[UpgradeError, ...] = (),
@@ -160,11 +194,15 @@ class StampReport:
     result: StampResult
     pending_requests: tuple[PendingRequestItem, ...]
 
+    @property
+    def short_commit_oid(self) -> str:
+        return self.result.commit_oid[:8]
+
     @classmethod
     def collect(cls, repo: Repo, result: StampResult) -> StampReport:
         oids = [entry.commit_oid for entry in result.pending_remaining if entry.commit_oid is not None]
         commits = repo.commit_summaries(oids)
-        return cls(result, _bind_pending_requests(result.pending_remaining, commits))
+        return cls(result, bind_pending_requests(result.pending_remaining, commits))
 
 
 @dataclass(frozen=True)
@@ -177,6 +215,10 @@ class UpdatePendingReport:
     strict: bool
 
     @property
+    def has_upgrade_errors(self) -> bool:
+        return bool(self.result.upgrade_errors)
+
+    @property
     def exit_code(self) -> int:
         return self.result.strict_exit_code() if self.strict else 0
 
@@ -187,7 +229,7 @@ class UpdatePendingReport:
         commits = repo.commit_summaries(oids)
         return cls(
             result=result,
-            pending_requests=_bind_pending_requests(
+            pending_requests=bind_pending_requests(
                 result.pending_remaining, commits, result.upgrade_errors,
             ),
             admitted_proofs=tuple(

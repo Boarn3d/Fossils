@@ -65,9 +65,16 @@ class SearchEntry:
     """One `merkle-v1` digest aligned with matching repository commits and proofs."""
 
     digest_hex: str
-    digest_merkle_v1: str
     commits: tuple[CommitSummary, ...] = ()
     proofs: tuple[ProofInfo, ...] = ()
+
+    @property
+    def digest_merkle_v1(self) -> str:
+        return format_merkle_v1(bytes.fromhex(self.digest_hex)).decode("ascii").strip()
+
+    @property
+    def short_digest(self) -> str:
+        return self.digest_hex[:8]
 
 
 @dataclass(frozen=True)
@@ -77,10 +84,6 @@ class SearchReport:
     query: str
     batch: bool
     entries: tuple[SearchEntry, ...]
-
-
-def _digest_wire_str(m_hex: str) -> str:
-    return format_merkle_v1(bytes.fromhex(m_hex)).decode("ascii").strip()
 
 
 def _extract_block_height(ots_bytes: bytes) -> int | None:
@@ -255,7 +258,6 @@ def _build_entries(
     return tuple(
         SearchEntry(
             digest_hex=entry.digest_hex,
-            digest_merkle_v1=_digest_wire_str(entry.digest_hex),
             commits=entry.commits,
             proofs=tuple(proofs_by_digest.get(entry.digest_hex, ())),
         )
@@ -329,7 +331,7 @@ def format_search_report(report: SearchReport) -> str:
             lines.append(f"Commits: {len(entry.commits)}")
             for commit in entry.commits:
                 date_part = commit.date_iso[:10] if commit.date_iso else ""
-                head = f"[{commit.oid[:8]}]"
+                head = f"[{commit.short_oid}]"
                 if commit.tags:
                     head += f" ({', '.join(commit.tags)})"
                 if date_part:
@@ -362,11 +364,11 @@ def format_search_report(report: SearchReport) -> str:
     for entry in report.entries:
         badge = _summarize_proofs_badge(entry.proofs)
         if entry.commits:
-            primary = format_aligned_commit(entry.digest_hex[:8], entry.commits[0])
+            primary = format_aligned_commit(entry.short_digest, entry.commits[0])
             extra = f"  (+{len(entry.commits) - 1} more commits)" if len(entry.commits) > 1 else ""
             lines.append(f"  - {primary}{extra}  {badge}")
         else:
-            lines.append(f"  - {entry.digest_hex[:8]}  (no matching commit)  {badge}")
+            lines.append(f"  - {entry.short_digest}  (no matching commit)  {badge}")
     lines.append(_OFFLINE_DISCLAIMER)
     return "\n".join(lines)
 
@@ -376,6 +378,7 @@ def write_search_csv(report: SearchReport, out: TextIO) -> None:
     writer = csv.writer(out, lineterminator="\n")
     writer.writerow(_CSV_COLUMNS)
     for entry in report.entries:
+        digest_merkle_v1 = entry.digest_merkle_v1
         commits: Sequence[CommitSummary | None] = entry.commits or (None,)
         proofs: Sequence[ProofInfo | None] = entry.proofs or (None,)
         for commit in commits:
@@ -383,9 +386,9 @@ def write_search_csv(report: SearchReport, out: TextIO) -> None:
                 writer.writerow(
                     [
                         entry.digest_hex,
-                        entry.digest_merkle_v1,
+                        digest_merkle_v1,
                         commit.oid if commit is not None else "",
-                        commit.oid[:8] if commit is not None else "",
+                        commit.short_oid if commit is not None else "",
                         ";".join(commit.tags) if commit is not None else "",
                         commit.date_iso if commit is not None else "",
                         commit.subject if commit is not None else "",

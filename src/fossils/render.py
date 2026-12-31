@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import singledispatch
 from pathlib import Path, PurePath
 
@@ -47,7 +47,14 @@ class ConfigReport:
 
     action: str
     path: Path
-    config: Config | None = None
+    config: Config | None = field(default=None, repr=False)
+
+    @property
+    def exists(self) -> bool | None:
+        """Only `config show` reports the result of a config lookup."""
+        if self.action == "show":
+            return self.config is not None
+        return None
 
 
 @dataclass(frozen=True)
@@ -103,24 +110,24 @@ def _(report: ConfigReport) -> str:
     return format_config(report.path, report.config)
 
 
-def _format_pending_requests(requests: tuple[PendingRequestItem, ...]) -> list[str]:
+def _format_pending_requests(
+    requests: tuple[PendingRequestItem, ...], *, has_upgrade_errors: bool = False,
+) -> list[str]:
     if not requests:
         return []
-    has_errors = any(request.upgrade_error is not None for request in requests)
-    suffix = "" if has_errors else " (waiting for Bitcoin)"
+    suffix = "" if has_upgrade_errors else " (waiting for Bitcoin)"
     lines = [f"pending: {len(requests)}{suffix}"]
     for request in requests:
-        summary = request.summary
-        short_id = summary.digest_hex[:8] if summary.digest_hex else summary.request_id
+        short_id = request.short_id
         if request.commit is not None:
             head = format_aligned_commit(short_id, request.commit)
-        elif summary.commit_oid is not None:
-            head = f"{short_id}  [{summary.commit_oid[:8]}] (commit missing)"
+        elif request.commit_missing:
+            head = f"{short_id}  [{request.short_commit_oid}] (commit missing)"
         else:
             head = short_id
         if request.upgrade_error is not None:
             lines.append(f"  - {head}  (upgrade deferred: {request.upgrade_error.message})")
-        elif has_errors:
+        elif has_upgrade_errors:
             lines.append(f"  - {head}  (waiting for Bitcoin)")
         else:
             lines.append(f"  - {head}")
@@ -130,14 +137,13 @@ def _format_pending_requests(requests: tuple[PendingRequestItem, ...]) -> list[s
 @render_text.register
 def _(report: StampReport) -> str:
     result = report.result
-    commit_short = result.commit_oid[:8]
-    detail = f"commit {commit_short}, merkle-v1/{result.digest_hex}"
+    detail = f"commit {report.short_commit_oid}, merkle-v1/{result.digest_hex}"
     lines: list[str] = []
 
     if result.status == "created":
         lines.append(f"pending created: {result.request_id} ({detail})")
     elif result.status == "already_stamped":
-        lines.append(f"already stamped: merkle-v1/{result.digest_hex} (commit {commit_short})")
+        lines.append(f"already stamped: merkle-v1/{result.digest_hex} (commit {report.short_commit_oid})")
     elif result.status == "already_pending":
         lines.append(f"already pending: {result.request_id} ({detail})")
     lines.append(f"signer: {result.signer_fingerprint}")
@@ -164,17 +170,18 @@ def _(report: UpdatePendingReport) -> str:
     if report.admitted_proofs:
         lines.append(f"admitted: {len(report.admitted_proofs)}")
         for item in report.admitted_proofs:
-            proof = item.proof
             head = (
-                format_aligned_commit(proof.digest_hex[:8], item.commit)
+                format_aligned_commit(item.short_digest, item.commit)
                 if item.commit is not None
-                else f"{proof.digest_hex[:8]}  [{proof.commit_oid[:8]}]"
+                else f"{item.short_digest}  [{item.short_commit_oid}]"
             )
             lines.append(
-                f"  - {head}  (block {proof.block_height}, proof {proof.proof_id[:8]})"
+                f"  - {head}  (block {item.proof.block_height}, proof {item.short_proof_id})"
             )
 
-    lines.extend(_format_pending_requests(report.pending_requests))
+    lines.extend(
+        _format_pending_requests(report.pending_requests, has_upgrade_errors=report.has_upgrade_errors)
+    )
     return "\n".join(lines) if lines else "no pending requests to update"
 
 
@@ -418,10 +425,7 @@ def _(report: StatusReport) -> dict[str, object]:
             "repo_root",
             "config_path",
             "config_exists",
-        ),
-        "work_branch": report.config.work_branch if report.config is not None else None,
-        **_pick(
-            report,
+            "work_branch",
             "tools",
             "signing_key_exists",
             "signing_key_fingerprint",
@@ -433,9 +437,7 @@ def _(report: StatusReport) -> dict[str, object]:
         ],
         "pending": [
             {
-                "request_id": item.request_id,
-                "digest_hex": item.digest_hex,
-                "commit_oid": item.commit.oid if item.commit is not None else item.commit_oid_hint,
+                **_pick(item.summary, "request_id", "digest_hex", "commit_oid"),
                 "commit": item.commit,
                 "unreadable": item.unreadable,
             }
@@ -448,8 +450,8 @@ def _(report: StatusReport) -> dict[str, object]:
 @_json_default.register
 def _(report: ConfigReport) -> dict[str, object]:
     data = _pick(report, "action", "path")
-    if report.action == "show":
-        data["exists"] = report.config is not None
+    if (exists := report.exists) is not None:
+        data["exists"] = exists
         data["config"] = report.config.redacted_dict() if report.config is not None else None
     return data
 

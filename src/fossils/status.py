@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from fossils import __version__
@@ -18,7 +18,7 @@ from fossils.records import (
     format_aligned_commit,
 )
 from fossils.signing import derive_public_key, public_key_fingerprint
-from fossils.stamp import list_pending_entries
+from fossils.stamp import PendingRequestItem, bind_pending_requests, list_pending_entries
 from fossils.sync import REMOTE_RECORDS_REF, REMOTE_WORK_REF
 
 _TOOL_TIMEOUT_SECONDS = 5
@@ -45,16 +45,16 @@ class SyncState:
 
 
 @dataclass(frozen=True)
-class AlignedProofItem:
-    """Display summary for one confirmed snapshot or pending request aligned to Git."""
+class ConfirmedProofItem:
+    """A confirmed snapshot and its newest matching Git commit, if available."""
 
-    short_id: str
-    digest_hex: str | None = None
-    request_id: str | None = None
-    commit: CommitSummary | None = None
-    commit_oid_hint: str | None = None
-    proof_count: int = 1
-    unreadable: bool = False
+    digest_hex: str
+    proof_count: int
+    commit: CommitSummary | None
+
+    @property
+    def short_id(self) -> str:
+        return self.digest_hex[:8]
 
 
 @dataclass(frozen=True)
@@ -66,15 +66,28 @@ class StatusReport:
     repo_root: Path | None = None
     config_path: Path | None = None
     config_exists: bool = False
-    config: Config | None = None
+    config: Config | None = field(default=None, repr=False)
     signing_key_exists: bool = False
     signing_key_fingerprint: str | None = None
-    effective_trusted_fingerprints: tuple[str, ...] = ()
-    proof_count: int = 0
-    confirmed_items: tuple[AlignedProofItem, ...] = ()
-    pending_items: tuple[AlignedProofItem, ...] = ()
+    confirmed_items: tuple[ConfirmedProofItem, ...] = ()
+    pending_items: tuple[PendingRequestItem, ...] = ()
     work_sync: SyncState | None = None
     records_sync: SyncState | None = None
+
+    @property
+    def proof_count(self) -> int:
+        return sum(item.proof_count for item in self.confirmed_items)
+
+    @property
+    def work_branch(self) -> str | None:
+        return self.config.work_branch if self.config is not None else None
+
+    @property
+    def effective_trusted_fingerprints(self) -> tuple[str, ...]:
+        configured = self.config.trusted_fingerprints if self.config is not None else ()
+        if self.signing_key_fingerprint is not None:
+            configured = (self.signing_key_fingerprint, *configured)
+        return tuple(dict.fromkeys(configured))
 
 
 def _first_line(*streams: bytes) -> str | None:
@@ -135,58 +148,18 @@ def _probe_tools(config: Config | None = None) -> tuple[ToolStatus, ...]:
     )
 
 
-def _collect_confirmed_items(repo: Repo) -> tuple[int, tuple[AlignedProofItem, ...]]:
+def _collect_confirmed_items(repo: Repo) -> tuple[ConfirmedProofItem, ...]:
     """Count formal proofs and align confirmed snapshots to local commits (newest first)."""
-    counts_by_m = count_record_proofs(repo)
-    if not counts_by_m:
-        return 0, ()
-
-    total_proofs = sum(counts_by_m.values())
-    aligned = align_digests_to_commits(repo, set(counts_by_m))
-    return total_proofs, tuple(
-        AlignedProofItem(
-            short_id=entry.digest_hex[:8],
+    counts_by_digest = count_record_proofs(repo)
+    aligned = align_digests_to_commits(repo, set(counts_by_digest))
+    return tuple(
+        ConfirmedProofItem(
             digest_hex=entry.digest_hex,
             commit=entry.commits[0] if entry.commits else None,
-            proof_count=counts_by_m[entry.digest_hex],
+            proof_count=counts_by_digest[entry.digest_hex],
         )
         for entry in aligned
     )
-
-
-def _collect_pending_items(repo: Repo) -> tuple[AlignedProofItem, ...]:
-    """Read local pending directories and batch-resolve their anchored commits."""
-    entries = list_pending_entries(repo)
-    if not entries:
-        return ()
-    summaries = repo.commit_summaries(
-        [entry.commit_oid for entry in entries if entry.commit_oid is not None]
-    )
-    items: list[AlignedProofItem] = []
-    for entry in entries:
-        commit = summaries.get(entry.commit_oid) if entry.commit_oid is not None else None
-        if entry.unreadable and commit is None and entry.commit_oid is None:
-            items.append(
-                AlignedProofItem(
-                    short_id=entry.request_id,
-                    request_id=entry.request_id,
-                    digest_hex=entry.digest_hex,
-                    unreadable=True,
-                )
-            )
-            continue
-        short_id = (entry.digest_hex or entry.request_id)[:8]
-        items.append(
-            AlignedProofItem(
-                short_id=short_id,
-                request_id=entry.request_id,
-                digest_hex=entry.digest_hex,
-                commit=commit,
-                commit_oid_hint=entry.commit_oid,
-                unreadable=entry.unreadable,
-            )
-        )
-    return tuple(items)
 
 
 def _compute_sync_state(repo: Repo, local_ref: str, remote_ref: str) -> SyncState:
@@ -236,18 +209,15 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
             except FossilsError:
                 signing_key_fp = None
 
-    effective_trusted = list(
-        dict.fromkeys(
-            ([signing_key_fp] if signing_key_fp is not None else [])
-            + list(config.trusted_fingerprints)
-        )
-    )
     work_sync = (
         _compute_sync_state(repo, f"refs/heads/{config.work_branch}", REMOTE_WORK_REF)
         if config.work_branch is not None
         else None
     )
-    proof_count, confirmed_items = _collect_confirmed_items(repo)
+    confirmed_items = _collect_confirmed_items(repo)
+    pending = list_pending_entries(repo)
+    pending_oids = [item.commit_oid for item in pending if item.commit_oid is not None]
+    commits = repo.commit_summaries(pending_oids)
     return StatusReport(
         in_repo=True,
         tools=tools,
@@ -257,10 +227,8 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
         config=config,
         signing_key_exists=signing_key_exists,
         signing_key_fingerprint=signing_key_fp,
-        effective_trusted_fingerprints=tuple(effective_trusted),
-        proof_count=proof_count,
         confirmed_items=confirmed_items,
-        pending_items=_collect_pending_items(repo),
+        pending_items=bind_pending_requests(pending, commits),
         work_sync=work_sync,
         records_sync=_compute_sync_state(repo, RECORDS_REF, REMOTE_RECORDS_REF),
     )
@@ -284,17 +252,25 @@ def _format_sync(sync: SyncState) -> str:
             return sync.state
 
 
-def _format_aligned_item(item: AlignedProofItem, *, is_pending: bool) -> str:
+def _format_confirmed_proof(item: ConfirmedProofItem) -> str:
     suffix = f"  ({item.proof_count} proofs)" if item.proof_count > 1 else ""
     if item.commit is not None:
         return f"    - {format_aligned_commit(item.short_id, item.commit)}{suffix}"
-    if item.unreadable:
-        return f"    - {item.short_id}  (unreadable metadata)"
-    if is_pending and item.commit_oid_hint is not None:
-        return f"    - {item.short_id}  [{item.commit_oid_hint[:8]}] (commit missing)"
-    if is_pending:
-        return f"    - {item.short_id}  (commit unknown)"
     return f"    - {item.short_id}  (snapshot only; no matching commit){suffix}"
+
+
+def _format_pending_request(item: PendingRequestItem) -> str:
+    # Status abbreviates request IDs unless unreadable metadata leaves no commit hint.
+    short_id = item.short_id[:8]
+    if item.commit is not None:
+        return f"    - {format_aligned_commit(short_id, item.commit)}"
+    if item.unreadable:
+        if not item.commit_missing:
+            short_id = item.request_id
+        return f"    - {short_id}  (unreadable metadata)"
+    if item.commit_missing:
+        return f"    - {short_id}  [{item.short_commit_oid}] (commit missing)"
+    return f"    - {short_id}  (commit unknown)"
 
 
 def format_status(report: StatusReport) -> str:
@@ -327,7 +303,7 @@ def format_status(report: StatusReport) -> str:
         [
             f"Repository: {report.repo_root}",
             f"  config:      {cfg_label}",
-            f"  work branch: {cfg.work_branch or '(not configured)'}",
+            f"  work branch: {report.work_branch or '(not configured)'}",
             "",
             "Identity & Trust:",
         ]
@@ -341,18 +317,18 @@ def format_status(report: StatusReport) -> str:
     else:
         lines.append(f"  signing key: {cfg.signing_key} (exists, fingerprint unavailable)")
 
-    total_trusted = len(report.effective_trusted_fingerprints)
+    trusted = report.effective_trusted_fingerprints
     if cfg.trusted_fingerprints:
-        lines.append(f"  trusted:     {total_trusted} key(s)")
-        lines.extend(f"    - {fp}" for fp in report.effective_trusted_fingerprints)
-    elif total_trusted == 1:
+        lines.append(f"  trusted:     {len(trusted)} key(s)")
+        lines.extend(f"    - {fp}" for fp in trusted)
+    elif trusted:
         lines.append("  trusted:     1 key (signing key)")
     else:
         lines.append("  trusted:     (none)")
 
     lines.extend(["", "Proofs (local):", f"  confirmed:   {report.proof_count}"])
     for item in report.confirmed_items[:_STATUS_CONFIRMED_LIMIT]:
-        lines.append(_format_aligned_item(item, is_pending=False))
+        lines.append(_format_confirmed_proof(item))
     hidden_confirmed = len(report.confirmed_items) - _STATUS_CONFIRMED_LIMIT
     if hidden_confirmed > 0:
         lines.append(f"    ... and {hidden_confirmed} more (use `fossils search` to inspect)")
@@ -365,7 +341,7 @@ def format_status(report: StatusReport) -> str:
     )
     lines.append(pending_header)
     for item in report.pending_items:
-        lines.append(_format_aligned_item(item, is_pending=True))
+        lines.append(_format_pending_request(item))
     lines.extend(["", "Channels:"])
 
     has_sync_config = bool(cfg.remote or cfg.remote_branch)

@@ -380,7 +380,7 @@ def format_aligned_commit(
     subject_limit: int = _SUBJECT_MAX_CHARS,
 ) -> str:
     """Format a Style-C aligned line: `<8hex>  [<8commit>] (tag)  <subject>`."""
-    head = f"{short_id}  [{commit.oid[:8]}]"
+    head = f"{short_id}  [{commit.short_oid}]"
     if commit.tags:
         head += f" ({', '.join(commit.tags)})"
     subj = _truncate_subject(commit.subject, subject_limit) if commit.subject else ""

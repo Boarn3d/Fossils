@@ -616,20 +616,52 @@ def test_json_corruption_reporting_and_runtime_boundaries(
         render_json(command="config", data=Config(remote="https://u:secret@example.com/r.git"))
 
 
+def test_status_pending_without_digest_keeps_original_ids_and_commit_hints(
+    tmp_git_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_git_repo)
+    repo = Repo.open(tmp_git_repo)
+    pending = repo.common_dir / "fossils" / "pending"
+    missing_oid = "a" * len(repo.empty_tree_oid())
+    for request_id, meta in (
+        ("missing-commit", {"commit_oid": missing_oid}),
+        ("unknown-commit", {}),
+        ("unreadable-request", None),
+    ):
+        directory = pending / request_id
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    assert main(["status"]) == 0
+    text = capsys.readouterr().out
+    assert "missing-  [aaaaaaaa] (commit missing)" in text
+    assert "unknown-  (commit unknown)" in text
+    assert "unreadable-request  (unreadable metadata)" in text
+    code, payload = _run_json(capsys, ["status", "--json"])
+    assert code == 0
+    missing, unknown, unreadable = payload["data"]["pending"]
+    assert missing == {
+        "request_id": "missing-commit", "digest_hex": None, "commit_oid": missing_oid,
+        "commit": None, "unreadable": False,
+    }
+    assert unknown["commit_oid"] is None
+    assert unreadable["unreadable"] is True
+
+
 def test_update_report_keeps_missing_commit_and_matches_errors_by_request(tmp_git_repo: Path) -> None:
     repo = Repo.open(tmp_git_repo)
     missing_oid = "a" * len(repo.empty_tree_oid())
     result = UpdatePendingResult(
         pending_remaining=(
-            PendingSummary("first", None, missing_oid),
+            PendingSummary("first-request", None, missing_oid),
             PendingSummary("second", None, None, unreadable=True),
         ),
-        upgrade_errors=(UpgradeError("second", "bad config", 2), UpgradeError("first", "offline", 1)),
+        upgrade_errors=(UpgradeError("second", "bad config", 2), UpgradeError("first-request", "offline", 1)),
     )
     report = UpdatePendingReport.collect(repo, result, strict=True)
     text, code = render_result(report, command="stamp", as_json=False)
     assert code == 2
-    assert "first  [aaaaaaaa] (commit missing)  (upgrade deferred: offline)" in text
+    assert "first-request  [aaaaaaaa] (commit missing)  (upgrade deferred: offline)" in text
     assert "second  (upgrade deferred: bad config)" in text
     payload, code = render_result(report, command="stamp", as_json=True)
     assert code == 2

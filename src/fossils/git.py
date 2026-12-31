@@ -161,6 +161,10 @@ class CommitSummary:
     tags: tuple[str, ...]
     subject: str
 
+    @property
+    def short_oid(self) -> str:
+        return self.oid[:8]
+
 
 _COMMIT_LOG_FORMAT = "%H%x1f%T%x1f%cI%x1f%D%x1f%s"
 
