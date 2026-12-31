@@ -103,9 +103,9 @@ def _render_text(outcome: object) -> str:
     raise TypeError(f"unsupported text render type: {type(outcome).__name__}")
 
 
-@_render_text.register
-def _(report: StatusReport) -> str:
-    return format_status(report)
+_render_text.register(StatusReport, format_status)
+_render_text.register(FsckReport, format_fsck)
+_render_text.register(SearchReport, format_search_report)
 
 
 @_render_text.register
@@ -376,16 +376,6 @@ def _(result: VerifyResult) -> str:
     )
 
 
-@_render_text.register
-def _(report: FsckReport) -> str:
-    return format_fsck(report)
-
-
-@_render_text.register
-def _(report: SearchReport) -> str:
-    return format_search_report(report)
-
-
 # -- Structured JSON serializers (schema v1, fail-closed `json.dumps(default=...)`) --
 
 
@@ -398,47 +388,41 @@ def _json_default(obj: object) -> object:
     raise TypeError(f"unsupported JSON value type: {type(obj).__name__}")
 
 
-@_json_default.register
-def _(path: PurePath) -> str:
-    return str(path)
+def _json_fields(cls: type, *names: str) -> None:
+    _json_default.register(cls, lambda obj: _pick(obj, *names))
 
 
-@_json_default.register
-def _(commit: CommitSummary) -> dict[str, object]:
-    return _pick(commit, "oid", "tree_oid", "date_iso", "tags", "subject")
+_json_default.register(PurePath, str)
 
-
-@_json_default.register
-def _(sync: SyncState) -> dict[str, object]:
-    return _pick(sync, "state", "ahead", "behind")
-
-
-@_json_default.register
-def _(tool: ToolStatus) -> dict[str, object]:
-    return _pick(tool, "name", "available", "version", "error")
-
-
-@_json_default.register
-def _(item: AdmittedProof) -> dict[str, object]:
-    return _pick(item, "digest_hex", "proof_id", "block_height", "commit_oid")
-
-
-@_json_default.register
-def _(err: UpgradeError) -> dict[str, object]:
-    return _pick(err, "request_id", "message", "exit_code")
-
-
-@_json_default.register
-def _(local: LocalFsckResult) -> dict[str, object]:
-    return _pick(
-        local,
-        "object_format",
-        "records_present",
-        "snapshot_count",
-        "proof_count",
-        "pending_healthy",
-        "work_commit_date",
-    )
+_json_fields(CommitSummary, "oid", "tree_oid", "date_iso", "tags", "subject")
+_json_fields(SyncState, "state", "ahead", "behind")
+_json_fields(ToolStatus, "name", "available", "version", "error")
+_json_fields(AdmittedProof, "digest_hex", "proof_id", "block_height", "commit_oid")
+_json_fields(UpgradeError, "request_id", "message", "exit_code")
+_json_fields(ProofInfo, "status", "proof_id", "signer_fingerprint", "block_height", "source")
+_json_fields(SearchEntry, "digest_hex", "commits", "proofs")
+_json_fields(SearchReport, "query", "entries")
+_json_fields(PublicAuditResult, "remote_url", "branch", "commit_oid", "snapshot_count", "proof_count")
+_json_fields(FsckReport, "offline_ots", "ots_source", "skipped", "local", "remote", "publish")
+_json_fields(
+    LocalFsckResult,
+    "object_format", "records_present", "snapshot_count", "proof_count",
+    "pending_healthy", "work_commit_date",
+)
+_json_fields(
+    PullResult,
+    "outer_commit", "skipped_download", "records_status", "work_status",
+    "untrusted_fingerprints", "deferred_reason", "recipients_mismatch",
+)
+_json_fields(
+    ExportResult,
+    "dest", "digest_hex", "proof_id", "block_height", "file_count", "total_files", "selective",
+)
+_json_fields(
+    VerifyResult,
+    "digest_hex", "proof_id", "author_fingerprint", "block_height", "block_time", "verified_by",
+    "work_verified", "work_mode", "verified_files", "total_files", "matched_path",
+)
 
 
 @_json_default.register
@@ -463,21 +447,6 @@ def _(remote: RemoteFsckResult) -> dict[str, object]:
             "records_relation",
         ),
     }
-
-
-@_json_default.register
-def _(audit: PublicAuditResult) -> dict[str, object]:
-    return _pick(audit, "remote_url", "branch", "commit_oid", "snapshot_count", "proof_count")
-
-
-@_json_default.register
-def _(proof: ProofInfo) -> dict[str, object]:
-    return _pick(proof, "status", "proof_id", "signer_fingerprint", "block_height", "source")
-
-
-@_json_default.register
-def _(entry: SearchEntry) -> dict[str, object]:
-    return _pick(entry, "digest_hex", "commits", "proofs")
 
 
 @_json_default.register
@@ -586,20 +555,6 @@ def _(outcome: PushOutcome) -> dict[str, object]:
 
 
 @_json_default.register
-def _(result: PullResult) -> dict[str, object]:
-    return _pick(
-        result,
-        "outer_commit",
-        "skipped_download",
-        "records_status",
-        "work_status",
-        "untrusted_fingerprints",
-        "deferred_reason",
-        "recipients_mismatch",
-    )
-
-
-@_json_default.register
 def _(outcome: PublishOutcome) -> dict[str, object]:
     return _pick(
         outcome.result,
@@ -609,48 +564,6 @@ def _(outcome: PublishOutcome) -> dict[str, object]:
         "published_paths",
         "nothing_to_publish",
     )
-
-
-@_json_default.register
-def _(result: ExportResult) -> dict[str, object]:
-    return _pick(
-        result,
-        "dest",
-        "digest_hex",
-        "proof_id",
-        "block_height",
-        "file_count",
-        "total_files",
-        "selective",
-    )
-
-
-@_json_default.register
-def _(result: VerifyResult) -> dict[str, object]:
-    return _pick(
-        result,
-        "digest_hex",
-        "proof_id",
-        "author_fingerprint",
-        "block_height",
-        "block_time",
-        "verified_by",
-        "work_verified",
-        "work_mode",
-        "verified_files",
-        "total_files",
-        "matched_path",
-    )
-
-
-@_json_default.register
-def _(report: FsckReport) -> dict[str, object]:
-    return _pick(report, "offline_ots", "ots_source", "skipped", "local", "remote", "publish")
-
-
-@_json_default.register
-def _(report: SearchReport) -> dict[str, object]:
-    return _pick(report, "query", "entries")
 
 
 # -- Public rendering entry points --
