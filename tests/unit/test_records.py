@@ -56,7 +56,7 @@ from fossils.signing import (
     public_key_fingerprint,
     sign_digest,
 )
-from fossils.stamp import PENDING_REF_PREFIX, stamp, update_pending
+from fossils.stamp import PENDING_REF_PREFIX, PendingSummary, stamp, update_pending
 
 
 def _make_materials(
@@ -454,18 +454,24 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     assert rep1.status == "created"
     assert rep1.request_id is not None
     assert rep1.digest_hex == expected_h
+    signer_fp = public_key_fingerprint(derive_public_key(ssh_ed25519_key))
+    assert rep1.signer_fingerprint == signer_fp
+    assert rep1.pending_remaining == (
+        PendingSummary(rep1.request_id, expected_h, c1, signer_fingerprint=signer_fp),
+    )
     assert repo.resolve_ref(f"{PENDING_REF_PREFIX}{rep1.request_id}") == c1
 
     # 3. Repeated stamp on same content reuses existing pending (no duplicate).
     rep2 = stamp(repo, cfg, ots_backend=backend)
     assert rep2.status == "already_pending"
     assert rep2.request_id == rep1.request_id
+    assert rep2.pending_remaining == rep1.pending_remaining
 
     # 4. Calendar offline during --update preserves original pending files untouched.
     backend.calendar_offline = True
     rep_off = update_pending(repo, cfg, ots_backend=backend)
     assert rep_off.admitted == ()
-    assert rep_off.pending_remaining == (rep1.request_id,)
+    assert rep_off.pending_remaining == rep1.pending_remaining
     assert len(rep_off.upgrade_errors) == 1
     backend.calendar_offline = False
 
@@ -538,7 +544,11 @@ def test_stamp_does_not_upgrade_existing_pending_and_dedups_offline(
         rep2 = stamp(repo, cfg, target=c2, ots_backend=backend)
     assert rep2.status == "created"
     assert rep2.request_id is not None
-    assert set(rep2.pending_remaining) == {"000-corrupt", rep1.request_id, rep2.request_id}
+    assert rep2.pending_remaining == (
+        PendingSummary("000-corrupt", None, None, unreadable=True),
+        *rep1.pending_remaining,
+        PendingSummary(rep2.request_id, rep2.digest_hex, c2, signer_fingerprint=rep2.signer_fingerprint),
+    )
     assert backend.stamp_calls == 2
     assert progress_seen == ["submitting timestamp...", ""]
 
@@ -672,7 +682,7 @@ def test_stamp_calls_verify_strict_once_and_isolates_corrupt_pending(
     assert rep2.admitted[0].block_height == 805000
 
     # Corrupt pending must be preserved in pending_remaining and reported in upgrade_errors.
-    assert rep2.pending_remaining == ("000-corrupt",)
+    assert rep2.pending_remaining == (PendingSummary("000-corrupt", None, None, unreadable=True),)
     assert len(rep2.upgrade_errors) == 1
     assert rep2.upgrade_errors[0].request_id == "000-corrupt"
     assert corrupt_dir.is_dir()
@@ -870,7 +880,7 @@ def test_proof_max_sizes_enforced_on_verify_write_and_pending_read(
     backend.confirmed = True
     rep2 = update_pending(repo, cfg, ots_backend=backend)
     assert len(rep2.admitted) == 1
-    assert rep2.pending_remaining == tuple(expected_remaining)
+    assert [entry.request_id for entry in rep2.pending_remaining] == expected_remaining
     errors = {err.request_id: err.message for err in rep2.upgrade_errors}
     assert set(errors) == set(expected_remaining)
     for req_id, expected_msg in expected_substrings.items():

@@ -33,8 +33,7 @@ from fossils.render import (
     render_result,
 )
 from fossils.search import search_repo, write_search_csv
-from fossils.signing import derive_public_key, public_key_fingerprint
-from fossils.stamp import list_pending_entries, list_pending_ids, stamp, update_pending
+from fossils.stamp import StampResult, list_pending_ids, stamp, update_pending
 from fossils.status import collect_status
 from fossils.sync import epull, epush
 
@@ -97,65 +96,29 @@ def _cmd_stamp(args: argparse.Namespace) -> StampOutcome | UpdatePendingOutcome 
         raise ConfigError("--strict requires --update")
     repo = Repo.open()
     cfg = Config.from_repo(repo)
-    if args.update:
-        update_res = update_pending(repo, cfg)
-        pending_by_id = (
-            {entry.request_id: entry for entry in list_pending_entries(repo)}
-            if update_res.pending_remaining
-            else {}
-        )
-        commits = {}
-        if not args.json_output:
-            commit_oids = [item.commit_oid for item in update_res.admitted]
-            commit_oids.extend(
-                entry.commit_oid
-                for req_id in update_res.pending_remaining
-                if (entry := pending_by_id.get(req_id)) is not None
-                and entry.commit_oid is not None
-            )
-            commits = repo.commit_summaries(commit_oids) if commit_oids else {}
-        outcome = UpdatePendingOutcome(
-            result=update_res,
-            pending_by_id=pending_by_id,
-            commits=commits,
-        )
-        exit_code = update_res.strict_exit_code() if args.strict else 0
-        if exit_code != 0:
-            if update_res.upgrade_errors:
-                error_message = "; ".join(
-                    f"{e.request_id}: {e.message}" for e in update_res.upgrade_errors
-                )
-            else:
-                error_message = (
-                    f"{len(update_res.pending_remaining)} pending request(s) "
-                    "still waiting for Bitcoin confirmation"
-                )
-            return ExitOutcome(outcome=outcome, exit_code=exit_code, error_message=error_message)
-        return outcome
-
-    stamp_res = stamp(repo, cfg, target=args.commit)
-    pending_by_id = (
-        {entry.request_id: entry for entry in list_pending_entries(repo)}
-        if stamp_res.pending_remaining
-        else {}
-    )
+    result = update_pending(repo, cfg) if args.update else stamp(repo, cfg, target=args.commit)
     commits = {}
-    signer_fp: str | None = None
     if not args.json_output:
-        if cfg.signing_key is not None:
-            signer_fp = public_key_fingerprint(derive_public_key(repo.resolve_path(cfg.signing_key)))
-        commit_oids = [
-            entry.commit_oid
-            for req_id in stamp_res.pending_remaining
-            if (entry := pending_by_id.get(req_id)) is not None and entry.commit_oid is not None
-        ]
-        commits = repo.commit_summaries(commit_oids) if commit_oids else {}
-    return StampOutcome(
-        result=stamp_res,
-        pending_by_id=pending_by_id,
-        commits=commits,
-        signer_fp=signer_fp,
-    )
+        commit_oids = [e.commit_oid for e in result.pending_remaining if e.commit_oid is not None]
+        if not isinstance(result, StampResult):
+            commit_oids.extend(item.commit_oid for item in result.admitted)
+        commits = repo.commit_summaries(commit_oids)
+
+    if isinstance(result, StampResult):
+        return StampOutcome(result, commits)
+
+    outcome = UpdatePendingOutcome(result, commits)
+    exit_code = result.strict_exit_code() if args.strict else 0
+    if not exit_code:
+        return outcome
+    if result.upgrade_errors:
+        error_message = "; ".join(f"{e.request_id}: {e.message}" for e in result.upgrade_errors)
+    else:
+        error_message = (
+            f"{len(result.pending_remaining)} pending request(s) "
+            "still waiting for Bitcoin confirmation"
+        )
+    return ExitOutcome(outcome=outcome, exit_code=exit_code, error_message=error_message)
 
 
 def _cmd_epush(args: argparse.Namespace) -> PushOutcome:

@@ -1540,7 +1540,7 @@ def test_stamp_update_and_fsck_reject_tampered_pending_before_upgrade(
     assert len(upgrade_calls) == 1
     assert len(rep_mixed.admitted) == 1
     assert rep_mixed.admitted[0].block_height == 880000
-    assert rep_mixed.pending_remaining == (req1,)
+    assert [entry.request_id for entry in rep_mixed.pending_remaining] == [req1]
     assert [err.request_id for err in rep_mixed.upgrade_errors] == [req1]
     assert rep_mixed.strict_exit_code() == VerificationError.exit_code
 

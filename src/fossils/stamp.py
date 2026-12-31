@@ -86,8 +86,9 @@ class StampResult:
     status: str  # created | already_pending | already_stamped
     digest_hex: str
     commit_oid: str
+    signer_fingerprint: str
     request_id: str | None = None
-    pending_remaining: tuple[str, ...] = ()
+    pending_remaining: tuple[PendingSummary, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -95,7 +96,7 @@ class UpdatePendingResult:
     """Summary returned by `update_pending()`."""
 
     admitted: tuple[AdmittedProof, ...] = ()
-    pending_remaining: tuple[str, ...] = ()
+    pending_remaining: tuple[PendingSummary, ...] = ()
     upgrade_errors: tuple[UpgradeError, ...] = ()
 
     def strict_exit_code(self) -> int:
@@ -113,7 +114,7 @@ class UpdatePendingResult:
 
 @dataclass(frozen=True)
 class PendingSummary:
-    """Read-only summary of one local pending entry for status and offline search."""
+    """Unverified metadata for one local pending request."""
 
     request_id: str
     digest_hex: str | None
@@ -300,6 +301,21 @@ def list_pending_ids(repo: Repo) -> tuple[str, ...]:
     return tuple(child.name for child in pending_paths if not child.is_symlink() and child.is_dir())
 
 
+def _pending_summary(req_dir: Path, pending_refs: Mapping[str, str]) -> PendingSummary:
+    req_id = req_dir.name
+    ref_commit = pending_refs.get(f"{PENDING_REF_PREFIX}{req_id}")
+    try:
+        meta = _read_pending_meta(req_dir)
+        return PendingSummary(
+            request_id=req_id,
+            digest_hex=meta.get("digest_hex") or None,
+            commit_oid=ref_commit or meta.get("commit_oid") or None,
+            signer_fingerprint=_read_pending_signer_fingerprint(req_dir),
+        )
+    except (FossilsError, OSError):
+        return PendingSummary(req_id, None, ref_commit, unreadable=True)
+
+
 def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
     """Return read-only summaries for local pending directories without failing on bad items."""
     try:
@@ -309,31 +325,7 @@ def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
     if not pending_paths:
         return ()
     pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
-    entries: list[PendingSummary] = []
-    for req_dir in pending_paths:
-        req_id = req_dir.name
-        ref_commit = pending_refs.get(f"{PENDING_REF_PREFIX}{req_id}")
-        try:
-            meta = _read_pending_meta(req_dir)
-            entries.append(
-                PendingSummary(
-                    request_id=req_id,
-                    digest_hex=meta.get("digest_hex") or None,
-                    commit_oid=ref_commit or meta.get("commit_oid") or None,
-                    unreadable=False,
-                    signer_fingerprint=_read_pending_signer_fingerprint(req_dir),
-                )
-            )
-        except (FossilsError, OSError):
-            entries.append(
-                PendingSummary(
-                    request_id=req_id,
-                    digest_hex=None,
-                    commit_oid=ref_commit,
-                    unreadable=True,
-                )
-            )
-    return tuple(entries)
+    return tuple(_pending_summary(path, pending_refs) for path in pending_paths)
 
 
 def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:
@@ -420,7 +412,7 @@ def update_pending(
         trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
         pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
         admitted: list[AdmittedProof] = []
-        pending_remaining: list[str] = []
+        pending_remaining: list[PendingSummary] = []
         upgrade_errors: list[UpgradeError] = []
         total = len(pending_paths)
 
@@ -437,7 +429,7 @@ def update_pending(
                 if isinstance(outcome, AdmittedProof):
                     admitted.append(outcome)
                     continue
-                pending_remaining.append(req_dir.name)
+                pending_remaining.append(_pending_summary(req_dir, pending_refs))
                 if isinstance(outcome, UpgradeError):
                     upgrade_errors.append(outcome)
         finally:
@@ -478,7 +470,8 @@ def stamp(
         author_pub = derive_public_key(signing_key_path)
         current_fp = public_key_fingerprint(author_pub)
 
-        existing_pending = [req_dir.name for req_dir in pending_paths]
+        pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX) if pending_paths else {}
+        existing_pending = tuple(_pending_summary(path, pending_refs) for path in pending_paths)
 
         records_oid = repo.resolve_ref(RECORDS_REF)
         if (
@@ -491,30 +484,27 @@ def stamp(
                 status="already_stamped",
                 digest_hex=m_hex,
                 commit_oid=commit_oid,
-                pending_remaining=tuple(existing_pending),
+                signer_fingerprint=current_fp,
+                pending_remaining=existing_pending,
             )
 
-        # Offline dedup: reuse a valid local pending receipt for the same digest and signer
-        # without contacting remote OTS calendars for unrelated pending items.
-        if pending_paths:
-            pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
-            for req_dir in pending_paths:
-                try:
-                    meta = _read_pending_meta(req_dir)
-                    meta_hex = meta.get("digest_hex")
-                    if meta_hex is not None and meta_hex != m_hex:
-                        continue
-                    receipt = PendingReceipt.load(repo, req_dir, pending_refs=pending_refs)
-                except (FossilsError, OSError):
-                    continue
-                if receipt.digest_hex == m_hex and receipt.signer_fingerprint == current_fp:
-                    return StampResult(
-                        status="already_pending",
-                        digest_hex=m_hex,
-                        commit_oid=commit_oid,
-                        request_id=receipt.request_id,
-                        pending_remaining=tuple(existing_pending),
-                    )
+        # Summaries only narrow the candidates; reuse requires a verified receipt.
+        for req_dir, entry in zip(pending_paths, existing_pending, strict=True):
+            if entry.unreadable or entry.digest_hex not in (None, m_hex):
+                continue
+            try:
+                receipt = PendingReceipt.load(repo, req_dir, pending_refs=pending_refs)
+            except (FossilsError, OSError):
+                continue
+            if receipt.digest_hex == m_hex and receipt.signer_fingerprint == current_fp:
+                return StampResult(
+                    status="already_pending",
+                    digest_hex=m_hex,
+                    commit_oid=commit_oid,
+                    signer_fingerprint=current_fp,
+                    request_id=receipt.request_id,
+                    pending_remaining=existing_pending,
+                )
 
         backend = ots_backend if ots_backend is not None else build_ots_backend(config)
 
@@ -551,10 +541,12 @@ def stamp(
                 repo.update_refs_atomic([(pending_ref, None, commit_oid)])
             raise
 
+        created = PendingSummary(request_id, m_hex, commit_oid, signer_fingerprint=current_fp)
         return StampResult(
             status="created",
             digest_hex=m_hex,
             commit_oid=commit_oid,
+            signer_fingerprint=current_fp,
             request_id=request_id,
-            pending_remaining=tuple([*existing_pending, request_id]),
+            pending_remaining=(*existing_pending, created),
         )
