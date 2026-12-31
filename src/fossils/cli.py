@@ -15,9 +15,9 @@ from typing import NoReturn
 
 from fossils import __version__
 from fossils.config import Config, annotate_config
-from fossils.export import export_proof, export_proof_from_dir, verify_proof_dir
-from fossils.fsck import run_fsck
-from fossils.git import ConfigError, FossilsError, RemoteRepoTarget, Repo
+from fossils.export import ExportResult, VerifyResult, export_proof, export_proof_from_dir, verify_proof_dir
+from fossils.fsck import FsckReport, run_fsck
+from fossils.git import ConfigError, FossilsError, Repo, redact_url
 from fossils.init import run_init
 from fossils.ots import build_ots_backend
 from fossils.progress import progress_scope
@@ -29,10 +29,10 @@ from fossils.render import (
     render_error,
     render_result,
 )
-from fossils.search import search_repo, write_search_csv
+from fossils.search import SearchReport, search_repo, write_search_csv
 from fossils.stamp import StampReport, UpdatePendingReport, list_pending_ids, stamp, update_pending
-from fossils.status import collect_status
-from fossils.sync import epull, epush
+from fossils.status import StatusReport, collect_status
+from fossils.sync import PullResult, epull, epush
 
 
 @contextlib.contextmanager
@@ -59,7 +59,7 @@ def _cmd_init(_args: argparse.Namespace) -> int:
     return run_init()
 
 
-def _cmd_status(_args: argparse.Namespace) -> object:
+def _cmd_status(_args: argparse.Namespace) -> StatusReport:
     return collect_status()
 
 
@@ -81,8 +81,8 @@ def _cmd_config(args: argparse.Namespace) -> ConfigReport:
         except FileExistsError as exc:
             raise ConfigError(f"config already exists: {cfg_path}") from exc
         return ConfigReport(action="init", path=cfg_path)
-    config = Config.from_repo(repo) if cfg_path.exists() else None
-    return ConfigReport(action="show", path=cfg_path, config=config)
+    redacted_config = Config.from_repo(repo).redacted_dict() if cfg_path.exists() else None
+    return ConfigReport(action="show", path=cfg_path, redacted_config=redacted_config)
 
 
 def _cmd_stamp(args: argparse.Namespace) -> StampReport | UpdatePendingReport:
@@ -118,7 +118,7 @@ def _cmd_epush(args: argparse.Namespace) -> PushReport:
     )
 
 
-def _cmd_epull(args: argparse.Namespace) -> object:
+def _cmd_epull(args: argparse.Namespace) -> PullResult:
     repo = Repo.open()
     return epull(repo, Config.from_repo(repo), remote=args.remote, strict=args.strict)
 
@@ -127,17 +127,17 @@ def _cmd_publish(args: argparse.Namespace) -> PublishReport:
     repo = Repo.open()
     config = Config.from_repo(repo)
     selected = args.remote if args.remote is not None else config.publish_remote
-    remote = RemoteRepoTarget(selected) if selected is not None else None
     result = publish_proofs(
         repo,
         config,
         version=args.version,
         publish_all=args.publish_all,
-        remote=remote.raw if remote is not None else None,
+        remote=selected,
         branch=args.branch,
         message=args.message,
     )
-    return PublishReport(result, remote)
+    redacted_remote = redact_url(selected) if selected is not None else result.remote_url
+    return PublishReport(result, redacted_remote=redacted_remote)
 
 
 def _optional_repo_config() -> Config | None:
@@ -151,7 +151,7 @@ def _optional_repo_config() -> Config | None:
     return Config.from_repo(repo)
 
 
-def _cmd_export(args: argparse.Namespace) -> object:
+def _cmd_export(args: argparse.Namespace) -> ExportResult:
     if args.work is not None or args.proof is not None:
         if args.work is None or args.proof is None:
             raise ConfigError("--work and --proof must be specified together")
@@ -186,7 +186,7 @@ def _cmd_export(args: argparse.Namespace) -> object:
     )
 
 
-def _cmd_verify(args: argparse.Namespace) -> object:
+def _cmd_verify(args: argparse.Namespace) -> VerifyResult:
     if args.work_dir is not None and args.work_opt is not None:
         raise ConfigError("specify work directory either positionally or via --work, not both")
     work_raw = args.work_dir if args.work_dir is not None else args.work_opt
@@ -207,7 +207,7 @@ def _cmd_verify(args: argparse.Namespace) -> object:
     )
 
 
-def _cmd_fsck(args: argparse.Namespace) -> object:
+def _cmd_fsck(args: argparse.Namespace) -> FsckReport:
     repo = Repo.open()
     return run_fsck(
         repo,
@@ -219,7 +219,7 @@ def _cmd_fsck(args: argparse.Namespace) -> object:
     )
 
 
-def _cmd_search(args: argparse.Namespace) -> object:
+def _cmd_search(args: argparse.Namespace) -> SearchReport | int:
     if args.json_output and args.csv is not None:
         raise ConfigError("--json cannot be combined with --csv")
     repo = Repo.open()
@@ -256,55 +256,36 @@ def _cmd_search(args: argparse.Namespace) -> object:
 # -- CLI argument parser (each subcommand binds its handler & `--json` support in one place) --
 
 
-_JSON_COMMANDS: frozenset[str] = frozenset(
-    {
-        "status",
-        "config",
-        "stamp",
-        "epush",
-        "epull",
-        "publish",
-        "export",
-        "verify",
-        "fsck",
-        "search",
-    }
-)
-
-
 class _UsageError(Exception):
-    """Internal signal for argparse usage errors when `--json` output was requested."""
+    """Internal signal for argparse usage errors so `main()` can format text or JSON."""
+
+    def __init__(self, message: str, parser: argparse.ArgumentParser) -> None:
+        super().__init__(message)
+        self.parser = parser
 
 
 class _CliParser(argparse.ArgumentParser):
-    """ArgumentParser that converts usage errors into `_UsageError` when `--json` is active."""
-
-    def __init__(self, *args: object, raise_on_error: bool = False, **kwargs: object) -> None:
-        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
-        self._raise_on_error = raise_on_error
+    """ArgumentParser that defers usage-error formatting to `main()`."""
 
     def error(self, message: str) -> NoReturn:
-        if self._raise_on_error:
-            raise _UsageError(message)
-        super().error(message)
+        raise _UsageError(message, self)
 
 
-def _json_error_command(raw_argv: list[str]) -> str | None:
+def _json_error_command(raw_argv: list[str], json_commands: frozenset[str]) -> str | None:
     """Return the JSON-capable command name if `--json` was passed before `--`."""
     before_dd = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
     if "--json" not in before_dd:
         return None
     for token in before_dd:
         if not token.startswith("-"):
-            return token if token in _JSON_COMMANDS else None
+            return token if token in json_commands else None
     return None
 
 
-def _build_parser(*, raise_on_error: bool = False) -> argparse.ArgumentParser:
+def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
     parser = _CliParser(
         prog="fossils",
         description="Git-based work timestamping, encrypted sync, and proof publishing.",
-        raise_on_error=raise_on_error,
     )
     parser.add_argument("--version", action="version", version=f"fossils {__version__}")
 
@@ -317,6 +298,7 @@ def _build_parser(*, raise_on_error: bool = False) -> argparse.ArgumentParser:
     )
 
     subparsers = parser.add_subparsers(dest="command")
+    json_commands: set[str] = set()
 
     def add_cmd(
         name: str,
@@ -325,11 +307,12 @@ def _build_parser(*, raise_on_error: bool = False) -> argparse.ArgumentParser:
         *,
         supports_json: bool = True,
     ) -> argparse.ArgumentParser:
+        if supports_json:
+            json_commands.add(name)
         sub = subparsers.add_parser(
             name,
             help=help_text,
             parents=[json_parent] if supports_json else [],
-            raise_on_error=raise_on_error,
         )
         sub.set_defaults(handler=handler)
         return sub
@@ -536,7 +519,7 @@ def _build_parser(*, raise_on_error: bool = False) -> argparse.ArgumentParser:
         help="Export results as UTF-8 CSV to PATH (or '-' for stdout).",
     )
 
-    return parser
+    return parser, frozenset(json_commands)
 
 
 def _configure_safe_stdio() -> None:
@@ -584,22 +567,26 @@ def main(argv: list[str] | None = None) -> int:
     """Run the Fossils CLI and return the process exit code."""
     _configure_safe_stdio()
     raw_argv = sys.argv[1:] if argv is None else list(argv)
-    json_err_cmd = _json_error_command(raw_argv)
-    parser = _build_parser(raise_on_error=json_err_cmd is not None)
+    parser, json_commands = _build_parser()
     try:
         args = parser.parse_args(raw_argv)
     except _UsageError as err:
-        assert json_err_cmd is not None
-        print(
-            render_error(
-                command=json_err_cmd,
-                exit_code=ConfigError.exit_code,
-                message=str(err),
-                as_json=True,
-            ),
-            file=sys.stdout,
-        )
-        return ConfigError.exit_code
+        json_err_cmd = _json_error_command(raw_argv, json_commands)
+        if json_err_cmd is not None:
+            print(
+                render_error(
+                    command=json_err_cmd,
+                    exit_code=ConfigError.exit_code,
+                    message=str(err),
+                    as_json=True,
+                ),
+                file=sys.stdout,
+            )
+            return ConfigError.exit_code
+        try:
+            argparse.ArgumentParser.error(err.parser, str(err))
+        except SystemExit as exc:
+            return int(exc.code) if isinstance(exc.code, int) else 1
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 1
 

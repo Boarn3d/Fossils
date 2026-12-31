@@ -93,22 +93,42 @@ class StampResult:
 
 
 @dataclass(frozen=True)
+class PendingUpdate:
+    """One local pending request remaining after an `update_pending()` pass."""
+
+    summary: PendingSummary
+    upgrade_error: UpgradeError | None = None
+
+
+@dataclass(frozen=True)
 class UpdatePendingResult:
     """Summary returned by `update_pending()`."""
 
     admitted: tuple[AdmittedProof, ...] = ()
-    pending_remaining: tuple[PendingSummary, ...] = ()
-    upgrade_errors: tuple[UpgradeError, ...] = ()
+    remaining: tuple[PendingUpdate, ...] = ()
+
+    @property
+    def pending_remaining(self) -> tuple[PendingSummary, ...]:
+        return tuple(item.summary for item in self.remaining)
+
+    @property
+    def upgrade_errors(self) -> tuple[UpgradeError, ...]:
+        return tuple(
+            item.upgrade_error
+            for item in self.remaining
+            if item.upgrade_error is not None
+        )
 
     def strict_exit_code(self) -> int:
         """Return the strict CLI exit code for a `stamp --update --strict` run."""
-        if any(err.exit_code == VerificationError.exit_code for err in self.upgrade_errors):
+        errors = self.upgrade_errors
+        if any(err.exit_code == VerificationError.exit_code for err in errors):
             return VerificationError.exit_code
-        if any(err.exit_code == ConfigError.exit_code for err in self.upgrade_errors):
+        if any(err.exit_code == ConfigError.exit_code for err in errors):
             return ConfigError.exit_code
-        if self.upgrade_errors:
+        if errors:
             return FossilsError.exit_code
-        if self.pending_remaining:
+        if self.remaining:
             return PENDING_EXIT_CODE
         return 0
 
@@ -171,17 +191,17 @@ class AdmittedProofItem:
         return self.proof.commit_oid[:8]
 
 
-def bind_pending_requests(
+def collect_pending_requests(
+    repo: Repo,
     summaries: tuple[PendingSummary, ...],
-    commits: Mapping[str, CommitSummary],
-    upgrade_errors: tuple[UpgradeError, ...] = (),
 ) -> tuple[PendingRequestItem, ...]:
-    errors = {error.request_id: error for error in upgrade_errors}
+    """Align pending summaries with their local commit metadata in one batched Git call."""
+    oids = [summary.commit_oid for summary in summaries if summary.commit_oid is not None]
+    commits = repo.commit_summaries(oids)
     return tuple(
         PendingRequestItem(
             summary=summary,
             commit=commits.get(summary.commit_oid) if summary.commit_oid is not None else None,
-            upgrade_error=errors.get(summary.request_id),
         )
         for summary in summaries
     )
@@ -200,9 +220,7 @@ class StampReport:
 
     @classmethod
     def collect(cls, repo: Repo, result: StampResult) -> StampReport:
-        oids = [entry.commit_oid for entry in result.pending_remaining if entry.commit_oid is not None]
-        commits = repo.commit_summaries(oids)
-        return cls(result, bind_pending_requests(result.pending_remaining, commits))
+        return cls(result, collect_pending_requests(repo, result.pending_remaining))
 
 
 @dataclass(frozen=True)
@@ -215,27 +233,59 @@ class UpdatePendingReport:
     strict: bool
 
     @property
-    def has_upgrade_errors(self) -> bool:
-        return bool(self.result.upgrade_errors)
-
-    @property
     def exit_code(self) -> int:
         return self.result.strict_exit_code() if self.strict else 0
 
     @classmethod
     def collect(cls, repo: Repo, result: UpdatePendingResult, *, strict: bool) -> UpdatePendingReport:
         oids = [proof.commit_oid for proof in result.admitted]
-        oids.extend(entry.commit_oid for entry in result.pending_remaining if entry.commit_oid is not None)
+        oids.extend(
+            item.summary.commit_oid
+            for item in result.remaining
+            if item.summary.commit_oid is not None
+        )
         commits = repo.commit_summaries(oids)
         return cls(
             result=result,
-            pending_requests=bind_pending_requests(
-                result.pending_remaining, commits, result.upgrade_errors,
+            pending_requests=tuple(
+                PendingRequestItem(
+                    summary=item.summary,
+                    commit=commits.get(item.summary.commit_oid)
+                    if item.summary.commit_oid is not None
+                    else None,
+                    upgrade_error=item.upgrade_error,
+                )
+                for item in result.remaining
             ),
             admitted_proofs=tuple(
                 AdmittedProofItem(proof, commits.get(proof.commit_oid)) for proof in result.admitted
             ),
             strict=strict,
+        )
+
+
+@dataclass(frozen=True)
+class _PendingMeta:
+    """Validated `meta.json` fields for one local pending directory."""
+
+    req_dir: Path
+    request_id: str | None = None
+    commit_oid: str | None = None
+    digest_hex: str | None = None
+
+    def to_summary(
+        self,
+        pending_refs: Mapping[str, str],
+        *,
+        signer_fingerprint: str | None = None,
+    ) -> PendingSummary:
+        req_id = self.req_dir.name
+        ref_commit = pending_refs.get(f"{PENDING_REF_PREFIX}{req_id}")
+        return PendingSummary(
+            request_id=req_id,
+            digest_hex=self.digest_hex or None,
+            commit_oid=ref_commit or self.commit_oid or None,
+            signer_fingerprint=signer_fingerprint,
         )
 
 
@@ -255,25 +305,23 @@ class PendingReceipt:
     def load(
         cls,
         repo: Repo,
-        req_dir: Path,
+        meta: _PendingMeta,
         *,
         pending_refs: Mapping[str, str] | None = None,
         trusted_fps: frozenset[str] | None = None,
     ) -> PendingReceipt:
+        req_dir = meta.req_dir
         request_id = req_dir.name
-        meta = _read_pending_meta(req_dir)
-        meta_req_id = meta.get("request_id")
-        if meta_req_id is not None and meta_req_id != request_id:
+        if meta.request_id is not None and meta.request_id != request_id:
             raise VerificationError(
-                f"meta.json request_id {meta_req_id!r} does not match "
+                f"meta.json request_id {meta.request_id!r} does not match "
                 f"pending directory {request_id!r}"
             )
         materials = read_proof_dir(req_dir)
         m_hex = validate_digest_merkle_v1(materials.digest_merkle_v1)
-        meta_hex = meta.get("digest_hex")
-        if meta_hex is not None and meta_hex != m_hex:
+        if meta.digest_hex is not None and meta.digest_hex != m_hex:
             raise VerificationError(
-                f"meta.json digest_hex {meta_hex} does not match {DIGEST_FILENAME} {m_hex}"
+                f"meta.json digest_hex {meta.digest_hex} does not match {DIGEST_FILENAME} {m_hex}"
             )
         author_key = AuthorPublicKey.parse_strict(materials.author_pub)
         if trusted_fps is not None and author_key.fingerprint not in trusted_fps:
@@ -295,7 +343,7 @@ class PendingReceipt:
             else repo.resolve_commit(pending_ref)
         )
         if commit_oid is None:
-            commit_oid = repo.resolve_commit(meta.get("commit_oid", ""))
+            commit_oid = repo.resolve_commit(meta.commit_oid or "")
         if commit_oid is None:
             raise VerificationError("anchored commit missing")
 
@@ -368,7 +416,7 @@ def format_pending_source(repo: Repo, request_id: str) -> str:
         return str(path)
 
 
-def _read_pending_meta(req_dir: Path) -> dict[str, str]:
+def _read_pending_meta(req_dir: Path) -> _PendingMeta:
     """Read and validate `meta.json` from a non-symlink regular pending directory."""
     if req_dir.is_symlink() or not req_dir.is_dir():
         raise VerificationError(f"pending entry is not a regular directory: {req_dir.name}")
@@ -394,7 +442,12 @@ def _read_pending_meta(req_dir: Path) -> dict[str, str]:
                     f"invalid meta.json field {key!r} in pending directory: {req_dir.name}"
                 )
             cleaned_meta[key] = val
-    return cleaned_meta
+    return _PendingMeta(
+        req_dir=req_dir,
+        request_id=cleaned_meta.get("request_id"),
+        commit_oid=cleaned_meta.get("commit_oid"),
+        digest_hex=cleaned_meta.get("digest_hex"),
+    )
 
 
 def _read_pending_signer_fingerprint(req_dir: Path) -> str | None:
@@ -422,10 +475,8 @@ def _read_pending_summary(req_dir: Path, pending_refs: Mapping[str, str]) -> Pen
     ref_commit = pending_refs.get(f"{PENDING_REF_PREFIX}{req_id}")
     try:
         meta = _read_pending_meta(req_dir)
-        return PendingSummary(
-            request_id=req_id,
-            digest_hex=meta.get("digest_hex") or None,
-            commit_oid=ref_commit or meta.get("commit_oid") or None,
+        return meta.to_summary(
+            pending_refs,
             signer_fingerprint=_read_pending_signer_fingerprint(req_dir),
         )
     except (FossilsError, OSError):
@@ -455,7 +506,7 @@ def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:
     for req_dir in pending_paths:
         req_id = req_dir.name
         try:
-            PendingReceipt.load(repo, req_dir, pending_refs=pending_refs)
+            PendingReceipt.load(repo, _read_pending_meta(req_dir), pending_refs=pending_refs)
             healthy += 1
         except (FossilsError, OSError) as exc:
             errors.append((req_id, str(exc)))
@@ -469,13 +520,17 @@ def _upgrade_pending_request(
     pending_refs: Mapping[str, str],
     trusted_fps: frozenset[str],
     backend: OtsBackend,
-) -> AdmittedProof | UpgradeError | None:
-    """Return an admitted proof, an upgrade error, or None if still waiting for confirmation."""
+) -> AdmittedProof | PendingUpdate:
+    """Return an admitted proof, or a remaining `PendingUpdate` (waiting or failed)."""
     request_id = req_dir.name
+    ref_commit = pending_refs.get(f"{PENDING_REF_PREFIX}{request_id}")
+    meta: _PendingMeta | None = None
+    receipt: PendingReceipt | None = None
     try:
+        meta = _read_pending_meta(req_dir)
         receipt = PendingReceipt.load(
             repo,
-            req_dir,
+            meta,
             pending_refs=pending_refs,
             trusted_fps=trusted_fps,
         )
@@ -492,12 +547,24 @@ def _upgrade_pending_request(
             proof_id=proof_id,
         )
     except PendingOtsError:
-        return None
+        assert meta is not None and receipt is not None
+        return PendingUpdate(
+            meta.to_summary(pending_refs, signer_fingerprint=receipt.signer_fingerprint)
+        )
     except ConflictError:
         raise
     except (FossilsError, OSError) as exc:
         code = exc.exit_code if isinstance(exc, FossilsError) else FossilsError.exit_code
-        return UpgradeError(request_id, str(exc), code)
+        if meta is None:
+            summary = PendingSummary(request_id, None, ref_commit, unreadable=True)
+        else:
+            signer_fp = (
+                receipt.signer_fingerprint
+                if receipt is not None
+                else _read_pending_signer_fingerprint(req_dir)
+            )
+            summary = meta.to_summary(pending_refs, signer_fingerprint=signer_fp)
+        return PendingUpdate(summary, UpgradeError(request_id, str(exc), code))
 
     with contextlib.suppress(FossilsError):
         repo.update_refs_atomic([(receipt.pending_ref, None, "")])
@@ -528,8 +595,7 @@ def update_pending(
         trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
         pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
         admitted: list[AdmittedProof] = []
-        pending_remaining: list[PendingSummary] = []
-        upgrade_errors: list[UpgradeError] = []
+        remaining: list[PendingUpdate] = []
         total = len(pending_paths)
 
         try:
@@ -544,18 +610,12 @@ def update_pending(
                 )
                 if isinstance(outcome, AdmittedProof):
                     admitted.append(outcome)
-                    continue
-                pending_remaining.append(_read_pending_summary(req_dir, pending_refs))
-                if isinstance(outcome, UpgradeError):
-                    upgrade_errors.append(outcome)
+                else:
+                    remaining.append(outcome)
         finally:
             report_progress("")
 
-        return UpdatePendingResult(
-            admitted=tuple(admitted),
-            pending_remaining=tuple(pending_remaining),
-            upgrade_errors=tuple(upgrade_errors),
-        )
+        return UpdatePendingResult(admitted=tuple(admitted), remaining=tuple(remaining))
 
 
 def stamp(
@@ -609,7 +669,11 @@ def stamp(
             if entry.unreadable or entry.digest_hex not in (None, m_hex):
                 continue
             try:
-                receipt = PendingReceipt.load(repo, req_dir, pending_refs=pending_refs)
+                receipt = PendingReceipt.load(
+                    repo,
+                    _read_pending_meta(req_dir),
+                    pending_refs=pending_refs,
+                )
             except (FossilsError, OSError):
                 continue
             if receipt.digest_hex == m_hex and receipt.signer_fingerprint == current_fp:

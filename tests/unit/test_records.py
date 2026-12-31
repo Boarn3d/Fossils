@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -500,6 +501,42 @@ def test_stamp_pending_lifecycle_rollback_reuse_and_amend(
     assert rep_reuse.status == "already_stamped"
     assert rep_reuse.digest_hex == expected_h
     assert rep_reuse.request_id is None
+
+
+def test_update_pending_keeps_missing_meta_digest_none_when_waiting(
+    tmp_git_repo: Path, ssh_ed25519_key: Path
+) -> None:
+    """Missing `digest_hex` in `meta.json` stays None in summary even after receipt verification."""
+    c1 = commit_files(tmp_git_repo, {"novel.md": b"draft\n"}, msg="v1")
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config(signing_key=str(ssh_ed25519_key))
+    backend = FakeOtsBackend(block_height=801001, confirmed=False)
+
+    created = stamp(repo, cfg, ots_backend=backend)
+    assert created.request_id is not None
+    req_dir = repo.common_dir / "fossils" / "pending" / created.request_id
+    meta_path = req_dir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    del meta["digest_hex"]
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    waiting = update_pending(repo, cfg, ots_backend=backend)
+    assert waiting.admitted == ()
+    assert waiting.upgrade_errors == ()
+    assert waiting.pending_remaining == (
+        PendingSummary(
+            created.request_id,
+            None,
+            c1,
+            signer_fingerprint=created.signer_fingerprint,
+        ),
+    )
+
+    backend.confirmed = True
+    admitted = update_pending(repo, cfg, ots_backend=backend)
+    assert len(admitted.admitted) == 1
+    assert admitted.admitted[0].digest_hex == created.digest_hex
+    assert admitted.pending_remaining == ()
 
 
 def test_stamp_does_not_upgrade_existing_pending_and_dedups_offline(

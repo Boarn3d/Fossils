@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import datetime
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import singledispatch
 from pathlib import Path, PurePath
 
 from fossils import __version__
-from fossils.config import Config, format_config
+from fossils.config import format_config
 from fossils.export import ExportResult, VerifyResult
 from fossils.fsck import FsckReport, LocalFsckResult, RemoteFsckResult, format_fsck
-from fossils.git import CommitSummary, ConfigError, ConflictError, RemoteRepoTarget, VerificationError
+from fossils.git import CommitSummary, ConfigError, ConflictError, VerificationError
 from fossils.publish import PublicAuditResult, PublishResult
 from fossils.records import format_aligned_commit
 from fossils.search import ProofInfo, SearchEntry, SearchReport, format_search_report
@@ -47,13 +47,13 @@ class ConfigReport:
 
     action: str
     path: Path
-    config: Config | None = field(default=None, repr=False)
+    redacted_config: dict[str, dict[str, object]] | None = None
 
     @property
     def exists(self) -> bool | None:
         """Only `config show` reports the result of a config lookup."""
         if self.action == "show":
-            return self.config is not None
+            return self.redacted_config is not None
         return None
 
 
@@ -69,14 +69,10 @@ class PushReport:
 
 @dataclass(frozen=True)
 class PublishReport:
-    """Keep the selected alias separate from the resolved push URL in PublishResult."""
+    """Keep the redacted remote label separate from the resolved push URL in PublishResult."""
 
     result: PublishResult
-    remote: RemoteRepoTarget | None
-
-    @property
-    def remote_target(self) -> str:
-        return self.remote.redacted if self.remote is not None else self.result.remote_url
+    redacted_remote: str
 
 
 # -- Human-readable text renderers --
@@ -94,7 +90,7 @@ render_text.register(SearchReport, format_search_report)
 
 
 @render_text.register
-def _(report: ConfigReport) -> str:
+def _render_config_report(report: ConfigReport) -> str:
     if report.action == "path":
         return str(report.path)
     if report.action == "init":
@@ -102,19 +98,18 @@ def _(report: ConfigReport) -> str:
             f"created {report.path}\n"
             "edit it to choose your keys and remotes, then run `fossils status` to check your setup."
         )
-    if report.config is None:
+    if report.redacted_config is None:
         return (
             f"config not initialized: {report.path}\n"
             "run `fossils init` (or `fossils config init` for a blank template)."
         )
-    return format_config(report.path, report.config)
+    return format_config(report.path, report.redacted_config)
 
 
-def _format_pending_requests(
-    requests: tuple[PendingRequestItem, ...], *, has_upgrade_errors: bool = False,
-) -> list[str]:
+def _format_pending_requests(requests: tuple[PendingRequestItem, ...]) -> list[str]:
     if not requests:
         return []
+    has_upgrade_errors = any(request.upgrade_error is not None for request in requests)
     suffix = "" if has_upgrade_errors else " (waiting for Bitcoin)"
     lines = [f"pending: {len(requests)}{suffix}"]
     for request in requests:
@@ -135,7 +130,7 @@ def _format_pending_requests(
 
 
 @render_text.register
-def _(report: StampReport) -> str:
+def _render_stamp_report(report: StampReport) -> str:
     result = report.result
     detail = f"commit {report.short_commit_oid}, merkle-v1/{result.digest_hex}"
     lines: list[str] = []
@@ -164,7 +159,7 @@ def format_strict_update_error(result: UpdatePendingResult) -> str:
 
 
 @render_text.register
-def _(report: UpdatePendingReport) -> str:
+def _render_update_report(report: UpdatePendingReport) -> str:
     lines: list[str] = []
 
     if report.admitted_proofs:
@@ -179,14 +174,12 @@ def _(report: UpdatePendingReport) -> str:
                 f"  - {head}  (block {item.proof.block_height}, proof {item.short_proof_id})"
             )
 
-    lines.extend(
-        _format_pending_requests(report.pending_requests, has_upgrade_errors=report.has_upgrade_errors)
-    )
+    lines.extend(_format_pending_requests(report.pending_requests))
     return "\n".join(lines) if lines else "no pending requests to update"
 
 
 @render_text.register
-def _(report: PushReport) -> str:
+def _render_push_report(report: PushReport) -> str:
     result = report.result
     lines: list[str] = []
     work_desc = (
@@ -232,7 +225,7 @@ def _(report: PushReport) -> str:
 
 
 @render_text.register
-def _(result: PullResult) -> str:
+def _render_pull_result(result: PullResult) -> str:
     dl_note = "skipped (remote unchanged)" if result.skipped_download else "updated"
     lines = [
         f"epull {result.outer_commit[:12]}: download={dl_note}",
@@ -269,9 +262,9 @@ def _(result: PullResult) -> str:
 
 
 @render_text.register
-def _(report: PublishReport) -> str:
+def _render_publish_report(report: PublishReport) -> str:
     result = report.result
-    target = report.remote_target
+    target = report.redacted_remote
     if result.nothing_to_publish:
         return f"up to date: {target} ({result.branch} @ {result.commit_oid[:12]})"
     lines = [f"published to {target} ({result.branch} @ {result.commit_oid[:12]}):"]
@@ -282,7 +275,7 @@ def _(report: PublishReport) -> str:
 
 
 @render_text.register
-def _(result: ExportResult) -> str:
+def _render_export_result(result: ExportResult) -> str:
     scope = (
         f"selective {result.file_count} of {result.total_files} files"
         if result.selective
@@ -297,7 +290,7 @@ def _(result: ExportResult) -> str:
 
 
 @render_text.register
-def _(result: VerifyResult) -> str:
+def _render_verify_result(result: VerifyResult) -> str:
     if not result.work_verified:
         work_line = "not checked"
     elif result.work_mode == "selective":
@@ -393,7 +386,7 @@ _json_fields(
 
 
 @_json_default.register
-def _(remote: RemoteFsckResult) -> dict[str, object]:
+def _json_remote_fsck(remote: RemoteFsckResult) -> dict[str, object]:
     return {
         **_pick(
             remote.replay,
@@ -417,7 +410,7 @@ def _(remote: RemoteFsckResult) -> dict[str, object]:
 
 
 @_json_default.register
-def _(report: StatusReport) -> dict[str, object]:
+def _json_status_report(report: StatusReport) -> dict[str, object]:
     return {
         **_pick(
             report,
@@ -448,21 +441,21 @@ def _(report: StatusReport) -> dict[str, object]:
 
 
 @_json_default.register
-def _(report: ConfigReport) -> dict[str, object]:
+def _json_config_report(report: ConfigReport) -> dict[str, object]:
     data = _pick(report, "action", "path")
     if (exists := report.exists) is not None:
         data["exists"] = exists
-        data["config"] = report.config.redacted_dict() if report.config is not None else None
+        data["config"] = report.redacted_config
     return data
 
 
 @_json_default.register
-def _(report: StampReport | UpdatePendingReport | PublishReport) -> object:
+def _json_unwrap_report(report: StampReport | UpdatePendingReport | PublishReport) -> object:
     return report.result
 
 
 @_json_default.register
-def _(result: StampResult) -> dict[str, object]:
+def _json_stamp_result(result: StampResult) -> dict[str, object]:
     return {
         "action": "stamp",
         **_pick(result, "status", "request_id", "digest_hex", "commit_oid", "pending_remaining"),
@@ -470,7 +463,7 @@ def _(result: StampResult) -> dict[str, object]:
 
 
 @_json_default.register
-def _(result: UpdatePendingResult) -> dict[str, object]:
+def _json_update_result(result: UpdatePendingResult) -> dict[str, object]:
     return {
         "action": "update",
         **_pick(result, "admitted", "pending_remaining", "upgrade_errors"),
@@ -478,7 +471,7 @@ def _(result: UpdatePendingResult) -> dict[str, object]:
 
 
 @_json_default.register
-def _(report: PushReport) -> dict[str, object]:
+def _json_push_report(report: PushReport) -> dict[str, object]:
     return {
         **_pick(
             report.result,

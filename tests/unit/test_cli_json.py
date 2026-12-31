@@ -20,11 +20,18 @@ from conftest import (
 from fossils import __version__
 from fossils.cli import main
 from fossils.config import Config
-from fossils.git import RemoteRepoTarget, Repo
+from fossils.git import Repo
+from fossils.publish import PublishResult
 from fossils.progress import report_progress
 from fossils.records import RECORDS_REF
 from fossils.render import PushReport, render_json, render_result, render_text
-from fossils.stamp import PendingSummary, UpdatePendingReport, UpdatePendingResult, UpgradeError
+from fossils.stamp import (
+    PendingSummary,
+    PendingUpdate,
+    UpdatePendingReport,
+    UpdatePendingResult,
+    UpgradeError,
+)
 from fossils.sync import PullResult, PushResult
 
 
@@ -648,34 +655,91 @@ def test_status_pending_without_digest_keeps_original_ids_and_commit_hints(
     assert unreadable["unreadable"] is True
 
 
-def test_update_report_keeps_missing_commit_and_matches_errors_by_request(tmp_git_repo: Path) -> None:
+def test_update_report_keeps_missing_commit_and_shared_commit_per_request_errors(
+    tmp_git_repo: Path,
+) -> None:
     repo = Repo.open(tmp_git_repo)
     missing_oid = "a" * len(repo.empty_tree_oid())
     result = UpdatePendingResult(
-        pending_remaining=(
-            PendingSummary("first-request", None, missing_oid),
-            PendingSummary("second", None, None, unreadable=True),
+        remaining=(
+            PendingUpdate(PendingSummary("first-request", None, missing_oid)),
+            PendingUpdate(
+                PendingSummary("second-request", None, missing_oid),
+                UpgradeError("second-request", "offline", 1),
+            ),
+            PendingUpdate(
+                PendingSummary("third", None, None, unreadable=True),
+                UpgradeError("third", "bad config", 2),
+            ),
         ),
-        upgrade_errors=(UpgradeError("second", "bad config", 2), UpgradeError("first-request", "offline", 1)),
     )
     report = UpdatePendingReport.collect(repo, result, strict=True)
     text, code = render_result(report, command="stamp", as_json=False)
     assert code == 2
-    assert "first-request  [aaaaaaaa] (commit missing)  (upgrade deferred: offline)" in text
-    assert "second  (upgrade deferred: bad config)" in text
+    assert "first-request  [aaaaaaaa] (commit missing)  (waiting for Bitcoin)" in text
+    assert "second-request  [aaaaaaaa] (commit missing)  (upgrade deferred: offline)" in text
+    assert "third  (upgrade deferred: bad config)" in text
     payload, code = render_result(report, command="stamp", as_json=True)
     assert code == 2
-    assert json.loads(payload)["data"]["pending_remaining"][0]["commit_oid"] == missing_oid
+    data = json.loads(payload)["data"]
+    assert [entry["request_id"] for entry in data["pending_remaining"]] == [
+        "first-request",
+        "second-request",
+        "third",
+    ]
+    assert data["pending_remaining"][0]["commit_oid"] == missing_oid
+    assert data["pending_remaining"][1]["commit_oid"] == missing_oid
+    assert [err["request_id"] for err in data["upgrade_errors"]] == ["second-request", "third"]
 
 
-def test_remote_repo_target_requires_explicit_access_to_credentials() -> None:
-    url = "https://alice:secret@example.com/proofs.git"
-    target = RemoteRepoTarget(url)
-    assert target.raw == url
-    assert str(target) == target.redacted == "https://***@example.com/proofs.git"
-    assert "secret" not in repr(target)
-    with pytest.raises(TypeError, match="unsupported JSON value type"):
-        render_json(command="publish", data=target)
+def test_publish_remote_override_redacts_credentials_and_rejects_empty_override(
+    tmp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_config(tmp_git_repo, publish_remote="pub", publish_branch="proofs")
+    monkeypatch.chdir(tmp_git_repo)
+
+    seen_remotes: list[str | None] = []
+
+    def _fake_publish(_repo: Repo, _cfg: Config, **kwargs: object) -> PublishResult:
+        remote = kwargs.get("remote")
+        assert remote is None or isinstance(remote, str)
+        seen_remotes.append(remote)
+        return PublishResult(
+            remote_url="https://***@example.com/org/proofs.git",
+            branch="proofs",
+            commit_oid="a" * 40,
+            published_paths=("proofs/merkle-v1/deadbeef/pid/",),
+            nothing_to_publish=False,
+        )
+
+    monkeypatch.setattr("fossils.cli.publish_proofs", _fake_publish)
+
+    # Alias override: text displays chosen alias, JSON displays redacted actual push URL.
+    assert main(["publish", "--all", "--remote", "archive"]) == 0
+    text = capsys.readouterr().out
+    assert "published to archive (proofs @" in text
+    assert seen_remotes[-1] == "archive"
+
+    code, payload = _run_json(capsys, ["publish", "--all", "--remote", "archive", "--json"])
+    assert code == 0
+    assert payload["data"]["remote_url"] == "https://***@example.com/org/proofs.git"
+    assert "archive" not in json.dumps(payload)
+
+    # Explicit credentialed URL override: passed raw to publish_proofs, redacted in output.
+    cred_url = "https://alice:secret@example.com/org/proofs.git"
+    assert main(["publish", "--all", "--remote", cred_url]) == 0
+    cred_text = capsys.readouterr().out
+    assert "published to https://***@example.com/org/proofs.git (proofs @" in cred_text
+    assert "alice" not in cred_text and "secret" not in cred_text
+    assert seen_remotes[-1] == cred_url
+
+    # Explicit empty string override must NOT fall back to configured `[publish].remote`.
+    monkeypatch.undo()
+    monkeypatch.chdir(tmp_git_repo)
+    assert main(["publish", "--all", "--remote", ""]) == 2
+    assert "no publish remote specified" in capsys.readouterr().err
 
 
 def test_json_argparse_usage_errors_emit_json_envelope(

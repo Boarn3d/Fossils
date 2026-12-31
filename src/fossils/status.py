@@ -18,7 +18,7 @@ from fossils.records import (
     format_aligned_commit,
 )
 from fossils.signing import derive_public_key, public_key_fingerprint
-from fossils.stamp import PendingRequestItem, bind_pending_requests, list_pending_entries
+from fossils.stamp import PendingRequestItem, collect_pending_requests, list_pending_entries
 from fossils.sync import REMOTE_RECORDS_REF, REMOTE_WORK_REF
 
 _TOOL_TIMEOUT_SECONDS = 5
@@ -215,9 +215,6 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
         else None
     )
     confirmed_items = _collect_confirmed_items(repo)
-    pending = list_pending_entries(repo)
-    pending_oids = [item.commit_oid for item in pending if item.commit_oid is not None]
-    commits = repo.commit_summaries(pending_oids)
     return StatusReport(
         in_repo=True,
         tools=tools,
@@ -228,7 +225,7 @@ def collect_status(cwd: Path | None = None) -> StatusReport:
         signing_key_exists=signing_key_exists,
         signing_key_fingerprint=signing_key_fp,
         confirmed_items=confirmed_items,
-        pending_items=bind_pending_requests(pending, commits),
+        pending_items=collect_pending_requests(repo, list_pending_entries(repo)),
         work_sync=work_sync,
         records_sync=_compute_sync_state(repo, RECORDS_REF, REMOTE_RECORDS_REF),
     )

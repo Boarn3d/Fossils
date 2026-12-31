@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -294,12 +294,11 @@ class Config:
         return tables
 
 
-def format_config(cfg_path: Path, cfg: Config) -> str:
-    """Format a validated `Config` for display, derived directly from `_SCHEMA`."""
-    effective = cfg.redacted_dict()
-    width = max(len(key) for items in effective.values() for key in items)
+def format_config(cfg_path: Path, redacted_config: Mapping[str, Mapping[str, object]]) -> str:
+    """Format a redacted config mapping (from `Config.redacted_dict()`) for display."""
+    width = max(len(key) for items in redacted_config.values() for key in items)
     lines = [f"Config: {cfg_path}"]
-    for section, items in effective.items():
+    for section, items in redacted_config.items():
         lines.append(f"[{section}]")
         for key, val in items.items():
             if val is None:
