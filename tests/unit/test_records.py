@@ -106,8 +106,9 @@ def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
     repo = Repo.open(tmp_git_repo)
     expected_m = "bd49a2a4d85174a1c5f602e1f5f194623cae80adeb37f9b9d842e5b8dd8f76ed"
 
-    # Accepts exact Git tags and >=8-char commit OID prefixes (or full OIDs).
+    # Accepts exact Git tags (bare or `refs/tags/<tag>`) and >=8-char commit OID prefixes.
     assert parse_version_selector(repo, "v0.1.0") == expected_m
+    assert parse_version_selector(repo, "refs/tags/v0.1.0") == expected_m
     assert parse_version_selector(repo, c1[:8]) == expected_m
     assert parse_version_selector(repo, c1) == expected_m
 
@@ -124,7 +125,7 @@ def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
     assert parse_version_selector(repo, expected_m[:8]) == expected_m
     assert parse_version_selector(repo, expected_m) == expected_m
 
-    # Rejects moving refs (HEAD/main/HEAD~1), merkle-v1:<base64>, <8-char prefixes, and branches.
+    # Rejects moving refs (HEAD/main/HEAD~1), merkle-v1:<base64>, <8-char prefixes, branches, and missing refs/tags/.
     git(tmp_git_repo, "branch", "deadbeef", c1)
     for bad in (
         "",
@@ -132,6 +133,9 @@ def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
         "HEAD~0",
         "main",
         "deadbeef",
+        "refs/tags/",
+        "refs/tags/nonexistent",
+        "refs/tags/../heads/main",
         c1[:7],
         expected_m[:7],
         "merkle-v1:vUmipNhRdKHF9gLh9fGUYjyugK3rN/m52ELluN2Pdu0=",
@@ -153,6 +157,159 @@ def test_parse_version_selector_all_forms(tmp_git_repo: Path) -> None:
         parse_version_selector(repo, "deadbeef", digest_candidates=["deadbeef", "deadbeefzz"])
     with pytest.raises(ConfigError, match="ambiguous"):
         parse_version_selector(repo, extra_m[:8], digest_candidates=[extra_m, ambig_m])
+
+    # Hex-like tags colliding with a different commit OID or proof digest fail closed,
+    # while `refs/tags/<tag>` and longer hex prefixes disambiguate cleanly.
+    c2 = commit_files(tmp_git_repo, {"a.md": b"A2\n"})
+    m2 = digest_hex(merkle_from_tree(repo, c2).root)
+    git(tmp_git_repo, "tag", c1[:8], c2)
+    with pytest.raises(ConfigError, match="ambiguous"):
+        parse_version_selector(repo, c1[:8])
+    assert parse_version_selector(repo, f"refs/tags/{c1[:8]}") == m2
+    assert parse_version_selector(repo, c1[:12]) == expected_m
+
+    git(tmp_git_repo, "tag", extra_m[:8], c1)
+    with pytest.raises(ConfigError, match="ambiguous"):
+        parse_version_selector(repo, extra_m[:8], digest_candidates=[extra_m])
+    assert parse_version_selector(repo, f"refs/tags/{extra_m[:8]}", digest_candidates=[extra_m]) == expected_m
+    assert parse_version_selector(repo, extra_m[:12], digest_candidates=[extra_m]) == extra_m
+
+
+def test_parse_version_selector_devious_tags(tmp_git_repo: Path) -> None:
+    """Exercise weird tag forms, non-commit tags, ref-syntax smuggling, and multi-way collisions."""
+    c1 = commit_files(tmp_git_repo, {"a.md": b"v1\n"}, "c1")
+    c2 = commit_files(tmp_git_repo, {"a.md": b"v2\n"}, "c2")
+    repo = Repo.open(tmp_git_repo)
+    m1 = digest_hex(merkle_from_tree(repo, c1).root)
+    m2 = digest_hex(merkle_from_tree(repo, c2).root)
+
+    # 1. Annotated tag (including tag-of-tag), leading-dash tags, hierarchical + Unicode tag, and `main`/`HEAD`.
+    git(tmp_git_repo, "tag", "-a", "v-ann", "-m", "annotated release", c1)
+    git(tmp_git_repo, "tag", "-a", "v-ann-nested", "-m", "tag pointing to annotated tag", "v-ann")
+    git(tmp_git_repo, "update-ref", "refs/tags/--all", c1)
+    git(tmp_git_repo, "update-ref", "refs/tags/-v1", c1)
+    git(tmp_git_repo, "tag", "release/初稿-v1", c1)
+    git(tmp_git_repo, "tag", "main", c2)
+    git(tmp_git_repo, "tag", "HEAD", c2)
+    for tag_name, expected in (
+        ("v-ann", m1),
+        ("v-ann-nested", m1),
+        ("--all", m1),
+        ("-v1", m1),
+        ("release/初稿-v1", m1),
+        ("main", m2),
+        ("HEAD", m2),
+    ):
+        assert parse_version_selector(repo, tag_name) == expected
+        assert parse_version_selector(repo, f"refs/tags/{tag_name}") == expected
+
+    # 2. Tags pointing to non-commit objects (blob / tree) and ref-syntax smuggling fail closed.
+    blob_oid = repo.hash_object_write(b"raw blob\n")
+    tree_oid = repo.resolve_ref(f"{c1}^{{tree}}")
+    assert tree_oid is not None
+    git(tmp_git_repo, "tag", "blob-tag", blob_oid)
+    git(tmp_git_repo, "tag", "tree-tag", tree_oid)
+    for bad in (
+        "blob-tag",
+        "refs/tags/blob-tag",
+        "tree-tag",
+        "refs/tags/tree-tag",
+        "refs/tags/v-ann^{commit}",
+        "refs/tags/v-ann~0",
+        "refs/heads/main",
+        "v-ann\n",
+        "v-ann\x00",
+        " v-ann",
+        "v-ann ",
+    ):
+        with pytest.raises(ConfigError):
+            parse_version_selector(repo, bad)
+
+    # 3. Uppercase hex tag colliding with lowercase digest candidate, and full 40-char commit SHA tag.
+    upper_digest = "a1b2c3d4" + "9" * 56
+    git(tmp_git_repo, "tag", "A1B2C3D4", c1)
+    with pytest.raises(ConfigError, match="ambiguous"):
+        parse_version_selector(repo, "A1B2C3D4", digest_candidates=[upper_digest])
+    assert parse_version_selector(repo, "refs/tags/A1B2C3D4", digest_candidates=[upper_digest]) == m1
+    assert parse_version_selector(repo, upper_digest[:12], digest_candidates=[upper_digest]) == upper_digest
+
+    git(tmp_git_repo, "tag", c1, c2)
+    with pytest.raises(ConfigError, match="ambiguous"):
+        parse_version_selector(repo, c1)
+    assert parse_version_selector(repo, f"refs/tags/{c1}") == m2
+
+    # 4. Same-digest hex tag (no conflict) vs 3-way collision (tag + commit agree, digest disagrees).
+    git(tmp_git_repo, "tag", c2[:8], c2)
+    assert parse_version_selector(repo, c2[:8]) == m2
+    conflicting_digest = c2[:8] + ("0" if m2[8] != "0" else "1") + "f" * 55
+    with pytest.raises(ConfigError, match="ambiguous"):
+        parse_version_selector(repo, c2[:8], digest_candidates=[conflicting_digest])
+    assert parse_version_selector(repo, f"refs/tags/{c2[:8]}", digest_candidates=[conflicting_digest]) == m2
+    assert parse_version_selector(repo, conflicting_digest[:12], digest_candidates=[conflicting_digest]) == conflicting_digest
+
+
+def test_stamp_rejects_ambiguous_tag_collisions_fail_closed(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    c1 = commit_files(tmp_git_repo, {"a.md": b"v1\n"}, "c1")
+    # c1_same has identical tree content as c1 (same Merkle root) but a distinct commit OID.
+    git(tmp_git_repo, "commit", "--allow-empty", "-m", "c1 empty follow-up")
+    c1_same = git(tmp_git_repo, "rev-parse", "HEAD")
+    c2 = commit_files(tmp_git_repo, {"a.md": b"v2\n"}, "c2")
+
+    git(tmp_git_repo, "branch", "release", c1)
+    git(tmp_git_repo, "tag", "release", c2)
+    git(tmp_git_repo, "branch", "same-tree", c1)
+    git(tmp_git_repo, "tag", "same-tree", c1_same)
+    git(tmp_git_repo, "branch", "same-commit", c2)
+    git(tmp_git_repo, "tag", "same-commit", c2)
+    git(tmp_git_repo, "branch", "rel/v1", c1)
+    git(tmp_git_repo, "tag", "-a", "rel/v1", "-m", "ann", c2)
+    git(tmp_git_repo, "tag", c1[:8].upper(), c2)
+    git(tmp_git_repo, "tag", c1, c2)
+    git(tmp_git_repo, "tag", c2[:8], c2)
+    git(tmp_git_repo, "update-ref", "refs/tags/--update", c1)
+    git(tmp_git_repo, "tag", "HEAD", c1)
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(confirmed=False)
+
+    # Bare names matching tag + branch on different commits (even with identical tree) fail closed.
+    for ambig in ("release", "same-tree", "rel/v1"):
+        with pytest.raises(ConfigError, match="ambiguous"):
+            stamp(repo, cfg, target=ambig, ots_backend=backend)
+    assert stamp(repo, cfg, target="refs/tags/release", ots_backend=backend).commit_oid == c2
+    assert stamp(repo, cfg, target="refs/heads/release", ots_backend=backend).commit_oid == c1
+    assert stamp(repo, cfg, target="refs/tags/rel/v1", ots_backend=backend).commit_oid == c2
+
+    # Non-conflicting collisions (tag + branch or hex tag pointing to the SAME commit) succeed.
+    assert stamp(repo, cfg, target="same-commit", ots_backend=backend).commit_oid == c2
+    assert stamp(repo, cfg, target=c2[:8], ots_backend=backend).commit_oid == c2
+
+    # Uppercase 8-char hex tag and full 40-char SHA tag colliding with c1 fail closed.
+    for ambig_hex in (c1[:8].upper(), c1):
+        with pytest.raises(ConfigError, match="ambiguous"):
+            stamp(repo, cfg, target=ambig_hex, ots_backend=backend)
+        assert stamp(repo, cfg, target=f"refs/tags/{ambig_hex}", ots_backend=backend).commit_oid == c2
+    assert stamp(repo, cfg, target=c1[:12], ots_backend=backend).commit_oid == c1
+
+    # Leading-dash tag works; non-commit blob tag fails closed (even when a same-named branch exists).
+    assert stamp(repo, cfg, target="--update", ots_backend=backend).commit_oid == c1
+    blob_oid = repo.hash_object_write(b"not a commit\n")
+    git(tmp_git_repo, "tag", "blob-only", blob_oid)
+    # Use c1[:12] because raw `git branch` resolves full `c1` to the colliding tag `refs/tags/<c1>` above.
+    git(tmp_git_repo, "branch", "blob-only", c1[:12])
+    with pytest.raises(ConfigError, match="cannot resolve commit or tag"):
+        stamp(repo, cfg, target="blob-only", ots_backend=backend)
+    assert stamp(repo, cfg, target="refs/heads/blob-only", ots_backend=backend).commit_oid == c1
+
+    # Default HEAD / explicit "HEAD" still target real HEAD (c2), while `refs/tags/HEAD` targets tag (c1).
+    assert stamp(repo, cfg, ots_backend=backend).commit_oid == c2
+    assert stamp(repo, cfg, target="HEAD", ots_backend=backend).commit_oid == c2
+    assert stamp(repo, cfg, target="refs/tags/HEAD", ots_backend=backend).commit_oid == c1
 
 
 def test_normalize_snapshot_tree_reuses_unchanged_and_rebuilds_only_affected(

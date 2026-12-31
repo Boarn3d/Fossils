@@ -238,22 +238,31 @@ def parse_version_selector(
     *,
     digest_candidates: Iterable[str] | None = None,
 ) -> str:
-    """Resolve a pinned version selector (Git tag or 8+ char commit/digest hex) into `M` hex.
+    """Resolve a pinned version selector (Git tag, `refs/tags/<tag>`, or 8+ char hex) into `M` hex.
 
     When `digest_candidates` is omitted, searches digest keys in `refs/fossils/records`.
-    Rejects moving refs (`HEAD`, `HEAD~1`, branches), `merkle-v1:<base64>`, and `<8`-char prefixes.
+    Rejects moving refs (`HEAD`, `HEAD~1`, branches), `merkle-v1:<base64>`, `<8`-char prefixes,
+    and ambiguous selectors matching multiple distinct digests.
     """
     if not selector:
         raise ConfigError("empty version selector")
 
-    tag_commit = repo.resolve_tag_commit(selector)
-    if tag_commit is not None:
+    if selector.startswith("refs/tags/"):
+        tag_commit = repo.resolve_tag_commit(selector)
+        if tag_commit is None:
+            raise ConfigError(f"Git tag not found: {selector!r}")
         return digest_hex(merkle_from_tree(repo, tag_commit).root)
 
+    tag_commit = repo.resolve_tag_commit(selector)
+    tag_m = digest_hex(merkle_from_tree(repo, tag_commit).root) if tag_commit is not None else None
+
     if not _PINNED_HEX_RE.fullmatch(selector):
+        if tag_m is not None:
+            return tag_m
         raise ConfigError(
-            f"invalid version selector {selector!r}: specify a Git tag or an 8+ character "
-            "commit/digest hex prefix (moving refs like HEAD/main and merkle-v1:... are not accepted)"
+            f"invalid version selector {selector!r}: specify a Git tag "
+            "(e.g. 'v0.1.0' or 'refs/tags/v0.1.0') or an 8+ character commit/digest hex prefix "
+            "(moving refs like HEAD/main and merkle-v1:... are not accepted)"
         )
 
     commit_oid = repo.resolve_commit_prefix(selector)
@@ -269,18 +278,27 @@ def parse_version_selector(
         raise ConfigError(f"ambiguous merkle-v1 digest prefix: {selector!r}")
     record_m = hits[0] if hits else None
 
-    if commit_m is not None and record_m is not None and commit_m != record_m:
-        assert commit_oid is not None
-        raise ConfigError(
-            f"ambiguous version selector {selector!r}: matches both commit {commit_oid[:8]} "
-            f"and proof digest {record_m[:8]}"
-        )
+    matches: list[tuple[str, str]] = []
+    if tag_m is not None:
+        matches.append((f"tag 'refs/tags/{selector}'", tag_m))
     if commit_m is not None:
-        return commit_m
+        assert commit_oid is not None
+        matches.append((f"commit {commit_oid[:8]}", commit_m))
     if record_m is not None:
-        return record_m
+        matches.append((f"proof digest {record_m[:8]}", record_m))
+
+    if len({m for _, m in matches}) > 1:
+        desc = " and ".join(label for label, _ in matches)
+        hint = (
+            f" (use 'refs/tags/{selector}' or a longer hex prefix)"
+            if tag_m is not None
+            else ""
+        )
+        raise ConfigError(f"ambiguous version selector {selector!r}: matches {desc}{hint}")
+    if matches:
+        return matches[0][1]
     raise ConfigError(
-        f"cannot resolve version selector {selector!r} as a Git commit or formal proof digest"
+        f"cannot resolve version selector {selector!r} as a Git tag, commit, or formal proof digest"
     )
 
 

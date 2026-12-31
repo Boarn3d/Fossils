@@ -704,10 +704,12 @@ class Repo:
         ]
 
     def resolve_tag_commit(self, tag: str) -> str | None:
-        """Resolve an exact Git tag (`refs/tags/<tag>`) to its commit OID, or None if absent."""
+        """Resolve an exact Git tag (`<tag>` or `refs/tags/<tag>`) to its commit OID, or None."""
         if not tag or any(ch in tag for ch in ("\x00", "\n", "\r")):
             return None
-        full_ref = f"refs/tags/{tag}"
+        full_ref = tag if tag.startswith("refs/tags/") else f"refs/tags/{tag}"
+        if full_ref == "refs/tags/":
+            return None
         if self._git(["show-ref", "--verify", "--quiet", full_ref], check=False).returncode != 0:
             return None
         return self.resolve_commit(full_ref)

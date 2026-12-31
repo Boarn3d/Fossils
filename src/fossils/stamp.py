@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -59,6 +60,7 @@ from fossils.signing import (
 PENDING_REF_PREFIX = "refs/fossils/pending/"
 PENDING_EXIT_CODE = 5
 _PENDING_META_MAX_BYTES = 4096
+_HEX_PREFIX_RE = re.compile(r"\A[0-9a-fA-F]{8,64}\Z")
 
 
 @dataclass(frozen=True)
@@ -630,9 +632,26 @@ def stamp(
         pending_paths = _iter_pending_paths(repo)
 
         rev = target if target is not None else "HEAD"
+        if target is not None and not target.startswith("refs/") and target != "HEAD":
+            tag_oid = repo.resolve_tag_commit(target)
+            if tag_oid is not None:
+                branch_oid = repo.resolve_commit(f"refs/heads/{target}")
+                if branch_oid is not None and branch_oid != tag_oid:
+                    raise ConfigError(
+                        f"ambiguous target {target!r}: matches both tag 'refs/tags/{target}' "
+                        f"({tag_oid[:8]}) and branch 'refs/heads/{target}' ({branch_oid[:8]})"
+                    )
+                if _HEX_PREFIX_RE.fullmatch(target):
+                    hex_oid = repo.resolve_commit_prefix(target)
+                    if hex_oid is not None and hex_oid != tag_oid:
+                        raise ConfigError(
+                            f"ambiguous target {target!r}: matches both tag 'refs/tags/{target}' "
+                            f"({tag_oid[:8]}) and commit {hex_oid[:8]} "
+                            f"(use 'refs/tags/{target}' or a longer commit hash)"
+                        )
         commit_oid = repo.resolve_commit(rev)
         if commit_oid is None:
-            raise ConfigError(f"cannot resolve commit: {rev!r}")
+            raise ConfigError(f"cannot resolve commit or tag: {rev!r}")
 
         raw_digest = merkle_from_tree(repo, commit_oid).root
         digest_bytes = format_merkle_v1(raw_digest)

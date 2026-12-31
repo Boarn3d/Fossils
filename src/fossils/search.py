@@ -277,6 +277,11 @@ def search_repo(
 
     target_path = Path(target)
     if target_path.exists() or target_path.is_symlink():
+        if not target.startswith("refs/tags/") and repo.resolve_tag_commit(target) is not None:
+            raise ConfigError(
+                f"ambiguous search target {target!r}: matches both filesystem path and Git tag "
+                f"'refs/tags/{target}' (use './{target}' for the path or 'refs/tags/{target}' for the tag)"
+            )
         if proofs_dir is not None:
             raise ConfigError("--proofs cannot be combined with a filesystem path target")
         is_batch, ext_proofs = _discover_external_proofs(target_path)

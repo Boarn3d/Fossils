@@ -344,7 +344,13 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
         _cmd_stamp,
         "Create a new timestamp request, or upgrade pending OTS requests with --update.",
     )
-    stamp_p.add_argument("commit", nargs="?", default=None, help="Git commit to stamp (default HEAD)")
+    stamp_p.add_argument(
+        "commit",
+        nargs="?",
+        default=None,
+        metavar="TARGET",
+        help="Git commit, tag (e.g. v0.1.0 or refs/tags/v0.1.0), or ref to stamp (default HEAD).",
+    )
     stamp_p.add_argument(
         "--update",
         action="store_true",
@@ -396,7 +402,7 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
         "version",
         nargs="?",
         default=None,
-        help="Git tag or 8+ char commit/digest hex prefix (mutually exclusive with --all)",
+        help="Git tag (e.g. v0.1.0 or refs/tags/v0.1.0) or 8+ char commit/digest hex prefix (mutually exclusive with --all).",
     )
     pub_p.add_argument("--all", dest="publish_all", action="store_true", help="Publish all proofs")
     pub_p.add_argument("--remote", default=None, help="Target Git remote name or URL")
@@ -417,7 +423,7 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
         "args",
         nargs="+",
         metavar="ARG",
-        help="<version> <dir> (Git tag or 8+ char commit/digest hex) or <dir> (with --work and --proof)",
+        help="<version> <dir> (Git tag, refs/tags/<tag>, or 8+ char commit/digest hex) or <dir> (with --work and --proof).",
     )
     export_p.add_argument(
         "--only",
@@ -504,7 +510,7 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
     )
     search_p.add_argument(
         "target",
-        help="Proof file/directory, public proofs root, Git tag, or 8+ char commit/digest hex prefix.",
+        help="Proof file/directory, public proofs root, Git tag (or refs/tags/<tag>), or 8+ char commit/digest hex prefix.",
     )
     search_p.add_argument(
         "--proofs",

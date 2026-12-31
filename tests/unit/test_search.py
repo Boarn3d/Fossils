@@ -459,3 +459,73 @@ def test_attach_proofs_workflow_csv_columns_match_search_contract() -> None:
     assert keys <= set(_CSV_COLUMNS), (
         f"unknown CSV columns in attach-proofs.yml: {sorted(keys - set(_CSV_COLUMNS))}"
     )
+
+
+def test_search_ambiguous_path_and_tag_fails_closed(
+    tmp_git_repo: Path,
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Bare targets matching both a local path (dir/file/symlink) and a Git tag fail closed with explicit hints."""
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key, work_branch="main")
+    c1 = commit_file(tmp_git_repo, "doc.md", b"v1\n", "draft 1")
+    git(tmp_git_repo, "tag", "draft1", c1)
+    git(tmp_git_repo, "tag", "notes.txt", c1)
+    git(tmp_git_repo, "tag", "归档/初稿", c1)
+    git(tmp_git_repo, "update-ref", "refs/tags/--csv", c1)
+    c2 = commit_file(tmp_git_repo, "doc.md", b"v2\n", "draft 2")
+
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(block_height=950001, confirmed=True)
+    stamp(repo, cfg, target=c1, ots_backend=backend)
+    stamp(repo, cfg, target=c2, ots_backend=backend)
+    update_pending(repo, cfg, ots_backend=backend)
+
+    m1 = digest_hex(merkle_from_tree(repo, c1).root)
+    m2 = digest_hex(merkle_from_tree(repo, c2).root)
+    export_proof(repo, cfg, version=c2[:8], dest=tmp_git_repo / "draft1")
+    ext_proof = tmp_git_repo / "ext_c1"
+    export_proof(repo, cfg, version=c1[:8], dest=ext_proof)
+
+    # Plain non-proof file and nested Unicode directory colliding with tags.
+    (tmp_git_repo / "notes.txt").write_text("ordinary file\n", encoding="utf-8")
+    (tmp_git_repo / "归档" / "初稿").mkdir(parents=True)
+
+    monkeypatch.chdir(tmp_git_repo)
+    # 1. Proof dir vs tag (both default and with `--proofs`).
+    for kwargs in ({}, {"proofs_dir": ext_proof}):
+        with pytest.raises(ConfigError, match="ambiguous") as exc_info:
+            search_repo(repo, "draft1", **kwargs)
+        assert "refs/tags/draft1" in str(exc_info.value)
+        assert "./draft1" in str(exc_info.value)
+    assert search_repo(repo, "refs/tags/draft1").entries[0].digest_hex == m1
+    assert search_repo(repo, "refs/tags/draft1", proofs_dir=ext_proof).entries[0].proofs[0].status == "external"
+    assert search_repo(repo, "./draft1").entries[0].digest_hex == m2
+
+    # 2. Ordinary file and nested Unicode directory colliding with tags fail closed as ambiguous.
+    for bare in ("notes.txt", "归档/初稿"):
+        with pytest.raises(ConfigError, match="ambiguous"):
+            search_repo(repo, bare)
+        assert search_repo(repo, f"refs/tags/{bare}").entries[0].digest_hex == m1
+
+    # 3. Broken symlink colliding with a tag fails closed; `refs/tags/<tag>` works; `./<link>` refuses symlink.
+    broken_link = tmp_git_repo / "broken-link"
+    try:
+        broken_link.symlink_to(tmp_git_repo / "does-not-exist")
+    except OSError:
+        pass
+    else:
+        git(tmp_git_repo, "tag", "broken-link", c1)
+        with pytest.raises(ConfigError, match="ambiguous"):
+            search_repo(repo, "broken-link")
+        assert search_repo(repo, "refs/tags/broken-link").entries[0].digest_hex == m1
+        with pytest.raises(ConfigError, match="symlink"):
+            search_repo(repo, "./broken-link")
+
+    # 4. CLI `--` separator cleanly passes a leading-dash tag (`--csv`) without triggering `--csv`.
+    assert main(["search", "--json", "--", "--csv"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["entries"][0]["digest_hex"] == m1
