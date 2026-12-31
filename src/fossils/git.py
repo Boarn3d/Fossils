@@ -204,6 +204,20 @@ def redact_url(text: str) -> str:
     return _URL_CRED_RE.sub(r"\1***@", text)
 
 
+@dataclass(frozen=True)
+class RemoteRepoTarget:
+    """A Git remote alias, path or URL with credentials masked in str and omitted from repr."""
+
+    raw: str = field(repr=False)
+
+    @property
+    def redacted(self) -> str:
+        return redact_url(self.raw)
+
+    def __str__(self) -> str:
+        return self.redacted
+
+
 def _git_env(env: dict[str, str] | None) -> dict[str, str]:
     child_env = os.environ.copy() if env is None else env.copy()
     for key in _ISOLATED_GIT_ENV_KEYS:

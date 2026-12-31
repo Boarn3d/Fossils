@@ -17,23 +17,20 @@ from fossils import __version__
 from fossils.config import Config, annotate_config
 from fossils.export import export_proof, export_proof_from_dir, verify_proof_dir
 from fossils.fsck import run_fsck
-from fossils.git import ConfigError, FossilsError, Repo, redact_url
+from fossils.git import ConfigError, FossilsError, RemoteRepoTarget, Repo
 from fossils.init import run_init
 from fossils.ots import build_ots_backend
 from fossils.progress import progress_scope
 from fossils.publish import publish_proofs
 from fossils.render import (
-    ConfigOutcome,
-    ExitOutcome,
-    PublishOutcome,
-    PushOutcome,
-    StampOutcome,
-    UpdatePendingOutcome,
+    ConfigReport,
+    PublishReport,
+    PushReport,
     render_error,
     render_result,
 )
 from fossils.search import search_repo, write_search_csv
-from fossils.stamp import StampResult, list_pending_ids, stamp, update_pending
+from fossils.stamp import StampReport, UpdatePendingReport, list_pending_ids, stamp, update_pending
 from fossils.status import collect_status
 from fossils.sync import epull, epush
 
@@ -55,7 +52,7 @@ def _atomic_text_stage(dest: Path, *, prefix: str, suffix: str) -> Iterator[Path
             tmp_path.unlink(missing_ok=True)
 
 
-# -- Command handlers (execute and return typed outcomes; rendering lives in `render.py`) --
+# -- Handlers return a result for main to render, or an exit code after writing output. --
 
 
 def _cmd_init(_args: argparse.Namespace) -> int:
@@ -66,12 +63,12 @@ def _cmd_status(_args: argparse.Namespace) -> object:
     return collect_status()
 
 
-def _cmd_config(args: argparse.Namespace) -> ConfigOutcome:
+def _cmd_config(args: argparse.Namespace) -> ConfigReport:
     repo = Repo.open()
     cfg_path = Config.path_for(repo)
 
     if args.action == "path":
-        return ConfigOutcome(action="path", path=cfg_path)
+        return ConfigReport(action="path", path=cfg_path)
     if args.action == "init":
         if cfg_path.is_symlink():
             raise ConfigError(f"refusing to initialize symlink config: {cfg_path}")
@@ -83,45 +80,27 @@ def _cmd_config(args: argparse.Namespace) -> ConfigOutcome:
                 handle.write(annotate_config(Config.blank().to_toml()))
         except FileExistsError as exc:
             raise ConfigError(f"config already exists: {cfg_path}") from exc
-        return ConfigOutcome(action="init", path=cfg_path)
-    if not cfg_path.exists():
-        return ConfigOutcome(action="show", path=cfg_path, exists=False)
-    return ConfigOutcome(action="show", path=cfg_path, exists=True, config=Config.from_repo(repo))
+        return ConfigReport(action="init", path=cfg_path)
+    config = Config.from_repo(repo) if cfg_path.exists() else None
+    return ConfigReport(action="show", path=cfg_path, config=config)
 
 
-def _cmd_stamp(args: argparse.Namespace) -> StampOutcome | UpdatePendingOutcome | ExitOutcome:
+def _cmd_stamp(args: argparse.Namespace) -> StampReport | UpdatePendingReport:
     if args.update and args.commit is not None:
         raise ConfigError("--update cannot be combined with a target commit")
     if args.strict and not args.update:
         raise ConfigError("--strict requires --update")
     repo = Repo.open()
-    cfg = Config.from_repo(repo)
-    result = update_pending(repo, cfg) if args.update else stamp(repo, cfg, target=args.commit)
-    commits = {}
-    if not args.json_output:
-        commit_oids = [e.commit_oid for e in result.pending_remaining if e.commit_oid is not None]
-        if not isinstance(result, StampResult):
-            commit_oids.extend(item.commit_oid for item in result.admitted)
-        commits = repo.commit_summaries(commit_oids)
+    config = Config.from_repo(repo)
+    if args.update:
+        result = update_pending(repo, config)
+        return UpdatePendingReport.collect(repo, result, strict=args.strict)
 
-    if isinstance(result, StampResult):
-        return StampOutcome(result, commits)
-
-    outcome = UpdatePendingOutcome(result, commits)
-    exit_code = result.strict_exit_code() if args.strict else 0
-    if not exit_code:
-        return outcome
-    if result.upgrade_errors:
-        error_message = "; ".join(f"{e.request_id}: {e.message}" for e in result.upgrade_errors)
-    else:
-        error_message = (
-            f"{len(result.pending_remaining)} pending request(s) "
-            "still waiting for Bitcoin confirmation"
-        )
-    return ExitOutcome(outcome=outcome, exit_code=exit_code, error_message=error_message)
+    result = stamp(repo, config, target=args.commit)
+    return StampReport.collect(repo, result)
 
 
-def _cmd_epush(args: argparse.Namespace) -> PushOutcome:
+def _cmd_epush(args: argparse.Namespace) -> PushReport:
     repo = Repo.open()
     config = Config.from_repo(repo)
     result = epush(repo, config, full=args.full, delta=args.delta, force=args.force)
@@ -131,11 +110,11 @@ def _cmd_epush(args: argparse.Namespace) -> PushOutcome:
         if current_ref is not None and current_ref.startswith("refs/heads/")
         else current_ref
     )
-    return PushOutcome(
+    return PushReport(
         result=result,
         work_branch=config.work_branch or "",
         current_branch=current_branch,
-        pending_ids=tuple(list_pending_ids(repo)),
+        pending_ids=list_pending_ids(repo),
     )
 
 
@@ -144,21 +123,21 @@ def _cmd_epull(args: argparse.Namespace) -> object:
     return epull(repo, Config.from_repo(repo), remote=args.remote, strict=args.strict)
 
 
-def _cmd_publish(args: argparse.Namespace) -> PublishOutcome:
+def _cmd_publish(args: argparse.Namespace) -> PublishReport:
     repo = Repo.open()
     config = Config.from_repo(repo)
+    selected = args.remote if args.remote is not None else config.publish_remote
+    remote = RemoteRepoTarget(selected) if selected is not None else None
     result = publish_proofs(
         repo,
         config,
         version=args.version,
         publish_all=args.publish_all,
-        remote=args.remote,
+        remote=remote.raw if remote is not None else None,
         branch=args.branch,
         message=args.message,
     )
-    target_remote = args.remote if args.remote is not None else config.publish_remote
-    display_target = redact_url(target_remote) if target_remote else result.remote_url
-    return PublishOutcome(result=result, display_target=display_target)
+    return PublishReport(result, remote)
 
 
 def _optional_repo_config() -> Config | None:
@@ -640,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with progress_ctx:
-            outcome = args.handler(args)
+            report = args.handler(args)
     except FossilsError as err:
         return _fail(err.exit_code, str(err))
     except OSError as err:
@@ -648,8 +627,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return _fail(130, "interrupted")
 
-    if isinstance(outcome, int):
-        return outcome
-    text, exit_code = render_result(outcome, command=args.command, as_json=as_json)
+    if isinstance(report, int):
+        return report
+    text, exit_code = render_result(report, command=args.command, as_json=as_json)
     print(text)
     return exit_code

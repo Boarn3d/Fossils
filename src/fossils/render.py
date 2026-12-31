@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import json
-from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import singledispatch
 from pathlib import Path, PurePath
@@ -13,15 +12,18 @@ from fossils import __version__
 from fossils.config import Config, format_config
 from fossils.export import ExportResult, VerifyResult
 from fossils.fsck import FsckReport, LocalFsckResult, RemoteFsckResult, format_fsck
-from fossils.git import CommitSummary, ConfigError, ConflictError, VerificationError
+from fossils.git import CommitSummary, ConfigError, ConflictError, RemoteRepoTarget, VerificationError
 from fossils.publish import PublicAuditResult, PublishResult
 from fossils.records import format_aligned_commit
 from fossils.search import ProofInfo, SearchEntry, SearchReport, format_search_report
 from fossils.stamp import (
     PENDING_EXIT_CODE,
     AdmittedProof,
+    PendingRequestItem,
     PendingSummary,
+    StampReport,
     StampResult,
+    UpdatePendingReport,
     UpdatePendingResult,
     UpgradeError,
 )
@@ -40,43 +42,17 @@ _ERROR_TYPES: dict[int, str] = {
 
 
 @dataclass(frozen=True)
-class ExitOutcome:
-    """Wrap any renderable outcome with a non-zero exit code and error message."""
-
-    outcome: object
-    exit_code: int
-    error_message: str
-
-
-@dataclass(frozen=True)
-class ConfigOutcome:
-    """CLI outcome for `fossils config` (`show` / `path` / `init`)."""
+class ConfigReport:
+    """CLI report for `fossils config` (`show` / `path` / `init`)."""
 
     action: str
     path: Path
-    exists: bool | None = None
     config: Config | None = None
 
 
 @dataclass(frozen=True)
-class StampOutcome:
-    """CLI outcome for `fossils stamp` pairing `StampResult` with metadata."""
-
-    result: StampResult
-    commits: Mapping[str, CommitSummary]
-
-
-@dataclass(frozen=True)
-class UpdatePendingOutcome:
-    """CLI outcome for `fossils stamp --update` pairing `UpdatePendingResult` with metadata."""
-
-    result: UpdatePendingResult
-    commits: Mapping[str, CommitSummary]
-
-
-@dataclass(frozen=True)
-class PushOutcome:
-    """CLI outcome for `fossils epush`."""
+class PushReport:
+    """CLI report for `fossils epush`."""
 
     result: PushResult
     work_branch: str = ""
@@ -85,75 +61,75 @@ class PushOutcome:
 
 
 @dataclass(frozen=True)
-class PublishOutcome:
-    """CLI outcome for `fossils publish`."""
+class PublishReport:
+    """Keep the selected alias separate from the resolved push URL in PublishResult."""
 
     result: PublishResult
-    display_target: str
+    remote: RemoteRepoTarget | None
+
+    @property
+    def remote_target(self) -> str:
+        return self.remote.redacted if self.remote is not None else self.result.remote_url
 
 
 # -- Human-readable text renderers --
 
 
 @singledispatch
-def _render_text(outcome: object) -> str:
-    raise TypeError(f"unsupported text render type: {type(outcome).__name__}")
+def render_text(report: object) -> str:
+    """Format a command result for the terminal."""
+    raise TypeError(f"unsupported text render type: {type(report).__name__}")
 
 
-_render_text.register(StatusReport, format_status)
-_render_text.register(FsckReport, format_fsck)
-_render_text.register(SearchReport, format_search_report)
+render_text.register(StatusReport, format_status)
+render_text.register(FsckReport, format_fsck)
+render_text.register(SearchReport, format_search_report)
 
 
-@_render_text.register
-def _(outcome: ConfigOutcome) -> str:
-    if outcome.action == "path":
-        return str(outcome.path)
-    if outcome.action == "init":
+@render_text.register
+def _(report: ConfigReport) -> str:
+    if report.action == "path":
+        return str(report.path)
+    if report.action == "init":
         return (
-            f"created {outcome.path}\n"
+            f"created {report.path}\n"
             "edit it to choose your keys and remotes, then run `fossils status` to check your setup."
         )
-    if not outcome.exists or outcome.config is None:
+    if report.config is None:
         return (
-            f"config not initialized: {outcome.path}\n"
+            f"config not initialized: {report.path}\n"
             "run `fossils init` (or `fossils config init` for a blank template)."
         )
-    return format_config(outcome.path, outcome.config)
+    return format_config(report.path, report.config)
 
 
-def _format_pending_lines(
-    pending_remaining: tuple[PendingSummary, ...],
-    commits: Mapping[str, CommitSummary],
-    upgrade_errors: tuple[UpgradeError, ...] = (),
-) -> list[str]:
-    if not pending_remaining:
+def _format_pending_requests(requests: tuple[PendingRequestItem, ...]) -> list[str]:
+    if not requests:
         return []
-    errors = {err.request_id: err for err in upgrade_errors}
-    suffix = "" if errors else " (waiting for Bitcoin)"
-    lines = [f"pending: {len(pending_remaining)}{suffix}"]
-    for entry in pending_remaining:
-        commit = commits.get(entry.commit_oid) if entry.commit_oid is not None else None
-        short_id = entry.digest_hex[:8] if entry.digest_hex else entry.request_id
-        if commit is not None:
-            head = format_aligned_commit(short_id, commit)
-        elif entry.commit_oid is not None:
-            head = f"{short_id}  [{entry.commit_oid[:8]}] (commit missing)"
+    has_errors = any(request.upgrade_error is not None for request in requests)
+    suffix = "" if has_errors else " (waiting for Bitcoin)"
+    lines = [f"pending: {len(requests)}{suffix}"]
+    for request in requests:
+        summary = request.summary
+        short_id = summary.digest_hex[:8] if summary.digest_hex else summary.request_id
+        if request.commit is not None:
+            head = format_aligned_commit(short_id, request.commit)
+        elif summary.commit_oid is not None:
+            head = f"{short_id}  [{summary.commit_oid[:8]}] (commit missing)"
         else:
             head = short_id
-        err = errors.get(entry.request_id)
-        if err is not None:
-            lines.append(f"  - {head}  (upgrade deferred: {err.message})")
-        elif errors:
+        if request.upgrade_error is not None:
+            lines.append(f"  - {head}  (upgrade deferred: {request.upgrade_error.message})")
+        elif has_errors:
             lines.append(f"  - {head}  (waiting for Bitcoin)")
         else:
             lines.append(f"  - {head}")
     return lines
 
 
-@_render_text.register
-def _(outcome: StampOutcome) -> str:
-    result = outcome.result
+@render_text.register
+def _(report: StampReport) -> str:
+    result = report.result
     commit_short = result.commit_oid[:8]
     detail = f"commit {commit_short}, merkle-v1/{result.digest_hex}"
     lines: list[str] = []
@@ -165,7 +141,7 @@ def _(outcome: StampOutcome) -> str:
     elif result.status == "already_pending":
         lines.append(f"already pending: {result.request_id} ({detail})")
     lines.append(f"signer: {result.signer_fingerprint}")
-    lines.extend(_format_pending_lines(result.pending_remaining, outcome.commits))
+    lines.extend(_format_pending_requests(report.pending_requests))
     if result.status in ("created", "already_pending"):
         lines.append(
             "note: local pending receipt waiting for Bitcoin confirmation (not uploaded by epush)."
@@ -174,35 +150,41 @@ def _(outcome: StampOutcome) -> str:
     return "\n".join(lines)
 
 
-@_render_text.register
-def _(outcome: UpdatePendingOutcome) -> str:
-    result = outcome.result
+def format_strict_update_error(result: UpdatePendingResult) -> str:
+    """Summarize a non-zero strict update for the JSON error alongside its data."""
+    if result.upgrade_errors:
+        return "; ".join(f"{e.request_id}: {e.message}" for e in result.upgrade_errors)
+    return f"{len(result.pending_remaining)} pending request(s) still waiting for Bitcoin confirmation"
+
+
+@render_text.register
+def _(report: UpdatePendingReport) -> str:
     lines: list[str] = []
 
-    if result.admitted:
-        lines.append(f"admitted: {len(result.admitted)}")
-        for item in result.admitted:
-            commit = outcome.commits.get(item.commit_oid)
+    if report.admitted_proofs:
+        lines.append(f"admitted: {len(report.admitted_proofs)}")
+        for item in report.admitted_proofs:
+            proof = item.proof
             head = (
-                format_aligned_commit(item.digest_hex[:8], commit)
-                if commit is not None
-                else f"{item.digest_hex[:8]}  [{item.commit_oid[:8]}]"
+                format_aligned_commit(proof.digest_hex[:8], item.commit)
+                if item.commit is not None
+                else f"{proof.digest_hex[:8]}  [{proof.commit_oid[:8]}]"
             )
             lines.append(
-                f"  - {head}  (block {item.block_height}, proof {item.proof_id[:8]})"
+                f"  - {head}  (block {proof.block_height}, proof {proof.proof_id[:8]})"
             )
 
-    lines.extend(_format_pending_lines(result.pending_remaining, outcome.commits, result.upgrade_errors))
+    lines.extend(_format_pending_requests(report.pending_requests))
     return "\n".join(lines) if lines else "no pending requests to update"
 
 
-@_render_text.register
-def _(outcome: PushOutcome) -> str:
-    result = outcome.result
+@render_text.register
+def _(report: PushReport) -> str:
+    result = report.result
     lines: list[str] = []
     work_desc = (
-        f"{outcome.work_branch} @ {result.work_oid[:12]}"
-        if outcome.work_branch
+        f"{report.work_branch} @ {result.work_oid[:12]}"
+        if report.work_branch
         else result.work_oid[:12]
     )
     if result.nothing_to_push:
@@ -220,29 +202,29 @@ def _(outcome: PushOutcome) -> str:
             else "pushed work only (remote proofs untouched)"
         )
         lines.append(f"notice: remote proofs are not yet verified locally; {action}.")
-    if outcome.pending_ids:
+    if report.pending_ids:
         lines.append(
-            f"notice: {len(outcome.pending_ids)} local pending request(s) NOT uploaded "
-            f"({', '.join(outcome.pending_ids)}); run `fossils stamp --update` to complete them."
+            f"notice: {len(report.pending_ids)} local pending request(s) NOT uploaded "
+            f"({', '.join(report.pending_ids)}); run `fossils stamp --update` to complete them."
         )
-    if outcome.work_branch and outcome.current_branch != outcome.work_branch:
+    if report.work_branch and report.current_branch != report.work_branch:
         lines.append("")
-        if outcome.current_branch is not None:
+        if report.current_branch is not None:
             lines.append(
-                f"warning: HEAD is on branch {outcome.current_branch!r}, not configured "
-                f"[sync].work_branch {outcome.work_branch!r}; commits on "
-                f"{outcome.current_branch!r} were NOT backed up."
+                f"warning: HEAD is on branch {report.current_branch!r}, not configured "
+                f"[sync].work_branch {report.work_branch!r}; commits on "
+                f"{report.current_branch!r} were NOT backed up."
             )
         else:
             lines.append(
                 f"warning: HEAD is detached, not on configured "
-                f"[sync].work_branch {outcome.work_branch!r}; commits on detached HEAD "
+                f"[sync].work_branch {report.work_branch!r}; commits on detached HEAD "
                 "were NOT backed up."
             )
     return "\n".join(lines)
 
 
-@_render_text.register
+@render_text.register
 def _(result: PullResult) -> str:
     dl_note = "skipped (remote unchanged)" if result.skipped_download else "updated"
     lines = [
@@ -279,10 +261,10 @@ def _(result: PullResult) -> str:
     return "\n".join(lines)
 
 
-@_render_text.register
-def _(outcome: PublishOutcome) -> str:
-    result = outcome.result
-    target = outcome.display_target
+@render_text.register
+def _(report: PublishReport) -> str:
+    result = report.result
+    target = report.remote_target
     if result.nothing_to_publish:
         return f"up to date: {target} ({result.branch} @ {result.commit_oid[:12]})"
     lines = [f"published to {target} ({result.branch} @ {result.commit_oid[:12]}):"]
@@ -292,7 +274,7 @@ def _(outcome: PublishOutcome) -> str:
     return "\n".join(lines)
 
 
-@_render_text.register
+@render_text.register
 def _(result: ExportResult) -> str:
     scope = (
         f"selective {result.file_count} of {result.total_files} files"
@@ -307,7 +289,7 @@ def _(result: ExportResult) -> str:
     )
 
 
-@_render_text.register
+@render_text.register
 def _(result: VerifyResult) -> str:
     if not result.work_verified:
         work_line = "not checked"
@@ -378,6 +360,10 @@ _json_fields(SearchEntry, "digest_hex", "commits", "proofs")
 _json_fields(SearchReport, "query", "entries")
 _json_fields(PublicAuditResult, "remote_url", "branch", "commit_oid", "snapshot_count", "proof_count")
 _json_fields(FsckReport, "offline_ots", "ots_source", "skipped", "local", "remote", "publish")
+_json_fields(
+    PublishResult,
+    "remote_url", "branch", "commit_oid", "published_paths", "nothing_to_publish",
+)
 _json_fields(
     LocalFsckResult,
     "object_format", "records_present", "snapshot_count", "proof_count",
@@ -460,35 +446,40 @@ def _(report: StatusReport) -> dict[str, object]:
 
 
 @_json_default.register
-def _(outcome: ConfigOutcome) -> dict[str, object]:
-    data = _pick(outcome, "action", "path")
-    if outcome.action == "show":
-        data["exists"] = bool(outcome.exists)
-        data["config"] = outcome.config.redacted_dict() if outcome.config is not None else None
+def _(report: ConfigReport) -> dict[str, object]:
+    data = _pick(report, "action", "path")
+    if report.action == "show":
+        data["exists"] = report.config is not None
+        data["config"] = report.config.redacted_dict() if report.config is not None else None
     return data
 
 
 @_json_default.register
-def _(outcome: StampOutcome) -> dict[str, object]:
+def _(report: StampReport | UpdatePendingReport | PublishReport) -> object:
+    return report.result
+
+
+@_json_default.register
+def _(result: StampResult) -> dict[str, object]:
     return {
         "action": "stamp",
-        **_pick(outcome.result, "status", "request_id", "digest_hex", "commit_oid", "pending_remaining"),
+        **_pick(result, "status", "request_id", "digest_hex", "commit_oid", "pending_remaining"),
     }
 
 
 @_json_default.register
-def _(outcome: UpdatePendingOutcome) -> dict[str, object]:
+def _(result: UpdatePendingResult) -> dict[str, object]:
     return {
         "action": "update",
-        **_pick(outcome.result, "admitted", "pending_remaining", "upgrade_errors"),
+        **_pick(result, "admitted", "pending_remaining", "upgrade_errors"),
     }
 
 
 @_json_default.register
-def _(outcome: PushOutcome) -> dict[str, object]:
+def _(report: PushReport) -> dict[str, object]:
     return {
         **_pick(
-            outcome.result,
+            report.result,
             "mode",
             "nothing_to_push",
             "outer_commit",
@@ -497,34 +488,20 @@ def _(outcome: PushOutcome) -> dict[str, object]:
             "records_oid",
             "records_untouched",
         ),
-        "work_branch": outcome.work_branch,
-        "current_branch": outcome.current_branch,
-        "pending_ids": list(outcome.pending_ids),
+        "work_branch": report.work_branch,
+        "current_branch": report.current_branch,
+        "pending_ids": list(report.pending_ids),
     }
 
 
-@_json_default.register
-def _(outcome: PublishOutcome) -> dict[str, object]:
-    return _pick(
-        outcome.result,
-        "remote_url",
-        "branch",
-        "commit_oid",
-        "published_paths",
-        "nothing_to_publish",
-    )
-
-
-# -- Public rendering entry points --
-
-
-def _format_json_envelope(
+def render_json(
     *,
     command: str,
-    exit_code: int,
+    exit_code: int = 0,
     data: object | None = None,
     error_message: str | None = None,
 ) -> str:
+    """Render a schema-v1 envelope, including results even on strict update failures."""
     payload: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
         "fossils_version": __version__,
@@ -542,31 +519,25 @@ def _format_json_envelope(
     return json.dumps(payload, indent=2, default=_json_default, allow_nan=False)
 
 
-def render_result(outcome: object, *, command: str, as_json: bool) -> tuple[str, int]:
-    """Render a command outcome into terminal text or schema-v1 JSON, returning `(text, exit_code)`."""
-    if isinstance(outcome, ExitOutcome):
-        inner, exit_code, error_message = outcome.outcome, outcome.exit_code, outcome.error_message
-    else:
-        inner, exit_code, error_message = outcome, 0, None
+def render_result(report: object, *, command: str, as_json: bool) -> tuple[str, int]:
+    """Render a completed command and return its process exit code alongside the output."""
+    exit_code = 0
+    error_message = None
+    if isinstance(report, UpdatePendingReport):
+        exit_code = report.exit_code
+        if as_json and exit_code:
+            error_message = format_strict_update_error(report.result)
     if as_json:
-        return (
-            _format_json_envelope(
-                command=command,
-                exit_code=exit_code,
-                data=inner,
-                error_message=error_message,
-            ),
-            exit_code,
+        text = render_json(
+            command=command, data=report, exit_code=exit_code, error_message=error_message,
         )
-    return _render_text(inner), exit_code
+    else:
+        text = render_text(report)
+    return text, exit_code
 
 
 def render_error(*, command: str, exit_code: int, message: str, as_json: bool) -> str:
     """Render a CLI error into either schema-v1 JSON or `error: ...` text."""
     if as_json:
-        return _format_json_envelope(
-            command=command,
-            exit_code=exit_code,
-            error_message=message,
-        )
+        return render_json(command=command, exit_code=exit_code, error_message=message)
     return f"error: {message}"

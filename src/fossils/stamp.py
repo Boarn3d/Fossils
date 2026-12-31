@@ -19,6 +19,7 @@ from fossils.merkle import (
     merkle_from_tree,
 )
 from fossils.git import (
+    CommitSummary,
     ConfigError,
     ConflictError,
     FossilsError,
@@ -121,6 +122,79 @@ class PendingSummary:
     commit_oid: str | None
     unreadable: bool = False
     signer_fingerprint: str | None = None
+
+
+@dataclass(frozen=True)
+class PendingRequestItem:
+    summary: PendingSummary
+    commit: CommitSummary | None
+    upgrade_error: UpgradeError | None = None
+
+
+@dataclass(frozen=True)
+class AdmittedProofItem:
+    proof: AdmittedProof
+    commit: CommitSummary | None
+
+
+def _bind_pending_requests(
+    summaries: tuple[PendingSummary, ...],
+    commits: Mapping[str, CommitSummary],
+    upgrade_errors: tuple[UpgradeError, ...] = (),
+) -> tuple[PendingRequestItem, ...]:
+    errors = {error.request_id: error for error in upgrade_errors}
+    return tuple(
+        PendingRequestItem(
+            summary=summary,
+            commit=commits.get(summary.commit_oid) if summary.commit_oid is not None else None,
+            upgrade_error=errors.get(summary.request_id),
+        )
+        for summary in summaries
+    )
+
+
+@dataclass(frozen=True)
+class StampReport:
+    """A stamp result aligned with the commits of its remaining requests."""
+
+    result: StampResult
+    pending_requests: tuple[PendingRequestItem, ...]
+
+    @classmethod
+    def collect(cls, repo: Repo, result: StampResult) -> StampReport:
+        oids = [entry.commit_oid for entry in result.pending_remaining if entry.commit_oid is not None]
+        commits = repo.commit_summaries(oids)
+        return cls(result, _bind_pending_requests(result.pending_remaining, commits))
+
+
+@dataclass(frozen=True)
+class UpdatePendingReport:
+    """An update snapshot with per-request errors, commit summaries and the CLI exit policy."""
+
+    result: UpdatePendingResult
+    pending_requests: tuple[PendingRequestItem, ...]
+    admitted_proofs: tuple[AdmittedProofItem, ...]
+    strict: bool
+
+    @property
+    def exit_code(self) -> int:
+        return self.result.strict_exit_code() if self.strict else 0
+
+    @classmethod
+    def collect(cls, repo: Repo, result: UpdatePendingResult, *, strict: bool) -> UpdatePendingReport:
+        oids = [proof.commit_oid for proof in result.admitted]
+        oids.extend(entry.commit_oid for entry in result.pending_remaining if entry.commit_oid is not None)
+        commits = repo.commit_summaries(oids)
+        return cls(
+            result=result,
+            pending_requests=_bind_pending_requests(
+                result.pending_remaining, commits, result.upgrade_errors,
+            ),
+            admitted_proofs=tuple(
+                AdmittedProofItem(proof, commits.get(proof.commit_oid)) for proof in result.admitted
+            ),
+            strict=strict,
+        )
 
 
 @dataclass(frozen=True)
@@ -301,7 +375,7 @@ def list_pending_ids(repo: Repo) -> tuple[str, ...]:
     return tuple(child.name for child in pending_paths if not child.is_symlink() and child.is_dir())
 
 
-def _pending_summary(req_dir: Path, pending_refs: Mapping[str, str]) -> PendingSummary:
+def _read_pending_summary(req_dir: Path, pending_refs: Mapping[str, str]) -> PendingSummary:
     req_id = req_dir.name
     ref_commit = pending_refs.get(f"{PENDING_REF_PREFIX}{req_id}")
     try:
@@ -325,7 +399,7 @@ def list_pending_entries(repo: Repo) -> tuple[PendingSummary, ...]:
     if not pending_paths:
         return ()
     pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX)
-    return tuple(_pending_summary(path, pending_refs) for path in pending_paths)
+    return tuple(_read_pending_summary(path, pending_refs) for path in pending_paths)
 
 
 def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:
@@ -346,7 +420,7 @@ def audit_pending_items(repo: Repo) -> tuple[int, tuple[tuple[str, str], ...]]:
     return healthy, tuple(errors)
 
 
-def _advance_pending_item(
+def _upgrade_pending_request(
     repo: Repo,
     req_dir: Path,
     *,
@@ -354,7 +428,7 @@ def _advance_pending_item(
     trusted_fps: frozenset[str],
     backend: OtsBackend,
 ) -> AdmittedProof | UpgradeError | None:
-    """Try advancing one local pending entry; return admitted proof, error, or None if still pending."""
+    """Return an admitted proof, an upgrade error, or None if still waiting for confirmation."""
     request_id = req_dir.name
     try:
         receipt = PendingReceipt.load(
@@ -419,7 +493,7 @@ def update_pending(
         try:
             for idx, req_dir in enumerate(pending_paths, 1):
                 report_progress(f"updating pending {idx}/{total}...")
-                outcome = _advance_pending_item(
+                outcome = _upgrade_pending_request(
                     repo,
                     req_dir,
                     pending_refs=pending_refs,
@@ -429,7 +503,7 @@ def update_pending(
                 if isinstance(outcome, AdmittedProof):
                     admitted.append(outcome)
                     continue
-                pending_remaining.append(_pending_summary(req_dir, pending_refs))
+                pending_remaining.append(_read_pending_summary(req_dir, pending_refs))
                 if isinstance(outcome, UpgradeError):
                     upgrade_errors.append(outcome)
         finally:
@@ -471,7 +545,7 @@ def stamp(
         current_fp = public_key_fingerprint(author_pub)
 
         pending_refs = repo.list_commit_refs(PENDING_REF_PREFIX) if pending_paths else {}
-        existing_pending = tuple(_pending_summary(path, pending_refs) for path in pending_paths)
+        existing_pending = tuple(_read_pending_summary(path, pending_refs) for path in pending_paths)
 
         records_oid = repo.resolve_ref(RECORDS_REF)
         if (

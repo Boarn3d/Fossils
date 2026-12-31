@@ -20,10 +20,11 @@ from conftest import (
 from fossils import __version__
 from fossils.cli import main
 from fossils.config import Config
-from fossils.git import Repo
+from fossils.git import RemoteRepoTarget, Repo
 from fossils.progress import report_progress
 from fossils.records import RECORDS_REF
-from fossils.render import PushOutcome, render_result
+from fossils.render import PushReport, render_json, render_result, render_text
+from fossils.stamp import PendingSummary, UpdatePendingReport, UpdatePendingResult, UpgradeError
 from fossils.sync import PullResult, PushResult
 
 
@@ -229,10 +230,18 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
     assert dup_res["data"]["status"] == "already_pending"
     assert dup_res["data"]["request_id"] == req_id
 
+    code, waiting = _run_json(capsys, ["stamp", "--update", "--json"])
+    assert code == 0
+    assert "error" not in waiting
+
     code, res = _run_json(capsys, ["stamp", "--update", "--strict", "--json"])
     assert code == 5
+    assert res["data"] == waiting["data"]
     assert res["ok"] is False
-    assert res["error"]["type"] == "pending"
+    assert res["error"] == {
+        "type": "pending",
+        "message": "1 pending request(s) still waiting for Bitcoin confirmation",
+    }
     assert set(res["data"]) == {"action", "admitted", "pending_remaining", "upgrade_errors"}
     assert res["data"]["action"] == "update"
     assert res["data"]["pending_remaining"] == [
@@ -350,9 +359,11 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
     assert code == 2
     assert res["error"]["type"] == "config_error"
 
-    # 5. publish + fsck.
-    code, res = _run_json(capsys, ["publish", "v1.0", "--json"])
+    # 5. Text uses the selected alias; JSON reports the resolved push URL.
+    git(tmp_git_repo, "remote", "add", "archive", str(bare_git_repo))
+    code, res = _run_json(capsys, ["publish", "v1.0", "--remote", "archive", "--json"])
     assert code == 0
+    assert res["data"]["remote_url"] == str(bare_git_repo.resolve())
     assert set(res["data"]) == {
         "remote_url",
         "branch",
@@ -363,6 +374,8 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
     assert res["data"]["branch"] == "proofs"
     assert res["data"]["nothing_to_publish"] is False
     assert len(res["data"]["published_paths"]) == 1
+    assert main(["publish", "v1.0", "--remote", "archive"]) == 0
+    assert "up to date: archive (proofs @" in capsys.readouterr().out
 
     code, res = _run_json(capsys, ["fsck", "--local", "--publish", "--offline", "--json"])
     assert code == 0
@@ -600,7 +613,37 @@ def test_json_corruption_reporting_and_runtime_boundaries(
 
     # 3. Raw unredacted `Config` fails closed instead of bypassing `Config.redacted_dict()`.
     with pytest.raises(TypeError, match="unsupported JSON value type"):
-        render_result(Config(remote="https://u:secret@example.com/r.git"), command="config", as_json=True)
+        render_json(command="config", data=Config(remote="https://u:secret@example.com/r.git"))
+
+
+def test_update_report_keeps_missing_commit_and_matches_errors_by_request(tmp_git_repo: Path) -> None:
+    repo = Repo.open(tmp_git_repo)
+    missing_oid = "a" * len(repo.empty_tree_oid())
+    result = UpdatePendingResult(
+        pending_remaining=(
+            PendingSummary("first", None, missing_oid),
+            PendingSummary("second", None, None, unreadable=True),
+        ),
+        upgrade_errors=(UpgradeError("second", "bad config", 2), UpgradeError("first", "offline", 1)),
+    )
+    report = UpdatePendingReport.collect(repo, result, strict=True)
+    text, code = render_result(report, command="stamp", as_json=False)
+    assert code == 2
+    assert "first  [aaaaaaaa] (commit missing)  (upgrade deferred: offline)" in text
+    assert "second  (upgrade deferred: bad config)" in text
+    payload, code = render_result(report, command="stamp", as_json=True)
+    assert code == 2
+    assert json.loads(payload)["data"]["pending_remaining"][0]["commit_oid"] == missing_oid
+
+
+def test_remote_repo_target_requires_explicit_access_to_credentials() -> None:
+    url = "https://alice:secret@example.com/proofs.git"
+    target = RemoteRepoTarget(url)
+    assert target.raw == url
+    assert str(target) == target.redacted == "https://***@example.com/proofs.git"
+    assert "secret" not in repr(target)
+    with pytest.raises(TypeError, match="unsupported JSON value type"):
+        render_json(command="publish", data=target)
 
 
 def test_json_argparse_usage_errors_emit_json_envelope(
@@ -651,8 +694,7 @@ def test_render_epush_and_epull_notices_do_not_contradict() -> None:
         work_status="dirty_skipped",
         deferred_reason="network timeout",
     )
-    text, code = render_result(deferred_dirty, command="epull", as_json=False)
-    assert code == 0
+    text = render_text(deferred_dirty)
     assert "work was recovered" not in text
     assert "formal records remain in refs/fossils/remote/records." in text
     assert "working branch was not modified automatically" in text
@@ -664,13 +706,13 @@ def test_render_epush_and_epull_notices_do_not_contradict() -> None:
         work_status="diverged",
         untrusted_fingerprints=("SHA256:unknownkey",),
     )
-    text, _ = render_result(untrusted_diverged, command="epull", as_json=False)
+    text = render_text(untrusted_diverged)
     assert "work was recovered" not in text
     assert "formal records remain in refs/fossils/remote/records:" in text
     assert "working branch was not modified automatically" in text
 
     # Nothing to push + untouched remote proofs + detached HEAD must stay consistent.
-    noop_untouched = PushOutcome(
+    noop_untouched = PushReport(
         result=PushResult(
             mode="delta",
             outer_commit=None,
@@ -683,7 +725,7 @@ def test_render_epush_and_epull_notices_do_not_contradict() -> None:
         work_branch="main",
         current_branch=None,
     )
-    text, _ = render_result(noop_untouched, command="epush", as_json=False)
+    text = render_text(noop_untouched)
     assert "up to date: nothing to push (main @ cccccccccccc)" in text
     assert "pushed work only" not in text
     assert "remote proofs were left untouched." in text
