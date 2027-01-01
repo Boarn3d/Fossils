@@ -14,6 +14,7 @@ from conftest import (
     admit_proof_for_test,
     commit_files,
     git,
+    init_repo,
     make_fake_ots_proof,
     write_config,
 )
@@ -310,6 +311,35 @@ def test_stamp_rejects_ambiguous_tag_collisions_fail_closed(
     assert stamp(repo, cfg, ots_backend=backend).commit_oid == c2
     assert stamp(repo, cfg, target="HEAD", ots_backend=backend).commit_oid == c2
     assert stamp(repo, cfg, target="refs/tags/HEAD", ots_backend=backend).commit_oid == c1
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_stamp_hex_branch_and_commit_prefix(
+    tmp_path: Path, ssh_ed25519_key: Path, object_format: str,
+) -> None:
+    path = init_repo(tmp_path / "repo", object_format=object_format)
+    write_config(path, signing_key=ssh_ed25519_key)
+    first = commit_files(path, {"a.md": b"first"})
+    second = commit_files(path, {"a.md": b"second"})
+    repo = Repo.open(path)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend()
+    first_digest = digest_hex(merkle_from_tree(repo, first).root)
+
+    # A 40-digit name is still a prefix in a SHA-256 repository.
+    for name in (first[:8], first[:10].upper(), first[:40]):
+        git(path, "update-ref", f"refs/heads/{name}", second)
+        with pytest.raises(ConfigError, match="ambiguous.*branch.*commit"):
+            stamp(repo, cfg, target=name, ots_backend=backend)
+        assert parse_version_selector(repo, name) == first_digest
+    assert not repo.list_refs(PENDING_REF_PREFIX)
+
+    assert stamp(repo, cfg, target=f"refs/heads/{first[:8]}", ots_backend=backend).commit_oid == second
+    assert stamp(repo, cfg, target=first[:12], ots_backend=backend).commit_oid == first
+    git(path, "branch", second[:8], second)
+    git(path, "branch", "deadbeef01234567", second)
+    for name in (second[:8], "deadbeef01234567"):
+        assert stamp(repo, cfg, target=name, ots_backend=backend).commit_oid == second
 
 
 def test_normalize_snapshot_tree_reuses_unchanged_and_rebuilds_only_affected(

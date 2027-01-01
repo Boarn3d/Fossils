@@ -632,26 +632,28 @@ def stamp(
         pending_paths = _iter_pending_paths(repo)
 
         rev = target if target is not None else "HEAD"
+        commit_oid = repo.resolve_commit(rev)
+        if commit_oid is None:
+            raise ConfigError(f"cannot resolve commit or tag: {rev!r}")
+
         if target is not None and not target.startswith("refs/") and target != "HEAD":
             tag_oid = repo.resolve_tag_commit(target)
-            if tag_oid is not None:
+            hex_oid = repo.resolve_commit_prefix(target) if _HEX_PREFIX_RE.fullmatch(target) else None
+            if tag_oid is not None or hex_oid is not None:
                 branch_oid = repo.resolve_commit(f"refs/heads/{target}")
-                if branch_oid is not None and branch_oid != tag_oid:
+                if tag_oid is not None and branch_oid is not None and branch_oid != tag_oid:
                     raise ConfigError(
                         f"ambiguous target {target!r}: matches both tag 'refs/tags/{target}' "
                         f"({tag_oid[:8]}) and branch 'refs/heads/{target}' ({branch_oid[:8]})"
                     )
-                if _HEX_PREFIX_RE.fullmatch(target):
-                    hex_oid = repo.resolve_commit_prefix(target)
-                    if hex_oid is not None and hex_oid != tag_oid:
-                        raise ConfigError(
-                            f"ambiguous target {target!r}: matches both tag 'refs/tags/{target}' "
-                            f"({tag_oid[:8]}) and commit {hex_oid[:8]} "
-                            f"(use 'refs/tags/{target}' or a longer commit hash)"
-                        )
-        commit_oid = repo.resolve_commit(rev)
-        if commit_oid is None:
-            raise ConfigError(f"cannot resolve commit or tag: {rev!r}")
+                ref_oid = tag_oid or branch_oid
+                if hex_oid is not None and ref_oid is not None and hex_oid != ref_oid:
+                    kind, ref = ("tag", "refs/tags") if tag_oid else ("branch", "refs/heads")
+                    raise ConfigError(
+                        f"ambiguous target {target!r}: matches both {kind} '{ref}/{target}' "
+                        f"({ref_oid[:8]}) and commit {hex_oid[:8]} "
+                        f"(use '{ref}/{target}' or a longer commit hash)"
+                    )
 
         raw_digest = merkle_from_tree(repo, commit_oid).root
         digest_bytes = format_merkle_v1(raw_digest)

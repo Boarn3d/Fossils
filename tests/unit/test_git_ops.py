@@ -105,6 +105,32 @@ def test_ahead_behind_all_relations(tmp_git_repo: Path) -> None:
     assert repo.ahead_behind(c2, c4) == (1, 1)
 
 
+@pytest.mark.parametrize("initial", ["main", "master"])
+def test_initial_checkout_preserves_concurrently_created_branch(tmp_git_repo: Path, initial: str) -> None:
+    git(tmp_git_repo, "symbolic-ref", "HEAD", f"refs/heads/{initial}")
+    repo = Repo.open(tmp_git_repo)
+    tree = repo.mktree([])
+    remote = repo.commit_tree(tree, [], "remote")
+    concurrent = repo.commit_tree(tree, [], "concurrent")
+    assert repo.resolve_commit("HEAD") is None
+    repo.update_refs_atomic([("refs/heads/main", concurrent, None)])
+    with pytest.raises(ConflictError):
+        repo.checkout_branch("main", remote)
+    assert repo.resolve_ref("refs/heads/main") == concurrent
+    assert repo.current_branch_ref() == f"refs/heads/{initial}"
+
+
+def test_extract_blobs_keeps_existing_file_on_collision(tmp_git_repo: Path, tmp_path: Path) -> None:
+    repo = Repo.open(tmp_git_repo)
+    oid = repo.hash_object_write(b"new")
+    first, existing = tmp_path / "first", tmp_path / "existing"
+    existing.write_bytes(b"original")
+    with pytest.raises(FileExistsError):
+        repo.extract_blobs_batch([(oid, first), (oid, existing)])
+    assert not first.exists()
+    assert existing.read_bytes() == b"original"
+
+
 def test_stream_blobs_batch_edge_cases(tmp_git_repo: Path) -> None:
     c1 = commit_file(tmp_git_repo, "a.txt", b"hello", "c1")
     repo = Repo.open(tmp_git_repo)

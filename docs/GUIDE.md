@@ -6,6 +6,17 @@ This guide covers day-to-day setup, the complete `.git/fossils/config.toml` refe
 - For cryptographic formats and manual recovery without Fossils, see [PROTOCOL.md](./PROTOCOL.md).
 - For the threat model, non-obvious boundaries, and network hardening, see [SECURITY.md](./SECURITY.md).
 
+## Keep repository operations sequential
+
+Avoid simultaneous writes to the same repository. Git, editors, and background tools do not share Fossils' locks, so overlapping operations can cause unexpected branch switches, leave files staged after a failed checkout, or make verification fail.
+
+- While `epull` runs, wait before editing, staging, committing, switching branches, merging, rebasing, or resetting. Pause IDE auto-sync and formatters that might write to the working tree.
+- While `stamp`, `epush`, `publish`, or `export` runs, do not move or delete branches or tags it may be reading.
+- Keep other tools from changing export or verification source and destination directories. Avoid syncing an active repository's `.git/` directory through cloud storage.
+- Schedule automated jobs in sequence. Let `stamp --update` finish before `epush` when the backup should include newly confirmed proofs.
+
+If operations overlap, let them finish and check `git status` and `fossils status` before retrying. `epull --strict` cannot roll back concurrent external changes across the working tree, index, and Git refs.
+
 ---
 
 ## 1. Generating Dedicated Keys

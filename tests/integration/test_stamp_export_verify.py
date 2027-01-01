@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from conftest import (
     FakeOtsBackend,
+    admit_commit_for_test,
     admit_proof_for_test,
     git as _git,
     make_fake_ots_proof,
@@ -28,7 +29,7 @@ from fossils.export import (
     export_proof_from_dir,
     verify_proof_dir,
 )
-from fossils.git import ConfigError, FossilsError, Repo, VerificationError
+from fossils.git import ConfigError, FossilsError, Repo, TreeEntry, VerificationError
 from fossils.ots import OtsResult
 from fossils.records import RECORDS_REF, ProofMaterials, RecordsCommit
 from fossils.signing import (
@@ -1609,6 +1610,48 @@ def test_export_preserves_restrictive_dir_mode_and_defaults_private(
         os.umask(old_umask)
         if dest_ro_0500.exists():
             dest_ro_0500.chmod(0o700)
+
+
+def test_export_rejects_unicode_filename_collisions(
+    tmp_git_repo: Path, tmp_path: Path, ssh_ed25519_key: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_config(tmp_git_repo, signing_key=ssh_ed25519_key)
+    repo = Repo.open(tmp_git_repo)
+    cfg = Config.from_repo(repo)
+    backend = FakeOtsBackend(confirmed=True)
+    nfc, nfd = "\u00e9.txt", "e\u0301.txt"
+    # Construct both names in Git even if the host filesystem aliases them.
+    tree = repo.mktree([
+        TreeEntry("100644", "blob", repo.hash_object_write(name.encode()), name.encode())
+        for name in (nfc, nfd)
+    ])
+    oid = repo.commit_tree(tree, [], "distinct Unicode paths")
+    admit_commit_for_test(tmp_git_repo, oid, ssh_ed25519_key, backend, block_height=886000)
+
+    dest = tmp_path / "export"
+    (tmp_path / nfc).touch()
+    if not (tmp_path / nfd).exists():
+        # On a normalization-sensitive volume, simulate an insensitive destination only.
+        source = tmp_path / "source"
+        export_proof(repo, cfg, version=oid, dest=source, ots_backend=backend)
+        original_open = Path.open
+
+        def alias_open(path: Path, *args, **kwargs):
+            if path.name == nfd and path.parent.name == "work":
+                path = path.with_name(nfc)
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", alias_open)
+        with pytest.raises(FileExistsError):
+            export_proof_from_dir(
+                work_dir=source / "work", proof_dir=source / "proof", dest=dest, ots_backend=backend
+            )
+        assert not dest.exists()
+
+    with pytest.raises(FileExistsError):
+        export_proof(repo, cfg, version=oid, dest=dest, ots_backend=backend)
+    assert not dest.exists()
+    assert not list(tmp_path.glob(".fossils-export-*"))
 
 
 def test_non_ascii_nfc_paths_stamp_export_and_verify_round_trip(

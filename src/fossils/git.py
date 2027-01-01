@@ -743,7 +743,7 @@ class Repo:
     def resolve_commit_prefix(self, hex_prefix: str) -> str | None:
         """Resolve an 8..64-char hex OID prefix strictly against Git commits (never branch names)."""
         low = hex_prefix.lower()
-        if len(low) in (40, 64):
+        if len(low) == (64 if self.object_format() == "sha256" else 40):
             candidates = [low]
         else:
             proc = self._git(["rev-parse", f"--disambiguate={low}"], check=False)
@@ -1131,8 +1131,8 @@ class Repo:
         def _write_one(idx: int, oid: str, size: int, stream: IO[bytes]) -> None:
             dest = items[idx][1]
             dest.parent.mkdir(parents=True, exist_ok=True)
-            written.append(dest)
-            with dest.open("wb") as handle:
+            with dest.open("xb") as handle:
+                written.append(dest)
                 for chunk in iter_blob_chunks(stream, size, oid):
                     handle.write(chunk)
 
@@ -1250,13 +1250,14 @@ class Repo:
         return heads
 
     def bundle_fetch(self, bundle_path: Path, refspecs: Sequence[str]) -> None:
-        """Fetch selected refspecs from a Git bundle without importing tags."""
+        """Import bundle refs without importing tags or changing FETCH_HEAD."""
         if refspecs:
             self._git(
                 [
                     *_NO_AUTO_MAINTENANCE_ARGS,
                     "fetch",
                     "--no-tags",
+                    "--no-write-fetch-head",
                     "--",
                     str(bundle_path.resolve()),
                     *refspecs,
@@ -1300,13 +1301,13 @@ class WorkRepo(Repo):
         return proc.stdout.decode("utf-8", errors="replace").strip() or None
 
     def checkout_branch(self, branch: str, target_oid: str) -> None:
-        """Create/reset `branch` to `target_oid` and check it out without overwriting ignored."""
+        """Create and check out a new branch without overwriting ignored files."""
         _validate_oid(target_oid, "checkout target")
         proc = self._git(
             [
                 "checkout",
                 "--no-overwrite-ignore",
-                "-B",
+                "-b",
                 branch,
                 target_oid,
             ],

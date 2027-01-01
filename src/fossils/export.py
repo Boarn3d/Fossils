@@ -255,7 +255,7 @@ def _copy_and_verify_file(
     digest = hashlib.sha256()
     with open_regular_file(src_path, rel_bytes) as src_handle:
         dst_path.parent.mkdir(parents=True, exist_ok=True)
-        with dst_path.open("wb") as dst_handle:
+        with dst_path.open("xb") as dst_handle:
             while chunk := src_handle.read(65536):
                 digest.update(chunk)
                 dst_handle.write(chunk)

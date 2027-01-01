@@ -149,8 +149,10 @@ def test_d03_d04_d05_d06_d07_d08_d09_d10_cache_replay_and_baseline_lifecycle(
         age_recipients=[pub_a],
     )
     repo_b = Repo.open(dev_b)
+    fetch_head = repo_b.common_dir / "FETCH_HEAD"
     pr_fresh = epull(repo_b, Config.from_repo(repo_b), strict=True)
     assert pr_fresh.skipped_download is False
+    assert not fetch_head.exists()
     b_base1 = _read_recipient_baseline(repo_b)
     assert b_base1 is not None and b_base1[0] == base1_oid
 
@@ -173,6 +175,8 @@ def test_d03_d04_d05_d06_d07_d08_d09_d10_cache_replay_and_baseline_lifecycle(
     assert exc_wb.value.exit_code == 4
 
     # D05: tail-delta replay on same base.age preserves existing baseline (even if B changed keys!)
+    git(dev_b, "fetch", str(dev_a), "main")
+    fetched = fetch_head.read_bytes()
     commit_file(dev_a, "doc.md", b"v2\n", "v2")
     epush(repo_a, Config.from_repo(repo_a))
     write_config(
@@ -185,6 +189,7 @@ def test_d03_d04_d05_d06_d07_d08_d09_d10_cache_replay_and_baseline_lifecycle(
     )
     pr_tail = epull(repo_b, Config.from_repo(repo_b), strict=True)
     assert pr_tail.skipped_download is False
+    assert fetch_head.read_bytes() == fetched
     assert (dev_b / "doc.md").read_bytes() == b"v2\n"
     assert _read_recipient_baseline(repo_b) == b_base1
 

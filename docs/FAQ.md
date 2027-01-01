@@ -4,6 +4,10 @@ This FAQ focuses on **real-world pitfalls, cross-platform behavior, and non-obvi
 
 For step-by-step setup and the full command/config reference, see [docs/GUIDE.md](./GUIDE.md). For deployment recipes, see [docs/SCENARIOS.md](./SCENARIOS.md).
 
+## What should I avoid while Fossils is running?
+
+Avoid simultaneous writes to the same repository. See the [GUIDE's repository operation advice](./GUIDE.md#keep-repository-operations-sequential) for examples and recovery checks.
+
 ---
 
 ## 1. Cross-Platform & Line Endings (Linux / macOS / Windows)
@@ -168,7 +172,7 @@ Incremental `delta/*.age` packages decrypt on top of `base.age`, so every device
 ### Why did `epull` leave my `HEAD` on another branch (or report `records: deferred` / exit `4`)?
 
 - **Different active branch**: If you are checked out on a branch other than `[sync].work_branch`, `epull` updates `refs/fossils/remote/work` and refuses to yank your `HEAD` away. Switch to `[sync].work_branch` and merge, or inspect `refs/fossils/remote/work`. (On a fresh unborn repository—even if initialized as `master`—`epull` automatically checks out `[sync].work_branch`, unless the working tree has untracked/dirty files.)
-- **Dirty worktree (`epull --strict`, exit `4`)**: Commit or stash local changes first. `--strict` leaves your work branch, worktree, and `refs/fossils/records` untouched on verification or worktree failures.
+- **Dirty worktree (`epull --strict`, exit `4`)**: Commit or stash local changes first. If `--strict` detects a dirty worktree before checkout or fast-forward, it stops before updating your work branch, worktree, or `refs/fossils/records`.
 - **`records: deferred` (default `epull` without `--strict`)**: Remote work is still fetched into `refs/fossils/remote/work` (and applied automatically when your work branch is clean and checked out), while formal records verification failed (most commonly a missing device fingerprint in `[keys].trusted_fingerprints` or unreachable Bitcoin verification). Fix the cause and re-run `fossils epull --strict`.
 
 ### Why does Fossils reject Git LFS pointers and remotes with split fetch/push URLs?
