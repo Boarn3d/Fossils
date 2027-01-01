@@ -22,7 +22,15 @@ from fossils.git import ConfigError, Repo, TreeEntry
 from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF
-from fossils.search import _CSV_COLUMNS, format_search_report, search_repo, write_search_csv
+from fossils.search import (
+    _CSV_COLUMNS,
+    ProofInfo,
+    SearchEntry,
+    SearchReport,
+    format_search_report,
+    search_repo,
+    write_search_csv,
+)
 from fossils.signing import derive_public_key, public_key_fingerprint
 from fossils.stamp import stamp, update_pending
 
@@ -529,3 +537,65 @@ def test_search_ambiguous_path_and_tag_fails_closed(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["data"]["entries"][0]["digest_hex"] == m1
+
+
+def test_search_escapes_terminal_control_chars_in_proof_source(
+    tmp_git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`format_search_report` escapes C0, DEL, and C1 controls in `proof.source` while preserving normal paths and JSON."""
+    m_bytes = b"\xaa" * 32
+    m_hex = digest_hex(m_bytes)
+
+    # 1. Direct report formatting check (works on all platforms including Windows).
+    normal_source = "proofs/merkle-v1/归档/café normal path"
+    tricky_source = "dir/\x00\t\n\r\x1b[31mINERT\x1b[0m\x7f\x80\x9b2J\x9f"
+    report = SearchReport(
+        query=m_hex[:12],
+        batch=False,
+        entries=(
+            SearchEntry(
+                digest_hex=m_hex,
+                proofs=(
+                    ProofInfo(status="external", source=normal_source),
+                    ProofInfo(status="external", source=tricky_source),
+                ),
+            ),
+        ),
+    )
+    rendered = format_search_report(report)
+    assert f"({normal_source})" in rendered
+    assert (
+        "(dir/\\x00\\x09\\x0a\\x0d\\x1b[31mINERT\\x1b[0m\\x7f\\x80\\x9b2J\\x9f)" in rendered
+    )
+    proof_lines = [line for line in rendered.splitlines() if line.startswith("  - external")]
+    assert len(proof_lines) == 2
+    assert all(
+        not (ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F) for line in proof_lines for ch in line
+    )
+
+    # 2. End-to-end CLI check via `fossils search <digest> --proofs <dir>` when host FS allows control chars.
+    ext_root = tmp_path / "external"
+    esc_name = "\x1b[31mINERT_MARKER\x1b[0m\r\x9b2J"
+    esc_dir = ext_root / "proofs" / DIGEST_SCHEME / m_hex / esc_name
+    try:
+        esc_dir.mkdir(parents=True)
+    except OSError:
+        return
+    (esc_dir / DIGEST_FILENAME).write_bytes(format_merkle_v1(m_bytes))
+
+    monkeypatch.chdir(tmp_git_repo)
+    assert main(["search", m_hex[:12], "--proofs", str(ext_root)]) == 0
+    cli_out = capsys.readouterr().out
+    assert "\\x1b[31mINERT_MARKER\\x1b[0m\\x0d\\x9b2J" in cli_out
+    assert "\x1b" not in cli_out
+    assert "\r" not in cli_out
+    assert "\x9b" not in cli_out
+
+    # `--json` preserves the exact unescaped path value on `ProofInfo.source`.
+    assert main(["search", "--json", m_hex[:12], "--proofs", str(ext_root)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert esc_name in payload["data"]["entries"][0]["proofs"][0]["source"]
