@@ -135,7 +135,9 @@ branch = "proofs"
 ssh_key = "~/.ssh/id_deploy_publish"
 ```
 
-When `ssh_key` is set, Fossils scopes `GIT_SSH_COMMAND` with `-i <key> -o IdentitiesOnly=yes -o BatchMode=yes` for that remote only, preventing keys from other accounts in `ssh-agent` from colliding and failing closed if the key file is missing. (Make sure the host key is already in `~/.ssh/known_hosts`, e.g. by running `ssh -T git@github.com` once; if your transport key has a passphrase, load it into `ssh-agent` beforehand.)
+Use an existing file for `ssh_key`. Spaces, Unicode and a leading `~/` are supported. Fossils rejects `%` and `${` anywhere in the path, including [symlink targets](./dev/EDGE_CASES.md#ssh-rejects-a-path-or-uses-an-unexpected-port). SSH can still [offer other keys configured for the host](./dev/EDGE_CASES.md#ssh-offers-another-key).
+
+Make sure the host key is already in `~/.ssh/known_hosts`. If your transport key has a passphrase, load it into `ssh-agent` beforehand.
 
 If you already manage multiple SSH accounts with `~/.ssh/config` `Host` aliases (e.g. `git@github-b:account-b/my-vault-encrypted.git` or `github-b:account-b/my-vault-encrypted.git`), leave `ssh_key` unset and Fossils will use your standard SSH configuration unchanged.
 
@@ -255,7 +257,7 @@ export FOSSILS_BITCOIN_RPC_PASSWORD="your-rpc-password"
 
 **Remote Bitcoin Core over Tailscale / WireGuard / private LAN:**
 
-Plaintext `http://` RPC is permitted for loopback, RFC 1918 LAN IPs, Tailscale/CGNAT (`100.64.0.0/10`), IPv6 ULA (`fc00::/7`), and local/Tailscale hostnames (single-label names, `.local`, `.lan`, `.home.arpa`, `.ts.net`). Public hostnames require `https://`. Bitcoin Core RPC requests always bypass `HTTP_PROXY` / `HTTPS_PROXY` so credentials never leak to a system proxy.
+Use HTTPS for public hostnames. Use HTTP only over a trusted private connection. Fossils connects directly to Bitcoin Core even when a [system proxy is configured](./dev/EDGE_CASES.md#bitcoin-core-rpc-works-only-through-a-proxy).
 
 ```toml
 [ots]
@@ -266,7 +268,7 @@ bitcoin_rpc_user = "fossils"
 
 ### Mode C: External `ots` CLI (`backend = "cli"`)
 
-If you prefer the upstream `opentimestamps-client` binary (note: upstream `ots verify` stops after verifying the earliest valid Bitcoin block and does not check higher redundant branches or emit a machine-parsed header timestamp; Fossils still cross-checks `ots info` to reject unverified earlier heights):
+To use the external `opentimestamps-client` binary, set `backend = "cli"`. This mode omits the block time and has [different verification coverage for receipts with multiple attestations](./dev/EDGE_CASES.md#fossils-rejects-a-proof-after-ots-verify-succeeds).
 
 ```toml
 [ots]
@@ -387,6 +389,8 @@ fossils search ../my-public-proofs --csv alignment.csv
 fossils search 728ecd78 --csv -
 ```
 
+If a tag and a local path share a name, use `refs/tags/v1.0` for the tag or `./v1.0` for the path. See [ambiguous targets](./dev/EDGE_CASES.md#one-name-selects-two-targets) for more examples.
+
 ### Health checks
 
 ```sh
@@ -429,7 +433,7 @@ For the full per-command `--json` field reference and `search --csv` column cont
 ### Common situations
 
 - **`epush` refuses delta after changing `age` keys**: Run `fossils epush --full` to re-encrypt `base.age` for the updated recipient set.
-- **`epull --strict` fails with exit `4` on a dirty worktree**: Commit or stash local changes first. `--strict` leaves your work branch, worktree, and `refs/fossils/records` untouched on any verification failure or worktree conflict (and if an external Git lock blocks `refs/fossils/records` after verification passes, the error states the exact partial status so re-running `fossils epull --strict` completes safely).
+- If **`epull --strict` exits with code `4`** because the worktree is dirty, commit or stash local changes first. If the error says the work branch was updated, follow the [records lock recovery steps](./dev/EDGE_CASES.md#strict-pull-advanced-work-before-a-lock-conflict).
 - **`epull` without `--strict` reports `records: deferred`**: Remote work is still fetched into `refs/fossils/remote/work` (and applied automatically when your work branch is clean and checked out); inspect why records verification failed (for example, add a missing device fingerprint to `[keys].trusted_fingerprints` or retry when Bitcoin verification is reachable) and re-run `fossils epull --strict`.
 - **`Git LFS pointer detected`**: Fossils intentionally rejects Git LFS pointers so encrypted backups and snapshots stay self-contained. Commit the actual files as regular Git blobs instead.
 - **`verify` fails with a digest mismatch even though the files look identical (CRLF vs. LF)**: `merkle-v1` hashes exact raw bytes and intentionally never normalizes line endings. Always use `fossils export <version> <dir>` to package `work/` and `proof/` rather than copying your working directory, and see [docs/FAQ.md](./FAQ.md) for cross-platform line-ending, `core.longpaths`, and workflow pitfalls.

@@ -165,6 +165,7 @@ Fossils 存证生命周期的最后一步是为证明更新时间戳。此后的
 
 - [安全说明](./docs/SECURITY.md) — 威胁模型、验证所依赖的假设，以及哪些元数据可能泄露。
 - [协议规范](./docs/PROTOCOL.md) — 证明格式、存储布局，以及如何在没有 Fossils 的情况下手动恢复数据。
+- [罕见问题排查](./docs/dev/EDGE_CASES.md) — SSH 选错密钥、Git 名称冲突，以及备份恢复后验证失败的原因。
 - [同步行为对照表](./docs/dev/SYNC_MATRIX.md) — `epush` 和 `epull` 如何处理分支历史分歧、冲突和重试。
 - [边缘情况与压测表](./docs/dev/HARDENING_MATRIX.md) — 事务崩溃恢复、敌意宿主环境、对抗性负载与规模压力基准。
 

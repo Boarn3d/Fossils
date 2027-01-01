@@ -153,6 +153,7 @@ Encrypted backups are recoverable with `git`, `age`, and your decryption key alo
 
 - [Security](./docs/SECURITY.md) — Threat model, verification assumptions, and metadata exposure.
 - [Protocol](./docs/PROTOCOL.md) — Proof formats, storage layout, and manual recovery without Fossils.
+- [Edge cases](./docs/dev/EDGE_CASES.md) — Unexpected SSH identities, ambiguous Git names, and verification failures after a restore.
 - [Sync matrix](./docs/dev/SYNC_MATRIX.md) — How `epush` and `epull` handle divergence, conflicts, and retries.
 - [Hardening matrix](./docs/dev/HARDENING_MATRIX.md) — Crash recovery, hostile environments, adversarial payloads, and scale stress benchmarks.
 
