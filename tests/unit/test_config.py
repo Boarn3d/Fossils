@@ -20,13 +20,15 @@ def test_load_config_when_missing_has_no_branch_or_key_defaults(tmp_git_repo: Pa
         work_branch=None,
         signing_key=None,
         trusted_fingerprints=(),
-        remote=None,
-        remote_branch=None,
+        sync_remote=None,
+        sync_remote_branch=None,
+        sync_ssh_key=None,
         age_recipients=(),
         age_identities=(),
         chunk_size_mib=32,
         publish_remote=None,
         publish_branch=None,
+        publish_ssh_key=None,
         ots_bin="ots",
         age_bin="age",
     )
@@ -42,9 +44,11 @@ def test_load_config_full_toml_and_list_order(tmp_git_repo: Path) -> None:
         work_branch="release",
         remote="vault",
         remote_branch="encrypted",
+        ssh_key="/keys/sync_deploy",
         chunk_size_mib=64,
         publish_remote="public",
         publish_branch="attestations",
+        publish_ssh_key="/keys/publish_deploy",
         ots_bin="/opt/bin/ots",
         age_bin="/opt/bin/age",
     )
@@ -55,13 +59,15 @@ def test_load_config_full_toml_and_list_order(tmp_git_repo: Path) -> None:
     assert cfg.work_branch == "release"
     assert cfg.signing_key == "/keys/fossils_ed25519"
     assert cfg.trusted_fingerprints == ("SHA256:first", "SHA256:second")
-    assert cfg.remote == "vault"
-    assert cfg.remote_branch == "encrypted"
+    assert cfg.sync_remote == "vault"
+    assert cfg.sync_remote_branch == "encrypted"
+    assert cfg.sync_ssh_key == "/keys/sync_deploy"
     assert cfg.age_recipients == ("age1aaa", "age1bbb")
     assert cfg.age_identities == ("/keys/a.key", "/keys/b.key")
     assert cfg.chunk_size_mib == 64
     assert cfg.publish_remote == "public"
     assert cfg.publish_branch == "attestations"
+    assert cfg.publish_ssh_key == "/keys/publish_deploy"
     assert cfg.ots_bin == "/opt/bin/ots"
     assert cfg.age_bin == "/opt/bin/age"
 
@@ -226,7 +232,7 @@ def test_config_display_covers_schema_and_redacts_urls(
         Config(
             signing_key="/keys/fossils_ed25519",
             trusted_fingerprints=("SHA256:aaa", "SHA256:bbb"),
-            remote="https://sync-user:sync-secret@vault.example/repo.git",
+            sync_remote="https://sync-user:sync-secret@vault.example/repo.git",
             publish_remote="https://pub-user:pub-secret@public.example/proofs.git",
             ots_verify_mode="bitcoin_rpc",
             bitcoin_rpc_url="https://rpc-user:rpc-secret@node.example:8332",
@@ -386,7 +392,7 @@ def test_fossils_init_reuses_default_key_and_handles_overwrite_and_non_tty(
     assert "Reuse this signing key?" in out
     cfg = Config.from_repo(repo)
     assert cfg.signing_key == "~/.ssh/fossils_ed25519"
-    assert cfg.remote is None
+    assert cfg.sync_remote is None
     assert cfg.publish_remote is None
 
     # Re-running init on a valid existing config loads it for incremental editing:
@@ -520,8 +526,8 @@ def test_fossils_init_generates_keys_and_configures_sync_and_publish(
     assert cfg.signing_key == "~/.ssh/fossils_ed25519"
     assert cfg.age_identities == ("~/.config/fossils/age.key",)
     assert cfg.work_branch is not None
-    assert cfg.remote == "vault"
-    assert cfg.remote_branch == "main"
+    assert cfg.sync_remote == "vault"
+    assert cfg.sync_remote_branch == "main"
     assert cfg.publish_remote == "vault"
     assert cfg.publish_branch == "proofs"
 
@@ -552,8 +558,8 @@ def test_fossils_init_generates_keys_and_configures_sync_and_publish(
     assert "Current age key: ~/.config/fossils/age.key" in out
     assert "Keep this age key?" in out
     cfg2 = Config.from_repo(repo)
-    assert cfg2.remote == "vault"
-    assert cfg2.remote_branch == "main"
+    assert cfg2.sync_remote == "vault"
+    assert cfg2.sync_remote_branch == "main"
     assert cfg2.publish_remote == "origin"
     assert cfg2.publish_branch == "proofs"
 
@@ -561,7 +567,7 @@ def test_fossils_init_generates_keys_and_configures_sync_and_publish(
     _patch_tty_inputs(monkeypatch, ["", "n", "", "", ""])
     assert main(["init"]) == 0
     cfg3 = Config.from_repo(repo)
-    assert cfg3.remote is None
+    assert cfg3.sync_remote is None
     assert cfg3.age_identities == ()
     assert cfg3.publish_remote == "origin"
     assert cfg3.publish_branch == "proofs"
@@ -688,7 +694,7 @@ def test_fossils_init_subdir_age_path_publish_guards_and_key_gen_retry(
     assert "Skipped public proof publishing" in out
     cfg0 = Config.from_repo(Repo.open(tmp_git_repo))
     assert cfg0.signing_key == str(alt_signing)
-    assert cfg0.remote is None
+    assert cfg0.sync_remote is None
     assert cfg0.publish_remote is None
 
     # 2. Local bare repo init (declining typo first, then creating real bare repo),
@@ -740,3 +746,51 @@ def test_fossils_init_subdir_age_path_publish_guards_and_key_gen_retry(
     cfg = Config.from_repo(Repo.open(tmp_git_repo))
     assert cfg.publish_remote == str(tmp_git_repo)
     assert cfg.publish_branch == "proofs"
+
+
+def test_per_remote_ssh_key_context_and_git_ssh_command(
+    tmp_git_repo: Path,
+    bare_git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ssh_key_context` fails closed if missing, scopes `GIT_SSH_COMMAND`, and resets cleanly."""
+    import fossils.git as git_mod
+
+    repo = Repo.open(tmp_git_repo)
+    with pytest.raises(ConfigError, match="not found"):
+        with repo.ssh_key_context(str(tmp_path / "missing_key"), "[sync].ssh_key"):
+            pass
+
+    key_dir = tmp_path / "my ssh keys"
+    key_dir.mkdir()
+    key_file = key_dir / "deploy_sync"
+    key_file.write_text("dummy", encoding="utf-8")
+
+    seen_ssh_cmds: list[str | None] = []
+    real_git_env = git_mod._git_env
+
+    def _spy_git_env(env):
+        out = real_git_env(env)
+        seen_ssh_cmds.append(out.get("GIT_SSH_COMMAND"))
+        return out
+
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.setattr(git_mod, "_git_env", _spy_git_env)
+
+    with repo.ssh_key_context(str(key_file), "[sync].ssh_key"):
+        assert git_mod.ls_remote_head(str(bare_git_repo), "main") is None
+        # Nested None context restores default SSH instead of leaking outer key.
+        with repo.ssh_key_context(None, "[publish].ssh_key"):
+            assert git_mod.ls_remote_head(str(bare_git_repo), "main") is None
+    # Exiting context restores cleanly.
+    assert git_mod.ls_remote_head(str(bare_git_repo), "main") is None
+
+    assert len(seen_ssh_cmds) == 3
+    cmd = seen_ssh_cmds[0]
+    assert cmd is not None
+    assert f"'{key_file.resolve().as_posix()}'" in cmd
+    assert "-o IdentitiesOnly=yes" in cmd
+    assert "-o BatchMode=yes" in cmd
+    assert seen_ssh_cmds[1] is None
+    assert seen_ssh_cmds[2] is None

@@ -28,13 +28,15 @@ _SCHEMA: dict[str, tuple[tuple[str, str, str], ...]] = {
     ),
     "sync": (
         ("work_branch", "work_branch", "branch"),
-        ("remote", "remote", "str"),
-        ("remote_branch", "remote_branch", "branch"),
+        ("sync_remote", "remote", "str"),
+        ("sync_remote_branch", "remote_branch", "branch"),
+        ("sync_ssh_key", "ssh_key", "str"),
         ("chunk_size_mib", "chunk_size_mib", "pos_int"),
     ),
     "publish": (
         ("publish_remote", "remote", "str"),
         ("publish_branch", "branch", "branch"),
+        ("publish_ssh_key", "ssh_key", "str"),
     ),
     "ots": (
         ("ots_backend", "backend", "str"),
@@ -57,7 +59,7 @@ _SECTION_KEYS: dict[str, frozenset[str]] = {
 }
 
 _SENSITIVE_URL_ATTRS: frozenset[str] = frozenset(
-    {"remote", "publish_remote", "bitcoin_rpc_url", "ots_calendars", "ots_public_sources"}
+    {"sync_remote", "publish_remote", "bitcoin_rpc_url", "ots_calendars", "ots_public_sources"}
 )
 
 
@@ -119,13 +121,15 @@ class Config:
     work_branch: str | None = None
     signing_key: str | None = None
     trusted_fingerprints: tuple[str, ...] = ()
-    remote: str | None = None
-    remote_branch: str | None = None
+    sync_remote: str | None = None
+    sync_remote_branch: str | None = None
+    sync_ssh_key: str | None = None
     age_recipients: tuple[str, ...] = ()
     age_identities: tuple[str, ...] = ()
     chunk_size_mib: int = 32
     publish_remote: str | None = None
     publish_branch: str | None = None
+    publish_ssh_key: str | None = None
     ots_backend: str = "native"
     ots_verify_mode: str = "public_quorum"
     ots_quorum: int = DEFAULT_PUBLIC_QUORUM
@@ -218,14 +222,14 @@ class Config:
     def validate_publish_target(self, repo: WorkRepo, target_url: str, branch: str) -> None:
         """Reject a publish target colliding with configured sync remote or local work branch."""
         if (
-            self.remote is not None
-            and self.remote_branch is not None
-            and branch == self.remote_branch
+            self.sync_remote is not None
+            and self.sync_remote_branch is not None
+            and branch == self.sync_remote_branch
         ):
             target_key = normalize_url_key(target_url)
             enc_keys = {
-                normalize_url_key(repo.resolve_remote_url(self.remote, push=False)),
-                normalize_url_key(repo.resolve_remote_url(self.remote, push=True)),
+                normalize_url_key(repo.resolve_remote_url(self.sync_remote, push=False)),
+                normalize_url_key(repo.resolve_remote_url(self.sync_remote, push=True)),
             }
             if target_key in enc_keys:
                 raise ConfigError(
@@ -255,7 +259,7 @@ class Config:
         if (
             cfg.publish_remote is not None
             and cfg.publish_branch is not None
-            and cfg.publish_branch in (cfg.remote_branch, cfg.work_branch)
+            and cfg.publish_branch in (cfg.sync_remote_branch, cfg.work_branch)
         ):
             pub_url = repo.resolve_remote_url(cfg.publish_remote, push=True)
             cfg.validate_publish_target(repo, pub_url, cfg.publish_branch)
@@ -329,6 +333,8 @@ _BEFORE_SECTION: dict[str, str] = {
         "# Optional: default target for `fossils publish` (otherwise pass --remote and --branch).\n"
         '# remote = "<remote-name-or-url>"\n'
         '# branch = "proofs"\n'
+        "# Optional: dedicated SSH private key (or Deploy Key) for SSH push/fetch to this remote.\n"
+        '# ssh_key = "~/.ssh/id_deploy_publish"\n'
     ),
 }
 
@@ -352,7 +358,9 @@ _SYNC_OPTIONAL_HINT = (
     "# Optional: required only for `fossils epush` and `fossils epull`.\n"
     '# work_branch = "main"\n'
     '# remote = "<remote-name-or-url>"\n'
-    '# remote_branch = "main"'
+    '# remote_branch = "main"\n'
+    "# Optional: dedicated SSH private key (or Deploy Key) for SSH push/fetch to this remote.\n"
+    '# ssh_key = "~/.ssh/id_deploy_sync"'
 )
 
 _TRUSTED_FP_HINT = (

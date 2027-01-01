@@ -93,7 +93,7 @@ def test_config_json_actions_redaction_and_error(
     cfg_path.write_text(
         Config(
             signing_key="/keys/fossils_ed25519",
-            remote="https://sync-user:sync-secret@vault.example/repo.git",
+            sync_remote="https://sync-user:sync-secret@vault.example/repo.git",
             publish_remote="https://pub-user:pub-secret@public.example/proofs.git",
             ots_verify_mode="bitcoin_rpc",
             bitcoin_rpc_url="https://rpc-user:rpc-secret@node.example:8332",
@@ -620,7 +620,7 @@ def test_json_corruption_reporting_and_runtime_boundaries(
 
     # 3. Raw unredacted `Config` fails closed instead of bypassing `Config.redacted_dict()`.
     with pytest.raises(TypeError, match="unsupported JSON value type"):
-        render_json(command="config", data=Config(remote="https://u:secret@example.com/r.git"))
+        render_json(command="config", data=Config(sync_remote="https://u:secret@example.com/r.git"))
 
 
 def test_status_pending_without_digest_keeps_original_ids_and_commit_hints(

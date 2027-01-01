@@ -283,75 +283,76 @@ def publish_proofs(
 
     backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
 
-    remote_head = ls_remote_head(target_url, target_branch)
-    remote_fmt = detect_remote_object_format(target_url, remote_head)
+    with repo.ssh_key_context(config.publish_ssh_key, "[publish].ssh_key"):
+        remote_head = ls_remote_head(target_url, target_branch)
+        remote_fmt = detect_remote_object_format(target_url, remote_head)
 
-    with Repo.temporary(object_format=remote_fmt) as pub_repo:
-        remote_tip = (
-            _PublicTip.load(pub_repo, _fetch_public_head(pub_repo, target_url, target_branch))
-            if remote_head is not None
-            else None
-        )
-
-        remote_proofs = remote_tip.proofs if remote_tip is not None else {}
-        remote_tree_oids = remote_tip.tree_oids if remote_tip is not None else {}
-
-        if version is not None:
-            selected = _select_single_proof(
-                repo,
-                records_oid,
-                version,
-                trusted_fps=trusted_fps,
-                backend=backend,
-            )
-        else:
-            selected = _select_all_proofs(
-                repo,
-                records_oid,
-                trusted_fps=trusted_fps,
-                backend=backend,
-                remote_proofs=remote_proofs,
+        with Repo.temporary(object_format=remote_fmt) as pub_repo:
+            remote_tip = (
+                _PublicTip.load(pub_repo, _fetch_public_head(pub_repo, target_url, target_branch))
+                if remote_head is not None
+                else None
             )
 
-        merged_proofs = dict(remote_proofs)
-        newly_added: list[str] = []
-        for key, mat in sorted(selected.items()):
-            m_hex, pid = key
-            if key in merged_proofs:
-                if merged_proofs[key] != mat:
-                    raise VerificationError(
-                        f"immutable proof path conflict at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
-                    )
+            remote_proofs = remote_tip.proofs if remote_tip is not None else {}
+            remote_tree_oids = remote_tip.tree_oids if remote_tip is not None else {}
+
+            if version is not None:
+                selected = _select_single_proof(
+                    repo,
+                    records_oid,
+                    version,
+                    trusted_fps=trusted_fps,
+                    backend=backend,
+                )
             else:
-                merged_proofs[key] = mat
-                newly_added.append(f"proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/")
+                selected = _select_all_proofs(
+                    repo,
+                    records_oid,
+                    trusted_fps=trusted_fps,
+                    backend=backend,
+                    remote_proofs=remote_proofs,
+                )
 
-        new_root_tree = _build_public_root_tree(pub_repo, merged_proofs, remote_tree_oids)
-        if remote_tip is not None and new_root_tree == remote_tip.root_tree:
+            merged_proofs = dict(remote_proofs)
+            newly_added: list[str] = []
+            for key, mat in sorted(selected.items()):
+                m_hex, pid = key
+                if key in merged_proofs:
+                    if merged_proofs[key] != mat:
+                        raise VerificationError(
+                            f"immutable proof path conflict at proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/"
+                        )
+                else:
+                    merged_proofs[key] = mat
+                    newly_added.append(f"proofs/{DIGEST_SCHEME}/{m_hex}/{pid}/")
+
+            new_root_tree = _build_public_root_tree(pub_repo, merged_proofs, remote_tree_oids)
+            if remote_tip is not None and new_root_tree == remote_tip.root_tree:
+                return PublishResult(
+                    remote_url=redact_url(target_url),
+                    branch=target_branch,
+                    commit_oid=remote_tip.commit_oid,
+                    published_paths=(),
+                    nothing_to_publish=True,
+                )
+
+            parent_oid = remote_tip.commit_oid if remote_tip is not None else None
+            parents = [parent_oid] if parent_oid is not None else []
+            new_commit = pub_repo.commit_tree(new_root_tree, parents, commit_message)
+            pub_repo.push_ref(
+                target_url,
+                f"{new_commit}:refs/heads/{target_branch}",
+                lease=(f"refs/heads/{target_branch}", parent_oid),
+                context="public branch",
+            )
             return PublishResult(
                 remote_url=redact_url(target_url),
                 branch=target_branch,
-                commit_oid=remote_tip.commit_oid,
-                published_paths=(),
-                nothing_to_publish=True,
+                commit_oid=new_commit,
+                published_paths=tuple(newly_added),
+                nothing_to_publish=False,
             )
-
-        parent_oid = remote_tip.commit_oid if remote_tip is not None else None
-        parents = [parent_oid] if parent_oid is not None else []
-        new_commit = pub_repo.commit_tree(new_root_tree, parents, commit_message)
-        pub_repo.push_ref(
-            target_url,
-            f"{new_commit}:refs/heads/{target_branch}",
-            lease=(f"refs/heads/{target_branch}", parent_oid),
-            context="public branch",
-        )
-        return PublishResult(
-            remote_url=redact_url(target_url),
-            branch=target_branch,
-            commit_oid=new_commit,
-            published_paths=tuple(newly_added),
-            nothing_to_publish=False,
-        )
 
 
 def audit_public_branch(
@@ -368,49 +369,50 @@ def audit_public_branch(
         repo, config, remote=remote, branch=branch, push=False
     )
 
-    remote_head = ls_remote_head(target_url, target_branch)
-    if remote_head is None:
-        raise VerificationError(
-            f"public branch {target_branch!r} not found at {redact_url(target_url)}"
-        )
-    remote_fmt = detect_remote_object_format(target_url, remote_head)
-    backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
+    with repo.ssh_key_context(config.publish_ssh_key, "[publish].ssh_key"):
+        remote_head = ls_remote_head(target_url, target_branch)
+        if remote_head is None:
+            raise VerificationError(
+                f"public branch {target_branch!r} not found at {redact_url(target_url)}"
+            )
+        remote_fmt = detect_remote_object_format(target_url, remote_head)
+        backend: OtsBackend = ots_backend if ots_backend is not None else build_ots_backend(config)
 
-    with Repo.temporary(object_format=remote_fmt) as pub_repo:
-        fetched_head = _fetch_public_head(pub_repo, target_url, target_branch)
-        pub_repo.fsck_full()
-        tip = _PublicTip.load(pub_repo, fetched_head)
-        if tip.gitattributes_oid is not None:
-            actual_attrs = pub_repo.read_blobs_batch(
-                [tip.gitattributes_oid],
-                max_sizes={tip.gitattributes_oid: 1024},
-            )[tip.gitattributes_oid]
-            if actual_attrs != _PUBLISH_GITATTRIBUTES:
-                raise VerificationError(
-                    "unexpected .gitattributes content in public branch root "
-                    f"(expected {_PUBLISH_GITATTRIBUTES!r})"
-                )
-        if tip.proofs:
-            trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
-            items = sorted(tip.proofs.items())
-            total = len(items)
-            try:
-                for idx, ((m_hex, pid), materials) in enumerate(items, 1):
-                    report_progress(f"verifying proofs {idx}/{total}...")
-                    verify_proof_materials(
-                        materials,
-                        trusted_fps=trusted_fps,
-                        ots_backend=backend,
-                        strict_ots=strict_ots,
-                        expected_m=m_hex,
-                        expected_pid=pid,
+        with Repo.temporary(object_format=remote_fmt) as pub_repo:
+            fetched_head = _fetch_public_head(pub_repo, target_url, target_branch)
+            pub_repo.fsck_full()
+            tip = _PublicTip.load(pub_repo, fetched_head)
+            if tip.gitattributes_oid is not None:
+                actual_attrs = pub_repo.read_blobs_batch(
+                    [tip.gitattributes_oid],
+                    max_sizes={tip.gitattributes_oid: 1024},
+                )[tip.gitattributes_oid]
+                if actual_attrs != _PUBLISH_GITATTRIBUTES:
+                    raise VerificationError(
+                        "unexpected .gitattributes content in public branch root "
+                        f"(expected {_PUBLISH_GITATTRIBUTES!r})"
                     )
-            finally:
-                report_progress("")
-        return PublicAuditResult(
-            remote_url=redact_url(target_url),
-            branch=target_branch,
-            commit_oid=tip.commit_oid,
-            snapshot_count=len({h for h, _ in tip.proofs}),
-            proof_count=len(tip.proofs),
-        )
+            if tip.proofs:
+                trusted_fps = trusted_fingerprint_set(repo, config, require_non_empty=True)
+                items = sorted(tip.proofs.items())
+                total = len(items)
+                try:
+                    for idx, ((m_hex, pid), materials) in enumerate(items, 1):
+                        report_progress(f"verifying proofs {idx}/{total}...")
+                        verify_proof_materials(
+                            materials,
+                            trusted_fps=trusted_fps,
+                            ots_backend=backend,
+                            strict_ots=strict_ots,
+                            expected_m=m_hex,
+                            expected_pid=pid,
+                        )
+                finally:
+                    report_progress("")
+            return PublicAuditResult(
+                remote_url=redact_url(target_url),
+                branch=target_branch,
+                commit_oid=tip.commit_oid,
+                snapshot_count=len({h for h, _ in tip.proofs}),
+                proof_count=len(tip.proofs),
+            )

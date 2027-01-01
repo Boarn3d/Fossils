@@ -30,12 +30,16 @@ signing_key = ""
 # work_branch = "main"
 # remote = "<remote-name-or-url>"
 # remote_branch = "main"
+# Optional: dedicated SSH private key (or Deploy Key) for SSH push/fetch to this remote.
+# ssh_key = "~/.ssh/id_deploy_sync"
 chunk_size_mib = 32
 
 [publish]
 # Optional: default target for `fossils publish` (otherwise pass --remote and --branch).
 # remote = "<remote-name-or-url>"
 # branch = "proofs"
+# Optional: dedicated SSH private key (or Deploy Key) for SSH push/fetch to this remote.
+# ssh_key = "~/.ssh/id_deploy_publish"
 
 [ots]
 # Built-in pure-Python OTS v1 backend (default: 3-of-4 independent public Bitcoin APIs).

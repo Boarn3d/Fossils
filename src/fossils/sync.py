@@ -289,7 +289,10 @@ class _SyncSession:
         identity_paths: Sequence[str] = (),
     ) -> Iterator[_SyncSession]:
         """Acquire `sync.lock`, load tracking state, manage cache lifetime, and clean up temp refs."""
-        with repo.lock("sync.lock"):
+        with (
+            repo.lock("sync.lock"),
+            repo.ssh_key_context(config.sync_ssh_key, "[sync].ssh_key"),
+        ):
             session = cls(
                 repo,
                 config,
@@ -668,7 +671,7 @@ def _resolve_sync_branches(
     """Validate and return `(work_branch, target_remote, remote_branch)` from `[sync]` config."""
     if not config.work_branch:
         raise ConfigError("[sync].work_branch is not configured (edit .git/fossils/config.toml)")
-    target_remote = remote_override if remote_override is not None else config.remote
+    target_remote = remote_override if remote_override is not None else config.sync_remote
     if not target_remote:
         msg = (
             "no remote specified and [sync].remote is not configured"
@@ -676,9 +679,9 @@ def _resolve_sync_branches(
             else "[sync].remote is not configured (edit .git/fossils/config.toml)"
         )
         raise ConfigError(msg)
-    if not config.remote_branch:
+    if not config.sync_remote_branch:
         raise ConfigError("[sync].remote_branch is not configured (edit .git/fossils/config.toml)")
-    return config.work_branch, target_remote, config.remote_branch
+    return config.work_branch, target_remote, config.sync_remote_branch
 
 
 def _push_outer_commit(
@@ -1441,67 +1444,67 @@ def open_replayed_remote(
         config, remote_override=remote
     )
     identity_paths = _resolve_identity_paths(repo, config.age_identities)
-
     remote_url = repo.resolve_sync_remote_url(target_remote)
-    outer_head = ls_remote_head(remote_url, remote_branch)
-    if outer_head is None:
-        raise VerificationError(
-            f"encrypted remote branch {remote_branch!r} not found at "
-            f"{redact_url(target_remote)}"
-        )
-
-    outer_fmt = _oid_object_format(outer_head)
     work_ref = f"refs/heads/{work_branch}"
 
-    with (
-        Repo.temporary(object_format=outer_fmt) as outer_repo,
-        temp_dir(prefix="fossils-fsck-remote-") as tmp_root,
-    ):
-        _fetch_checked_outer_head(
-            outer_repo,
-            remote_url,
-            remote_branch,
-            outer_head,
-            moved_message="remote encrypted branch moved during fsck fetch; retry",
-        )
-        outer_commit = _OuterCommit.load(outer_repo, outer_head)
+    with repo.ssh_key_context(config.sync_ssh_key, "[sync].ssh_key"):
+        outer_head = ls_remote_head(remote_url, remote_branch)
+        if outer_head is None:
+            raise VerificationError(
+                f"encrypted remote branch {remote_branch!r} not found at "
+                f"{redact_url(target_remote)}"
+            )
+        outer_fmt = _oid_object_format(outer_head)
 
-        base_bundle = tmp_root / "pkg-0.bundle"
-        decrypt_git_blobs_to_file(
-            outer_repo,
-            outer_commit.base.blob_oids,
-            base_bundle,
-            identities=identity_paths,
-            age_bin=config.age_bin,
-        )
-        inner_fmt = _detect_bundle_object_format(base_bundle)
-
-        with Repo.temporary(object_format=inner_fmt) as restored_repo:
-            work_oid, records_oid, _sealed_digest = _replay_encrypted_bundles(
+        with (
+            Repo.temporary(object_format=outer_fmt) as outer_repo,
+            temp_dir(prefix="fossils-fsck-remote-") as tmp_root,
+        ):
+            _fetch_checked_outer_head(
                 outer_repo,
-                restored_repo,
-                [outer_commit.base, *outer_commit.deltas],
-                tmp_root=tmp_root,
-                work_ref=work_ref,
-                stage_prefix="refs/fossils/drill",
-                identity_paths=identity_paths,
+                remote_url,
+                remote_branch,
+                outer_head,
+                moved_message="remote encrypted branch moved during fsck fetch; retry",
+            )
+            outer_commit = _OuterCommit.load(outer_repo, outer_head)
+
+            base_bundle = tmp_root / "pkg-0.bundle"
+            decrypt_git_blobs_to_file(
+                outer_repo,
+                outer_commit.base.blob_oids,
+                base_bundle,
+                identities=identity_paths,
                 age_bin=config.age_bin,
-                predecrypted_base=base_bundle,
             )
+            inner_fmt = _detect_bundle_object_format(base_bundle)
 
-            restored_repo.fsck_full()
-            reject_git_lfs_pointers(restored_repo, [work_oid])
+            with Repo.temporary(object_format=inner_fmt) as restored_repo:
+                work_oid, records_oid, _sealed_digest = _replay_encrypted_bundles(
+                    outer_repo,
+                    restored_repo,
+                    [outer_commit.base, *outer_commit.deltas],
+                    tmp_root=tmp_root,
+                    work_ref=work_ref,
+                    stage_prefix="refs/fossils/drill",
+                    identity_paths=identity_paths,
+                    age_bin=config.age_bin,
+                    predecrypted_base=base_bundle,
+                )
 
-            yield (
-                restored_repo,
-                RemoteReplaySummary(
-                    remote_url=redact_url(remote_url),
-                    remote_branch=remote_branch,
-                    outer_commit=outer_commit.commit_oid,
-                    delta_count=len(outer_commit.deltas),
-                    inner_object_format=inner_fmt,
-                    work_oid=work_oid,
-                    records_oid=records_oid,
-                    work_commit_date=restored_repo.commit_committer_iso(work_oid),
-                ),
-            )
+                restored_repo.fsck_full()
+                reject_git_lfs_pointers(restored_repo, [work_oid])
+
+                yield (
+                    restored_repo,
+                    RemoteReplaySummary(
+                        remote_url=redact_url(remote_url),
+                        remote_branch=remote_branch,
+                        outer_commit=outer_commit.commit_oid,
+                        delta_count=len(outer_commit.deltas),
+                        inner_object_format=inner_fmt,
+                        work_oid=work_oid,
+                        records_oid=records_oid,
+                        work_commit_date=restored_repo.commit_committer_iso(work_oid),
+                    ),
+                )

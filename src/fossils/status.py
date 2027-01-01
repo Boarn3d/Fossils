@@ -275,7 +275,12 @@ def format_status(report: StatusReport) -> str:
     cfg = report.config
     age_needed = bool(
         cfg is not None
-        and (cfg.remote or cfg.remote_branch or cfg.age_identities or cfg.age_recipients)
+        and (
+            cfg.sync_remote
+            or cfg.sync_remote_branch
+            or cfg.age_identities
+            or cfg.age_recipients
+        )
     )
     lines = [f"Fossils {__version__}", "", "Tools:"]
     for tool in report.tools:
@@ -341,19 +346,19 @@ def format_status(report: StatusReport) -> str:
         lines.append(_format_pending_request(item))
     lines.extend(["", "Channels:"])
 
-    has_sync_config = bool(cfg.remote or cfg.remote_branch)
+    has_sync_config = bool(cfg.sync_remote or cfg.sync_remote_branch)
     has_sync_refs = (
         report.work_sync is not None and report.work_sync.state != "not_synced"
     ) or (report.records_sync is not None and report.records_sync.state != "not_synced")
     if not has_sync_config and not has_sync_refs:
         lines.append("  encrypted sync (epush/epull): not configured")
     else:
-        if cfg.remote and cfg.remote_branch:
-            sync_target = f"{redact_url(cfg.remote)} -> branch `{cfg.remote_branch}`"
-        elif cfg.remote:
-            sync_target = f"{redact_url(cfg.remote)} (remote_branch not set)"
-        elif cfg.remote_branch:
-            sync_target = f"(remote not set) -> branch `{cfg.remote_branch}`"
+        if cfg.sync_remote and cfg.sync_remote_branch:
+            sync_target = f"{redact_url(cfg.sync_remote)} -> branch `{cfg.sync_remote_branch}`"
+        elif cfg.sync_remote:
+            sync_target = f"{redact_url(cfg.sync_remote)} (remote_branch not set)"
+        elif cfg.sync_remote_branch:
+            sync_target = f"(remote not set) -> branch `{cfg.sync_remote_branch}`"
         else:
             sync_target = "(tracked locally; [sync].remote not configured)"
         lines.append(f"  encrypted sync (epush/epull): {sync_target}")

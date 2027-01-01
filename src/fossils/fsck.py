@@ -190,7 +190,7 @@ def run_fsck(
         do_publish = check_publish
     else:
         do_local = True
-        do_remote = bool(config.remote or config.remote_branch)
+        do_remote = bool(config.sync_remote or config.sync_remote_branch)
         do_publish = bool(config.publish_remote or config.publish_branch)
         if not do_remote:
             skipped.append("remote")

@@ -814,7 +814,7 @@ def test_epull_rejects_non_ascii_unicode_delta_filename(
         ]
     )
     commit_oid = outer.commit_tree(root_tree, [], "outer with non-ascii delta name")
-    outer.update_refs_atomic([(f"refs/heads/{cfg.remote_branch}", commit_oid, None)])
+    outer.update_refs_atomic([(f"refs/heads/{cfg.sync_remote_branch}", commit_oid, None)])
 
     with pytest.raises(VerificationError, match="unexpected file in outer delta/") as exc_info:
         epull(repo, cfg, remote=str(bare_git_repo))

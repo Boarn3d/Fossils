@@ -46,7 +46,7 @@ def test_timestamp_and_standalone_export_without_age_or_remote(
 
     repo = Repo.open(repo_dir)
     cfg = Config.from_repo(repo)
-    assert cfg.remote is None
+    assert cfg.sync_remote is None
     assert cfg.age_recipients == ()
     assert cfg.age_identities == ()
 

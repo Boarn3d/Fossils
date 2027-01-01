@@ -264,8 +264,8 @@ def run_init() -> int:
 
         remotes = repo.list_remotes()
         had_sync = bool(
-            existing_cfg.remote
-            or existing_cfg.remote_branch
+            existing_cfg.sync_remote
+            or existing_cfg.sync_remote_branch
             or existing_cfg.work_branch
             or existing_cfg.age_identities
         )
@@ -284,7 +284,7 @@ def run_init() -> int:
                 repo,
                 label="Sync target (remote name, URL, or local bare repo path)",
                 remotes=remotes,
-                default=existing_cfg.remote,
+                default=existing_cfg.sync_remote,
                 resolve_url=repo.resolve_sync_remote_url,
                 error_prefix="Invalid sync target",
             )
@@ -332,7 +332,7 @@ def run_init() -> int:
                     except ConfigError as exc:
                         print(f"Invalid branch name: {exc}")
 
-                default_remote_branch = existing_cfg.remote_branch or "main"
+                default_remote_branch = existing_cfg.sync_remote_branch or "main"
                 while True:
                     candidate = _prompt_value(
                         "Encrypted remote branch",
@@ -376,8 +376,8 @@ def run_init() -> int:
                 default_pub_branch = existing_cfg.publish_branch or "proofs"
                 sync_cfg = Config(
                     work_branch=work_branch,
-                    remote=sync_remote,
-                    remote_branch=sync_remote_branch,
+                    sync_remote=sync_remote,
+                    sync_remote_branch=sync_remote_branch,
                 )
                 while True:
                     candidate = _prompt_value("Public proofs branch", default=default_pub_branch)
@@ -408,10 +408,12 @@ def run_init() -> int:
         signing_key=signing_key,
         age_identities=age_identities,
         work_branch=work_branch,
-        remote=sync_remote,
-        remote_branch=sync_remote_branch,
+        sync_remote=sync_remote,
+        sync_remote_branch=sync_remote_branch,
+        sync_ssh_key=existing_cfg.sync_ssh_key if sync_remote is not None else None,
         publish_remote=publish_remote,
         publish_branch=publish_branch,
+        publish_ssh_key=existing_cfg.publish_ssh_key if publish_remote is not None else None,
     )
     rendered = annotate_config(cfg.to_toml())
     Config.from_toml(repo, rendered, source=str(cfg_path))

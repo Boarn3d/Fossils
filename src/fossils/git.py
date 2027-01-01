@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import errno
 import hashlib
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -115,6 +117,9 @@ _ISOLATED_GIT_CONFIG_ARGS = (
     f"core.hooksPath={os.devnull}",
 )
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ssh": 22, "git": 9418}
+_SSH_KEY: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "fossils_ssh_key", default=None
+)
 
 
 class FossilsError(Exception):
@@ -219,6 +224,11 @@ def _git_env(env: dict[str, str] | None) -> dict[str, str]:
     child_env["LANGUAGE"] = "C"
     child_env["GIT_TERMINAL_PROMPT"] = "0"
     child_env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    ssh_key = _SSH_KEY.get()
+    if ssh_key is not None:
+        child_env["GIT_SSH_COMMAND"] = (
+            f"ssh -i {shlex.quote(ssh_key.as_posix())} -o IdentitiesOnly=yes -o BatchMode=yes"
+        )
     return child_env
 
 
@@ -524,6 +534,22 @@ class Repo:
         """Expand `~` and resolve a relative path against the repository root."""
         candidate = Path(raw).expanduser()
         return candidate if candidate.is_absolute() else (self.toplevel / candidate)
+
+    @contextlib.contextmanager
+    def ssh_key_context(self, raw: str | None, label: str) -> Iterator[None]:
+        """Scope `GIT_SSH_COMMAND` to `raw` (or default SSH if None) for nested Git ops."""
+        resolved: Path | None = None
+        if raw is not None:
+            if any(ch in raw for ch in ("\x00", "\n", "\r")):
+                raise ConfigError(f"{label} contains invalid characters")
+            resolved = self.resolve_path(raw).resolve()
+            if not resolved.is_file():
+                raise ConfigError(f"{label} not found: {resolved}")
+        token = _SSH_KEY.set(resolved)
+        try:
+            yield
+        finally:
+            _SSH_KEY.reset(token)
 
     def is_self_url(self, url: str) -> bool:
         """Return True if `url` resolves to this repository's worktree or common Git dir."""
