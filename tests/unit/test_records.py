@@ -190,7 +190,7 @@ def test_parse_version_selector_devious_tags(tmp_git_repo: Path) -> None:
     git(tmp_git_repo, "update-ref", "refs/tags/-v1", c1)
     git(tmp_git_repo, "tag", "release/初稿-v1", c1)
     git(tmp_git_repo, "tag", "main", c2)
-    git(tmp_git_repo, "tag", "HEAD", c2)
+    git(tmp_git_repo, "update-ref", "refs/tags/HEAD", c2)
     for tag_name, expected in (
         ("v-ann", m1),
         ("v-ann-nested", m1),
@@ -271,7 +271,7 @@ def test_stamp_rejects_ambiguous_tag_collisions_fail_closed(
     git(tmp_git_repo, "tag", c1, c2)
     git(tmp_git_repo, "tag", c2[:8], c2)
     git(tmp_git_repo, "update-ref", "refs/tags/--update", c1)
-    git(tmp_git_repo, "tag", "HEAD", c1)
+    git(tmp_git_repo, "update-ref", "refs/tags/HEAD", c1)
 
     repo = Repo.open(tmp_git_repo)
     cfg = Config.from_repo(repo)
