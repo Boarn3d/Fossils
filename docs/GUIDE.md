@@ -126,7 +126,43 @@ ssh_key = "~/.ssh/id_deploy_publish"
 
 When `ssh_key` is set, Fossils scopes `GIT_SSH_COMMAND` with `-i <key> -o IdentitiesOnly=yes -o BatchMode=yes` for that remote only, preventing keys from other accounts in `ssh-agent` from colliding and failing closed if the key file is missing. (Make sure the host key is already in `~/.ssh/known_hosts`, e.g. by running `ssh -T git@github.com` once; if your transport key has a passphrase, load it into `ssh-agent` beforehand.)
 
-If you already manage multiple SSH accounts with `~/.ssh/config` `Host` aliases (e.g. `git@github-b:account-b/my-vault-encrypted.git`), leave `ssh_key` unset and Fossils will use your standard SSH configuration unchanged.
+If you already manage multiple SSH accounts with `~/.ssh/config` `Host` aliases (e.g. `git@github-b:account-b/my-vault-encrypted.git` or `github-b:account-b/my-vault-encrypted.git`), leave `ssh_key` unset and Fossils will use your standard SSH configuration unchanged.
+
+#### Option C: Local, NAS, and self-hosted bare Git repositories
+
+You do not need GitHub or any hosted Git service—both `[sync]` and `[publish]` work against plain bare Git repositories on a local disk, external drive, NAS, or LAN Linux server.
+
+First, create an empty bare repository on the target machine or disk:
+
+```bash
+git init --bare /srv/git/my-vault-encrypted.git
+```
+
+Then configure `.git/fossils/config.toml` according to how you reach it:
+
+* **LAN server / NAS over SSH** (use `ssh://host:port/...` when the server runs SSH on a non-standard port such as `2222`):
+
+  ```toml
+  [sync]
+  work_branch = "main"
+  remote = "user@192.168.1.50:/srv/git/my-vault-encrypted.git"
+  # Custom SSH port example:
+  # remote = "ssh://user@192.168.1.50:2222/srv/git/my-vault-encrypted.git"
+  remote_branch = "main"
+  # Optional: omit to use ~/.ssh/config or ssh-agent
+  ssh_key = "~/.ssh/id_nas"
+  ```
+
+* **Local disk, USB drive, or mounted SMB/NFS share** (no remote account or SSH key required):
+
+  ```toml
+  [sync]
+  work_branch = "main"
+  remote = "/mnt/backup/my-vault-encrypted.git"   # or D:\backup\my-vault-encrypted.git on Windows
+  remote_branch = "main"
+  ```
+
+  On shared network mounts or cross-user directories, Git 2.35.2+ may reject access with `dubious ownership`; register the path once with `git config --global --add safe.directory /mnt/backup/my-vault-encrypted.git`.
 
 ### `[ots]`
 
