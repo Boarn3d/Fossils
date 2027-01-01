@@ -180,6 +180,13 @@ Incremental `delta/*.age` packages decrypt on top of `base.age`, so every device
 
 Yes—configure a separate Git remote alias for each channel (see [docs/SCENARIOS.md](./SCENARIOS.md)). `fossils publish` also checks normalized URLs and refuses to publish onto your configured encrypted sync branch.
 
+### How do I push to private remotes or use multiple Git accounts for `sync` and `publish`?
+
+- **HTTPS**: use your system Git credential helper (e.g. Git Credential Manager / macOS Keychain). If `origin`, `[sync]`, and `[publish]` belong to different accounts on the same host, put **only the username** in the URL (e.g. `https://account-b@github.com/account-b/vault.git`)—never write passwords or tokens into `.git/fossils/config.toml`.
+- **SSH**: set `[sync].ssh_key` and/or `[publish].ssh_key` to a dedicated SSH transport key (or repository-scoped Deploy Key); Fossils passes `-o IdentitiesOnly=yes -o BatchMode=yes` so keys never collide across accounts. Standard `~/.ssh/config` `Host` aliases also work if `ssh_key` is unset. Keep transport `ssh_key` separate from `[keys].signing_key` (proof signing only).
+
+See [docs/GUIDE.md](./GUIDE.md#remote-authentication--multiple-git-accounts) for full HTTPS and SSH configuration examples.
+
 ---
 
 ## 5. Trust & Legal Boundaries

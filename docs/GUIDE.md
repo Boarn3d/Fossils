@@ -69,6 +69,7 @@ fossils config        # prints effective settings (including defaults)
 | `work_branch` | branch name | unset | Local Git branch synced by `epush` / `epull` (e.g. `"main"`). |
 | `remote` | remote name or URL | unset | Git remote hosting the encrypted outer repository (`base.age` + `delta/*.age`). |
 | `remote_branch` | branch name | unset | Branch name on the encrypted outer remote (e.g. `"main"`). |
+| `ssh_key` | string (path) | unset | Optional dedicated SSH private key (or repository Deploy Key) used for SSH transport (`epush` / `epull` / `fsck --remote`). When set, Fossils scopes `GIT_SSH_COMMAND` with `-o IdentitiesOnly=yes -o BatchMode=yes` and fails closed if the file is missing. |
 | `chunk_size_mib` | positive integer | `32` | Split encrypted bundle files larger than this threshold into `NNNNNN.part` chunks (e.g., `000001.part`), keeping files well below Git host size limits such as GitHub's 100 MiB cap. |
 
 ### `[publish]`
@@ -77,6 +78,55 @@ fossils config        # prints effective settings (including defaults)
 | --- | --- | --- | --- |
 | `remote` | remote name or URL | unset | Default Git remote for `fossils publish` (can also be passed via `--remote`). |
 | `branch` | branch name | unset | Default public proofs branch for `fossils publish` (can also be passed via `--branch`). |
+| `ssh_key` | string (path) | unset | Optional dedicated SSH private key (or repository Deploy Key) used for SSH transport (`publish` / `fsck --publish`). Same fail-closed and `IdentitiesOnly=yes` behavior as `[sync].ssh_key`. |
+
+### Remote Authentication & Multiple Git Accounts
+
+Fossils runs remote Git commands non-interactively (`GIT_TERMINAL_PROMPT=0`), and a single local repository can push to three completely independent accounts (`origin` for your working repo, `[sync]` for encrypted backup, and `[publish]` for public proofs):
+
+#### Option A: HTTPS remotes (private or public)
+
+HTTPS remotes rely on your system Git credential helper (such as Git Credential Manager on Windows or `osxkeychain` on macOS). When multiple remotes share the same host (for example, `github.com`), include **only the username** in the URL so the credential helper stores separate logins per `username@host`. **Never embed a password or access token in `.git/fossils/config.toml`:**
+
+```toml
+[sync]
+work_branch = "main"
+remote = "https://account-b@github.com/account-b/my-vault-encrypted.git"
+remote_branch = "main"
+
+[publish]
+remote = "https://account-c@github.com/account-c/my-proofs.git"
+branch = "proofs"
+```
+
+#### Option B: SSH remotes (per-remote `ssh_key` or Deploy Keys)
+
+Keep standard `git@github.com:...` URLs and assign a dedicated SSH transport key to `[sync]` and/or `[publish]`. Using a repository-scoped **Deploy Key** (with write access enabled) per target repository is recommended for least-privilege isolation, and keeps Git transport authentication completely separate from `[keys].signing_key` (which signs proofs only):
+
+```bash
+# Example: create dedicated SSH transport keys (or Deploy Keys) for sync and publish
+ssh-keygen -t ed25519 -f ~/.ssh/id_deploy_sync -C "fossils-sync-deploy"
+ssh-keygen -t ed25519 -f ~/.ssh/id_deploy_publish -C "fossils-publish-deploy"
+```
+
+Then add each `.pub` key to the corresponding repository (or account) and reference the private keys in `.git/fossils/config.toml`:
+
+```toml
+[sync]
+work_branch = "main"
+remote = "git@github.com:account-b/my-vault-encrypted.git"
+remote_branch = "main"
+ssh_key = "~/.ssh/id_deploy_sync"
+
+[publish]
+remote = "git@github.com:account-c/my-proofs.git"
+branch = "proofs"
+ssh_key = "~/.ssh/id_deploy_publish"
+```
+
+When `ssh_key` is set, Fossils scopes `GIT_SSH_COMMAND` with `-i <key> -o IdentitiesOnly=yes -o BatchMode=yes` for that remote only, preventing keys from other accounts in `ssh-agent` from colliding and failing closed if the key file is missing. (Make sure the host key is already in `~/.ssh/known_hosts`, e.g. by running `ssh -T git@github.com` once; if your transport key has a passphrase, load it into `ssh-agent` beforehand.)
+
+If you already manage multiple SSH accounts with `~/.ssh/config` `Host` aliases (e.g. `git@github-b:account-b/my-vault-encrypted.git`), leave `ssh_key` unset and Fossils will use your standard SSH configuration unchanged.
 
 ### `[ots]`
 
