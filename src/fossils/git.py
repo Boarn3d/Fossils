@@ -226,6 +226,7 @@ def _git_env(env: dict[str, str] | None) -> dict[str, str]:
     child_env["GIT_NO_REPLACE_OBJECTS"] = "1"
     ssh_key = _SSH_KEY.get()
     if ssh_key is not None:
+        child_env["GIT_SSH_VARIANT"] = "ssh"
         child_env["GIT_SSH_COMMAND"] = (
             f"ssh -i {shlex.quote(ssh_key.as_posix())} -o IdentitiesOnly=yes -o BatchMode=yes"
         )
@@ -540,9 +541,13 @@ class Repo:
         """Scope `GIT_SSH_COMMAND` to `raw` (or default SSH if None) for nested Git ops."""
         resolved: Path | None = None
         if raw is not None:
-            if any(ch in raw for ch in ("\x00", "\n", "\r")):
-                raise ConfigError(f"{label} contains invalid characters")
+            # OpenSSH expands tokens in identity paths even after shell quoting.
+            forbidden = ("\x00", "\n", "\r", "%", "${")
+            if any(token in raw for token in forbidden):
+                raise ConfigError(f"{label} path must not contain NUL, line breaks, '%' or '${{'")
             resolved = self.resolve_path(raw).resolve()
+            if any(token in str(resolved) for token in forbidden):
+                raise ConfigError(f"{label} resolves to a path containing NUL, a line break, '%' or '${{'")
             if not resolved.is_file():
                 raise ConfigError(f"{label} not found: {resolved}")
         token = _SSH_KEY.set(resolved)
@@ -741,7 +746,7 @@ class Repo:
         return self.resolve_commit(full_ref)
 
     def resolve_commit_prefix(self, hex_prefix: str) -> str | None:
-        """Resolve an 8..64-char hex OID prefix strictly against Git commits (never branch names)."""
+        """Resolve a 4..64-char hex OID prefix strictly against Git commits (never branch names)."""
         low = hex_prefix.lower()
         if len(low) == (64 if self.object_format() == "sha256" else 40):
             candidates = [low]
