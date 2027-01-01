@@ -129,7 +129,63 @@ def test_g_seq_04_fresh_device_first_pull_then_modify_recipients_blocked(
     assert exc.value.exit_code == 4
 
 
+@pytest.mark.parametrize("admission", ["none", "existing", "before_create", "during_push"])
+def test_failed_initial_push_only_rolls_back_its_own_empty_root(
+    admission: str,
+    tmp_git_repo: Path,
+    bare_git_repo: Path,
+    age_keypair: tuple[str, Path],
+    ssh_ed25519_key: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, identity = age_keypair
+    write_config(
+        tmp_git_repo, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[identity]
+    )
+    commit = commit_file(tmp_git_repo, "doc.md", b"v1\n", "v1")
+    repo = Repo.open(tmp_git_repo)
+    expected: set[tuple[str, str]] = set()
+
+    def admit() -> None:
+        proof = admit_commit_for_test(
+            tmp_git_repo, commit, ssh_ed25519_key, FakeOtsBackend(confirmed=True), block_height=890001
+        )
+        expected.add(proof)
+
+    if admission == "existing":
+        admit()
+    elif admission == "before_create":
+        original_update = Repo.update_refs_atomic
+
+        def race_create(self: Repo, updates) -> None:
+            if any(ref == RECORDS_REF and old is None for ref, _, old in updates):
+                monkeypatch.setattr(Repo, "update_refs_atomic", original_update)
+                admit()
+            original_update(self, updates)
+
+        monkeypatch.setattr(Repo, "update_refs_atomic", race_create)
+
+    def reject_push(*args: object, **kwargs: object) -> None:
+        if admission == "before_create":
+            pytest.fail("the concurrent creation should have stopped epush before pushing")
+        if admission == "during_push":
+            admit()
+        raise ConflictError("simulated push rejection")
+
+    monkeypatch.setattr(Repo, "push_ref", reject_push)
+    with pytest.raises(ConflictError):
+        epush(repo, Config.from_repo(repo))
+    assert git(bare_git_repo, "for-each-ref") == ""
+    if admission == "none":
+        assert repo.resolve_ref(RECORDS_REF) is None
+    else:
+        assert expected
+        assert _proof_keys(repo) == expected
+
+
+@pytest.mark.parametrize("initial", [True, False], ids=["full", "delta"])
 def test_g_seq_05_crash_after_remote_push_reconciles_cleanly(
+    initial: bool,
     tmp_path: Path,
     bare_git_repo: Path,
     age_keypair: tuple[str, Path],
@@ -141,9 +197,9 @@ def test_g_seq_05_crash_after_remote_push_reconciles_cleanly(
     write_config(dev_a, work_branch="main", remote=bare_git_repo, remote_branch="main", age_identities=[identity])
     commit_file(dev_a, "doc.md", b"v1\n", "v1")
     ra = Repo.open(dev_a)
-    epush(ra, Config.from_repo(ra))
-
-    commit_file(dev_a, "doc.md", b"v2\n", "v2")
+    if not initial:
+        epush(ra, Config.from_repo(ra))
+        commit_file(dev_a, "doc.md", b"v2\n", "v2")
     orig_update = Repo.update_refs_atomic
     armed = {"crash": True}
 
@@ -157,6 +213,7 @@ def test_g_seq_05_crash_after_remote_push_reconciles_cleanly(
     with pytest.raises(OSError, match="simulated interruption"):
         epush(ra, Config.from_repo(ra))
     monkeypatch.undo()
+    assert ra.resolve_ref(RECORDS_REF) is not None
 
     with pytest.raises(ConflictError) as exc:
         epush(ra, Config.from_repo(ra))

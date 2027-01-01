@@ -1170,16 +1170,21 @@ class RecordsCommit:
         )
 
 
+def create_records_root(repo: Repo) -> str:
+    """Create an empty records root, raising ConflictError if the ref already exists."""
+    root_commit = repo.commit_tree(repo.mktree([]), [], "fossils: initialize records")
+    repo.update_refs_atomic([(RECORDS_REF, root_commit, None)])
+    return root_commit
+
+
 def ensure_records_root(repo: Repo) -> str:
     """Return current `refs/fossils/records` OID, initializing an empty root commit if absent."""
     existing = repo.resolve_ref(RECORDS_REF)
     if existing is not None:
         return existing
 
-    root_commit = repo.commit_tree(repo.mktree([]), [], "fossils: initialize records")
     try:
-        repo.update_refs_atomic([(RECORDS_REF, root_commit, None)])
-        return root_commit
+        return create_records_root(repo)
     except ConflictError:
         concurrent = repo.resolve_ref(RECORDS_REF)
         if concurrent is None:

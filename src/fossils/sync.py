@@ -37,7 +37,7 @@ from fossils.records import (
     RECORDS_REF,
     ProofVerifier,
     RecordsCommit,
-    ensure_records_root,
+    create_records_root,
     prepare_pulled_records,
 )
 
@@ -427,6 +427,21 @@ class _SyncSession:
             with contextlib.suppress(FossilsError):
                 self.repo.update_refs_atomic([(ref, prev_oid, new_oid)])
 
+    @contextlib.contextmanager
+    def records_for_full_push(self, current: str | None) -> Iterator[str]:
+        """Roll back only the empty root created by this push, and only while unchanged."""
+        if current is not None:
+            yield current
+            return
+
+        root = create_records_root(self.repo)
+        try:
+            yield root
+        except BaseException:
+            with contextlib.suppress(FossilsError):
+                self.repo.update_refs_atomic([(RECORDS_REF, None, root)])
+            raise
+
     def mark_tmp_refs_touched(self) -> None:
         self._touched_tmp_refs = True
 
@@ -705,6 +720,40 @@ def _push_outer_commit(
     return new_outer_oid
 
 
+def _build_base_entry(
+    session: _SyncSession,
+    outer_repo: Repo,
+    *,
+    local_work: str,
+    records_oid: str,
+    targets_digest: str,
+    chunk_size_bytes: int,
+) -> TreeEntry:
+    """Build and store a standalone encrypted base.age in the outer object store."""
+    repo = session.repo
+    config = session.config
+    with session.temp_stage(".tmp-epush-") as tmpdir:
+        recipients_oid = _create_recipients_commit(repo, targets_digest)
+        with session.stage_ref(BUNDLE_RECIPIENTS_REF, recipients_oid):
+            part_paths = _create_verified_encrypted_bundle(
+                repo,
+                [session.work_ref, RECORDS_REF, BUNDLE_RECIPIENTS_REF],
+                {
+                    (local_work, session.work_ref),
+                    (records_oid, RECORDS_REF),
+                    (recipients_oid, BUNDLE_RECIPIENTS_REF),
+                },
+                tmpdir,
+                "base.age",
+                recipients=config.age_recipients,
+                identities=session.identity_paths,
+                chunk_size_bytes=chunk_size_bytes,
+                age_bin=config.age_bin,
+                verify_standalone=True,
+            )
+        return _store_encrypted_entry(outer_repo, "base.age", part_paths)
+
+
 def _epush_full(
     session: _SyncSession,
     outer_repo: Repo,
@@ -718,38 +767,19 @@ def _epush_full(
 ) -> PushResult:
     """Execute the full-push lifecycle: build standalone `base.age`, push, and prune outer cache."""
     repo = session.repo
-    config = session.config
-    created_records_root: str | None = None
+    reject_git_lfs_pointers(repo, [session.work_ref])
+    validate_tree_paths(repo, session.work_ref)
 
-    try:
-        with session.temp_stage(".tmp-epush-") as tmpdir:
-            reject_git_lfs_pointers(repo, [session.work_ref])
-            validate_tree_paths(repo, session.work_ref)
-            if local_records is None:
-                local_records = ensure_records_root(repo)
-                created_records_root = local_records
-            RecordsCommit.load(repo, local_records).validate_history()
-
-            staged_bundle_rec = _create_recipients_commit(repo, targets_digest)
-            with session.stage_ref(BUNDLE_RECIPIENTS_REF, staged_bundle_rec):
-                part_paths = _create_verified_encrypted_bundle(
-                    repo,
-                    [session.work_ref, RECORDS_REF, BUNDLE_RECIPIENTS_REF],
-                    {
-                        (local_work, session.work_ref),
-                        (local_records, RECORDS_REF),
-                        (staged_bundle_rec, BUNDLE_RECIPIENTS_REF),
-                    },
-                    tmpdir,
-                    "base.age",
-                    recipients=config.age_recipients,
-                    identities=session.identity_paths,
-                    chunk_size_bytes=eff_chunk_bytes,
-                    age_bin=config.age_bin,
-                    verify_standalone=True,
-                )
-            new_entry = _store_encrypted_entry(outer_repo, "base.age", part_paths)
-
+    with session.records_for_full_push(local_records) as records_oid:
+        RecordsCommit.load(repo, records_oid).validate_history()
+        new_entry = _build_base_entry(
+            session,
+            outer_repo,
+            local_work=local_work,
+            records_oid=records_oid,
+            targets_digest=targets_digest,
+            chunk_size_bytes=eff_chunk_bytes,
+        )
         new_outer_tree = outer_repo.mktree([new_entry])
         new_outer_oid = _push_outer_commit(
             outer_repo,
@@ -759,18 +789,13 @@ def _epush_full(
             new_outer_tree=new_outer_tree,
             commit_message="fossils: sync (full) base.age",
         )
-    except BaseException:
-        if created_records_root is not None:
-            with contextlib.suppress(FossilsError):
-                repo.update_refs_atomic([(RECORDS_REF, None, created_records_root)])
-        raise
 
     session.advance_tracking(
         outer_repo,
         new_outer_oid=new_outer_oid,
         new_base_oid=new_entry.oid,
         local_work=local_work,
-        new_remote_records=local_records,
+        new_remote_records=records_oid,
         targets_digest=targets_digest,
     )
     outer_repo.prune_now()
@@ -779,7 +804,7 @@ def _epush_full(
         outer_commit=new_outer_oid,
         package_name="base.age",
         work_oid=local_work,
-        records_oid=local_records,
+        records_oid=records_oid,
     )
 
 
