@@ -637,22 +637,23 @@ def stamp(
             raise ConfigError(f"cannot resolve commit or tag: {rev!r}")
 
         if target is not None and not target.startswith("refs/") and target != "HEAD":
-            candidates: list[tuple[str, str]] = []
-            if (tag_oid := repo.resolve_tag_commit(target)) is not None:
-                candidates.append((f"tag 'refs/tags/{target}'", tag_oid))
-            if (branch_oid := repo.resolve_commit(f"refs/heads/{target}")) is not None:
-                candidates.append((f"branch 'refs/heads/{target}'", branch_oid))
-            if (remote_oid := repo.resolve_commit(f"refs/remotes/{target}")) is not None:
-                candidates.append((f"remote 'refs/remotes/{target}'", remote_oid))
-            if _HEX_PREFIX_RE.fullmatch(target) and (
-                hex_oid := repo.resolve_commit_prefix(target)
-            ) is not None:
-                candidates.append(("commit", hex_oid))
-            if len({oid for _, oid in candidates}) > 1:
-                desc = ", ".join(f"{label} ({oid[:8]})" for label, oid in candidates)
+            candidates: dict[str, str] = {}
+            if tag_oid := repo.resolve_tag_commit(target):
+                candidates[f"tag 'refs/tags/{target}'"] = tag_oid
+            for kind, ref in (
+                ("branch", f"refs/heads/{target}"),
+                ("remote", f"refs/remotes/{target}"),
+                ("remote", f"refs/remotes/{target}/HEAD"),
+            ):
+                if oid := repo.resolve_commit(ref):
+                    candidates[f"{kind} '{ref}'"] = oid
+            if _HEX_PREFIX_RE.fullmatch(target) and (oid := repo.resolve_commit_prefix(target)):
+                candidates["commit"] = oid
+            if len(set(candidates.values())) > 1:
+                desc = ", ".join(f"{label} ({oid[:8]})" for label, oid in candidates.items())
                 raise ConfigError(
                     f"ambiguous target {target!r}: matches {desc} "
-                    "(use an explicit 'refs/...' path or a longer commit hash)"
+                    "(use an explicit 'refs/...' name or a longer commit hash)"
                 )
 
         raw_digest = merkle_from_tree(repo, commit_oid).root

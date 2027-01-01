@@ -324,6 +324,13 @@ def _summarize_proofs_badge(proofs: Sequence[ProofInfo]) -> str:
     return f"({count_label})"
 
 
+def _escape_terminal_text(text: str) -> str:
+    return "".join(
+        f"\\x{ord(ch):02x}" if ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F else ch
+        for ch in text
+    )
+
+
 def format_search_report(report: SearchReport) -> str:
     """Format a SearchReport into clear human-readable terminal output."""
     if not report.batch and len(report.entries) == 1:
@@ -350,13 +357,15 @@ def format_search_report(report: SearchReport) -> str:
             for proof in entry.proofs:
                 parts = [proof.status]
                 if proof.proof_id:
-                    parts.append(proof.proof_id[:12] if len(proof.proof_id) == 64 else proof.proof_id)
+                    # Pending IDs come directly from directory names.
+                    label = proof.proof_id[:12] if len(proof.proof_id) == 64 else proof.proof_id
+                    parts.append(_escape_terminal_text(label))
                 if proof.signer_fingerprint:
                     parts.append(f"signer={proof.signer_fingerprint}")
                 if proof.block_height is not None:
                     parts.append(f"block={proof.block_height}")
                 if proof.source:
-                    parts.append(f"({proof.source})")
+                    parts.append(f"({_escape_terminal_text(proof.source)})")
                 lines.append("  - " + "  ".join(parts))
         else:
             lines.append("Proofs:  0 (no matching proof found)")

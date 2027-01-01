@@ -2,7 +2,7 @@
 
 This FAQ focuses on **real-world pitfalls, cross-platform behavior, and non-obvious design choices**—the things that surprise users when they first use Fossils across Linux, macOS, and Windows.
 
-For step-by-step setup and the full command/config reference, see [docs/GUIDE.md](./GUIDE.md). For deployment recipes, see [docs/SCENARIOS.md](./SCENARIOS.md).
+See the [guide](./GUIDE.md) for setup and commands, [deployment scenarios](./SCENARIOS.md) for recipes, and [edge cases](./dev/EDGE_CASES.md) for uncommon failures.
 
 ## What should I avoid while Fossils is running?
 
@@ -49,13 +49,7 @@ Because snapshots must be **deterministically verifiable and exportable on every
 
 **CI-verified, without hands-on hardware testing.** Fossils uses standard POSIX APIs with zero macOS-specific forks, and the full offline test suite passes on GitHub Actions `macos-latest` (Apple Silicon), so it is expected to work normally on macOS. However, the maintainer does not own a Mac and cannot perform hands-on manual testing—minor platform-specific edge cases (for example on older macOS releases, Intel Macs, or interactive terminal workflows) may still surface. Bug reports are welcome.
 
-**Watch out for Finder, archive tools, and iCloud.** Because `merkle-v1` binds strictly to exact relative paths and raw file bytes, macOS desktop features can silently alter directories outside Git:
-
-- **Finder** creates and modifies hidden `.DS_Store` files simply when browsing a folder; Finder's "Compress" injects `__MACOSX/` and `._*` AppleDouble entries; BSD `tar` writes `._*` files unless `COPYFILE_DISABLE=1` is set.
-- **iCloud Desktop & Documents** can evict local files into `.filename.icloud` stubs when "Optimize Mac Storage" is enabled.
-- **APFS / HFS+ Unicode**: Modern APFS preserves NFC/NFD bytes on creation but treats NFC and NFD spellings as equivalent on lookup (and older HFS+ or certain tools may decompose filenames to NFD).
-
-In practice: add `.DS_Store` and `._*` to `.gitignore`, run verification from Terminal rather than browsing exported `work/` folders in Finder, and always verify a restored copy of whatever backup format you choose.
+Verify the exported `work/` folder before browsing it in Finder, which can add hidden files. If you use iCloud, download the entire snapshot locally. If a restored copy looks identical but fails verification, check for [hidden files and changes to Unicode filenames](./dev/EDGE_CASES.md#a-restored-copy-looks-identical-but-fails-verification).
 
 ---
 
@@ -92,10 +86,6 @@ Stamping is **idempotent per `(snapshot digest, signing key)`**: re-stamping the
 
 When rotating keys, **keep the retired key's `SHA256:...` fingerprint in `[keys].trusted_fingerprints`**. Because `refs/fossils/records` is append-only and verified fail-closed, removing an old fingerprint causes `fsck`, `epull`, `publish`, and `export` (even with `--signer <new-key>` on snapshots carrying the old proof) to reject the untrusted historical proof with exit `3`.
 
-### Why did `chmod +x` change the Git commit/tree OID without changing the `merkle-v1` digest?
-
-By design, `merkle-v1` binds **relative file paths and exact file bytes**, intentionally ignoring executable mode bits (`100644` vs. `100755`) so Windows and POSIX produce identical digests. Multiple commits whose contents are identical except for file mode share the same `merkle-v1` digest, and both `fossils status` and `fossils search` align them consistently.
-
 ### Can I use Fossils for timestamping and verification without installing `age` or using encrypted sync?
 
 Yes. The three channels—**timestamping** (`stamp` / `export` / `verify`), **encrypted sync** (`epush` / `epull`), and **public proof publishing** (`publish`)—are completely orthogonal. If you never use `epush` / `epull`, leave `[sync]` unconfigured; you do not even need `age` installed.
@@ -117,7 +107,7 @@ When pulling a snapshot out of a Git repository, `fossils export <version> <dir>
 2. Packages `work/`, `proof/`, and a self-contained `VERIFY.md` atomically;
 3. Fails closed if `<dir>` is non-empty (it accepts a non-existent path or an existing empty directory, and restores that empty directory if committing fails).
 
-Whichever backup format or storage medium you choose, operating systems, sync services, and archive utilities can silently add, rename, or alter files (for example macOS Finder `.DS_Store`, `._*` AppleDouble files, `__MACOSX/`, iCloud placeholders, or Windows `CRLF`). **Test verifying a copy recovered from your backup right away** to confirm its fidelity, and keep `proof/` separate from the committed file tree.
+**Verify a restored copy right away** to catch changes made by backup or sync tools. Keep `proof/` separate from the committed file tree.
 
 ### Why do `fossils publish` and `fossils export` reject `HEAD`, `main`, or `HEAD~1`?
 
@@ -139,9 +129,7 @@ fossils search v1.0 --proofs ./public-proofs # forward lookup from a commit/tag
 
 Note the sharp responsibility split: **`fossils search` is offline, read-only lookup and does NOT cryptographically verify signatures or Bitcoin timestamps.** Always run `fossils verify` to validate authenticity.
 
-### Why doesn't `fossils search --csv` add a leading `'` to commit subjects starting with `=`, `+`, `-`, or `@`?
-
-`fossils search --csv` is a faithful RFC 4180 CLI/pipeline data export (including `--csv -` for stdout piping). Mutating values with spreadsheet-specific prefixes would silently corrupt real commit subjects, tags, and paths. If you open a CSV from an untrusted repository in Excel or Calc, import columns as plain text.
+Several commits can [share one snapshot digest](./dev/EDGE_CASES.md#different-git-trees-share-a-digest). If you open CSV from an untrusted repository in a spreadsheet, **import columns as plain text**. See [how search displays and exports untrusted values](./dev/EDGE_CASES.md#search-prints-literal-escape-sequences).
 
 ### If Fossils stops being maintained in 10 years, can my proofs still be verified and my encrypted backups recovered?
 
@@ -187,7 +175,7 @@ Yes—configure a separate Git remote alias for each channel (see [docs/SCENARIO
 ### How do I push to private remotes or use multiple Git accounts for `sync` and `publish`?
 
 - **HTTPS**: use your system Git credential helper (e.g. Git Credential Manager / macOS Keychain). If `origin`, `[sync]`, and `[publish]` belong to different accounts on the same host, put **only the username** in the URL (e.g. `https://account-b@github.com/account-b/vault.git`)—never write passwords or tokens into `.git/fossils/config.toml`.
-- **SSH**: set `[sync].ssh_key` and/or `[publish].ssh_key` to a dedicated SSH transport key (or repository-scoped Deploy Key); Fossils passes `-o IdentitiesOnly=yes -o BatchMode=yes` so keys never collide across accounts. Standard `~/.ssh/config` `Host` aliases also work if `ssh_key` is unset. Keep transport `ssh_key` separate from `[keys].signing_key` (proof signing only).
+- For **SSH**, set `[sync].ssh_key` or `[publish].ssh_key` to a dedicated transport key, or leave it unset and use SSH host aliases. Keep transport keys separate from `[keys].signing_key`. If SSH authenticates as the wrong account, [check which keys are eligible](./dev/EDGE_CASES.md#ssh-offers-another-key).
 
 See [docs/GUIDE.md](./GUIDE.md#remote-authentication--multiple-git-accounts) for full HTTPS and SSH configuration examples.
 
