@@ -276,8 +276,8 @@ def search_repo(
         raise ConfigError("empty search target")
 
     target_path = Path(target)
-    if target_path.exists() or target_path.is_symlink():
-        if not target.startswith("refs/tags/") and repo.resolve_tag_commit(target) is not None:
+    if not target.startswith("refs/tags/") and (target_path.exists() or target_path.is_symlink()):
+        if repo.resolve_tag_commit(target) is not None:
             raise ConfigError(
                 f"ambiguous search target {target!r}: matches both filesystem path and Git tag "
                 f"'refs/tags/{target}' (use './{target}' for the path or 'refs/tags/{target}' for the tag)"
@@ -326,7 +326,7 @@ def _summarize_proofs_badge(proofs: Sequence[ProofInfo]) -> str:
 
 def _escape_terminal_text(text: str) -> str:
     return "".join(
-        f"\\x{ord(ch):02x}" if (ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F) else ch
+        f"\\x{ord(ch):02x}" if ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F else ch
         for ch in text
     )
 
@@ -357,7 +357,9 @@ def format_search_report(report: SearchReport) -> str:
             for proof in entry.proofs:
                 parts = [proof.status]
                 if proof.proof_id:
-                    parts.append(proof.proof_id[:12] if len(proof.proof_id) == 64 else proof.proof_id)
+                    # Pending IDs come directly from directory names.
+                    label = proof.proof_id[:12] if len(proof.proof_id) == 64 else proof.proof_id
+                    parts.append(_escape_terminal_text(label))
                 if proof.signer_fingerprint:
                     parts.append(f"signer={proof.signer_fingerprint}")
                 if proof.block_height is not None:

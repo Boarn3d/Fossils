@@ -764,18 +764,25 @@ def test_per_remote_ssh_key_context_and_git_ssh_command(
 
     key_dir = tmp_path / "my ssh keys"
     key_dir.mkdir()
-    key_file = key_dir / "deploy_sync"
+    for name in ("id_%h", "id_${HOME}", "100%", "~%h"):
+        (tmp_git_repo / name).touch()
+        with pytest.raises(ConfigError, match=r"\[publish\]\.ssh_key.*%"):
+            with repo.ssh_key_context(name, "[publish].ssh_key"):
+                pass
+
+    key_file = key_dir / "同步密钥"
     key_file.write_text("dummy", encoding="utf-8")
 
-    seen_ssh_cmds: list[str | None] = []
+    seen_ssh: list[tuple[str | None, str | None]] = []
     real_git_env = git_mod._git_env
 
     def _spy_git_env(env):
         out = real_git_env(env)
-        seen_ssh_cmds.append(out.get("GIT_SSH_COMMAND"))
+        seen_ssh.append((out.get("GIT_SSH_VARIANT"), out.get("GIT_SSH_COMMAND")))
         return out
 
     monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.setenv("GIT_SSH_VARIANT", "plink")
     monkeypatch.setattr(git_mod, "_git_env", _spy_git_env)
 
     with repo.ssh_key_context(str(key_file), "[sync].ssh_key"):
@@ -786,11 +793,10 @@ def test_per_remote_ssh_key_context_and_git_ssh_command(
     # Exiting context restores cleanly.
     assert git_mod.ls_remote_head(str(bare_git_repo), "main") is None
 
-    assert len(seen_ssh_cmds) == 3
-    cmd = seen_ssh_cmds[0]
+    variant, cmd = seen_ssh[0]
+    assert variant == "ssh"
     assert cmd is not None
     assert f"'{key_file.resolve().as_posix()}'" in cmd
     assert "-o IdentitiesOnly=yes" in cmd
     assert "-o BatchMode=yes" in cmd
-    assert seen_ssh_cmds[1] is None
-    assert seen_ssh_cmds[2] is None
+    assert seen_ssh[1:] == [("plink", None), ("plink", None)]

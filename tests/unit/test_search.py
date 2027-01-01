@@ -22,6 +22,7 @@ from fossils.git import ConfigError, Repo, TreeEntry
 from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME, digest_hex, format_merkle_v1, merkle_from_tree
 from fossils.publish import publish_proofs
 from fossils.records import RECORDS_REF
+from fossils.render import render_json
 from fossils.search import (
     _CSV_COLUMNS,
     ProofInfo,
@@ -166,6 +167,22 @@ def test_search_csv_atomic_tempfile_and_utf8_stdout_under_non_utf8_stream(
         payload = raw_buf.getvalue()
         assert b"\r\n" not in payload
         assert "中文标题 + 🚀 + café" in payload.decode("utf-8")
+
+
+def test_search_escapes_proof_paths_only_in_terminal_output() -> None:
+    name = "归档 café\n\r\x1b[31m\x7f\x9b2J"
+    source = f"proofs/{name}"
+    proofs = (ProofInfo("external", source=source), ProofInfo("pending", proof_id=name))
+    report = SearchReport("a" * 8, False, (SearchEntry("a" * 64, proofs=proofs),))
+
+    text = format_search_report(report)
+    assert text.count(r"归档 café\x0a\x0d\x1b[31m\x7f\x9b2J") == 2
+    assert name not in text
+    data = json.loads(render_json(command="search", exit_code=0, data=report))["data"]
+    assert data["entries"][0]["proofs"][0]["source"] == source
+    buf = io.StringIO()
+    write_search_csv(report, buf)
+    assert next(csv.DictReader(io.StringIO(buf.getvalue())))["proof_source"] == source
 
 
 def test_search_external_proofs_batch_plain_repo_and_csv(
@@ -511,6 +528,12 @@ def test_search_ambiguous_path_and_tag_fails_closed(
     assert search_repo(repo, "refs/tags/draft1").entries[0].digest_hex == m1
     assert search_repo(repo, "refs/tags/draft1", proofs_dir=ext_proof).entries[0].proofs[0].status == "external"
     assert search_repo(repo, "./draft1").entries[0].digest_hex == m2
+
+    # Explicit tag and path selectors remain distinct even when their names coincide.
+    export_proof(repo, cfg, version=c2[:8], dest=tmp_git_repo / "refs" / "tags" / "draft1")
+    assert search_repo(repo, "refs/tags/draft1").entries[0].digest_hex == m1
+    assert search_repo(repo, "refs/tags/draft1", proofs_dir=ext_proof).entries[0].digest_hex == m1
+    assert search_repo(repo, "./refs/tags/draft1").entries[0].digest_hex == m2
 
     # 2. Ordinary file and nested Unicode directory colliding with tags fail closed as ambiguous.
     for bare in ("notes.txt", "归档/初稿"):
