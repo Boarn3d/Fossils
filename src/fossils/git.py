@@ -741,7 +741,7 @@ class Repo:
         return self.resolve_commit(full_ref)
 
     def resolve_commit_prefix(self, hex_prefix: str) -> str | None:
-        """Resolve an 8..64-char hex OID prefix strictly against Git commits (never branch names)."""
+        """Resolve a 4..64-char hex OID prefix strictly against Git commits (never branch names)."""
         low = hex_prefix.lower()
         if len(low) == (64 if self.object_format() == "sha256" else 40):
             candidates = [low]

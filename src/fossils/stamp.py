@@ -60,7 +60,7 @@ from fossils.signing import (
 PENDING_REF_PREFIX = "refs/fossils/pending/"
 PENDING_EXIT_CODE = 5
 _PENDING_META_MAX_BYTES = 4096
-_HEX_PREFIX_RE = re.compile(r"\A[0-9a-fA-F]{8,64}\Z")
+_HEX_PREFIX_RE = re.compile(r"\A[0-9a-fA-F]{4,64}\Z")
 
 
 @dataclass(frozen=True)
@@ -637,23 +637,23 @@ def stamp(
             raise ConfigError(f"cannot resolve commit or tag: {rev!r}")
 
         if target is not None and not target.startswith("refs/") and target != "HEAD":
-            tag_oid = repo.resolve_tag_commit(target)
-            hex_oid = repo.resolve_commit_prefix(target) if _HEX_PREFIX_RE.fullmatch(target) else None
-            if tag_oid is not None or hex_oid is not None:
-                branch_oid = repo.resolve_commit(f"refs/heads/{target}")
-                if tag_oid is not None and branch_oid is not None and branch_oid != tag_oid:
-                    raise ConfigError(
-                        f"ambiguous target {target!r}: matches both tag 'refs/tags/{target}' "
-                        f"({tag_oid[:8]}) and branch 'refs/heads/{target}' ({branch_oid[:8]})"
-                    )
-                ref_oid = tag_oid or branch_oid
-                if hex_oid is not None and ref_oid is not None and hex_oid != ref_oid:
-                    kind, ref = ("tag", "refs/tags") if tag_oid else ("branch", "refs/heads")
-                    raise ConfigError(
-                        f"ambiguous target {target!r}: matches both {kind} '{ref}/{target}' "
-                        f"({ref_oid[:8]}) and commit {hex_oid[:8]} "
-                        f"(use '{ref}/{target}' or a longer commit hash)"
-                    )
+            candidates: list[tuple[str, str]] = []
+            if (tag_oid := repo.resolve_tag_commit(target)) is not None:
+                candidates.append((f"tag 'refs/tags/{target}'", tag_oid))
+            if (branch_oid := repo.resolve_commit(f"refs/heads/{target}")) is not None:
+                candidates.append((f"branch 'refs/heads/{target}'", branch_oid))
+            if (remote_oid := repo.resolve_commit(f"refs/remotes/{target}")) is not None:
+                candidates.append((f"remote 'refs/remotes/{target}'", remote_oid))
+            if _HEX_PREFIX_RE.fullmatch(target) and (
+                hex_oid := repo.resolve_commit_prefix(target)
+            ) is not None:
+                candidates.append(("commit", hex_oid))
+            if len({oid for _, oid in candidates}) > 1:
+                desc = ", ".join(f"{label} ({oid[:8]})" for label, oid in candidates)
+                raise ConfigError(
+                    f"ambiguous target {target!r}: matches {desc} "
+                    "(use an explicit 'refs/...' path or a longer commit hash)"
+                )
 
         raw_digest = merkle_from_tree(repo, commit_oid).root
         digest_bytes = format_merkle_v1(raw_digest)

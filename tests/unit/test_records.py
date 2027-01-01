@@ -268,9 +268,14 @@ def test_stamp_rejects_ambiguous_tag_collisions_fail_closed(
     git(tmp_git_repo, "tag", "same-commit", c2)
     git(tmp_git_repo, "branch", "rel/v1", c1)
     git(tmp_git_repo, "tag", "-a", "rel/v1", "-m", "ann", c2)
+    git(tmp_git_repo, "tag", c1[:7], c2)
     git(tmp_git_repo, "tag", c1[:8].upper(), c2)
     git(tmp_git_repo, "tag", c1, c2)
     git(tmp_git_repo, "tag", c2[:8], c2)
+    git(tmp_git_repo, "update-ref", "refs/remotes/origin/main", c1)
+    git(tmp_git_repo, "tag", "origin/main", c2)
+    git(tmp_git_repo, "update-ref", "refs/remotes/origin/same", c2)
+    git(tmp_git_repo, "tag", "origin/same", c2)
     git(tmp_git_repo, "update-ref", "refs/tags/--update", c1)
     git(tmp_git_repo, "update-ref", "refs/tags/HEAD", c1)
 
@@ -278,20 +283,23 @@ def test_stamp_rejects_ambiguous_tag_collisions_fail_closed(
     cfg = Config.from_repo(repo)
     backend = FakeOtsBackend(confirmed=False)
 
-    # Bare names matching tag + branch on different commits (even with identical tree) fail closed.
-    for ambig in ("release", "same-tree", "rel/v1"):
+    # Bare names matching tag + branch/remote on different commits (even with identical tree) fail closed.
+    for ambig in ("release", "same-tree", "rel/v1", "origin/main"):
         with pytest.raises(ConfigError, match="ambiguous"):
             stamp(repo, cfg, target=ambig, ots_backend=backend)
     assert stamp(repo, cfg, target="refs/tags/release", ots_backend=backend).commit_oid == c2
     assert stamp(repo, cfg, target="refs/heads/release", ots_backend=backend).commit_oid == c1
     assert stamp(repo, cfg, target="refs/tags/rel/v1", ots_backend=backend).commit_oid == c2
+    assert stamp(repo, cfg, target="refs/tags/origin/main", ots_backend=backend).commit_oid == c2
+    assert stamp(repo, cfg, target="refs/remotes/origin/main", ots_backend=backend).commit_oid == c1
 
-    # Non-conflicting collisions (tag + branch or hex tag pointing to the SAME commit) succeed.
+    # Non-conflicting collisions (tag + branch/remote or hex tag pointing to the SAME commit) succeed.
     assert stamp(repo, cfg, target="same-commit", ots_backend=backend).commit_oid == c2
+    assert stamp(repo, cfg, target="origin/same", ots_backend=backend).commit_oid == c2
     assert stamp(repo, cfg, target=c2[:8], ots_backend=backend).commit_oid == c2
 
-    # Uppercase 8-char hex tag and full 40-char SHA tag colliding with c1 fail closed.
-    for ambig_hex in (c1[:8].upper(), c1):
+    # Short 7-char hex tag, uppercase 8-char hex tag, and full 40-char SHA tag colliding with c1 fail closed.
+    for ambig_hex in (c1[:7], c1[:8].upper(), c1):
         with pytest.raises(ConfigError, match="ambiguous"):
             stamp(repo, cfg, target=ambig_hex, ots_backend=backend)
         assert stamp(repo, cfg, target=f"refs/tags/{ambig_hex}", ots_backend=backend).commit_oid == c2

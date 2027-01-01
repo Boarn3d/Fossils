@@ -276,8 +276,8 @@ def search_repo(
         raise ConfigError("empty search target")
 
     target_path = Path(target)
-    if target_path.exists() or target_path.is_symlink():
-        if not target.startswith("refs/tags/") and repo.resolve_tag_commit(target) is not None:
+    if not target.startswith("refs/tags/") and (target_path.exists() or target_path.is_symlink()):
+        if repo.resolve_tag_commit(target) is not None:
             raise ConfigError(
                 f"ambiguous search target {target!r}: matches both filesystem path and Git tag "
                 f"'refs/tags/{target}' (use './{target}' for the path or 'refs/tags/{target}' for the tag)"

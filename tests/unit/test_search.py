@@ -504,6 +504,12 @@ def test_search_ambiguous_path_and_tag_fails_closed(
     assert search_repo(repo, "refs/tags/draft1", proofs_dir=ext_proof).entries[0].proofs[0].status == "external"
     assert search_repo(repo, "./draft1").entries[0].digest_hex == m2
 
+    # 1b. Local path matching `refs/tags/<tag>` never shadows explicit `refs/tags/<tag>`; `./refs/tags/<tag>` reads the path.
+    export_proof(repo, cfg, version=c2[:8], dest=tmp_git_repo / "refs" / "tags" / "draft1")
+    assert search_repo(repo, "refs/tags/draft1").entries[0].digest_hex == m1
+    assert search_repo(repo, "refs/tags/draft1", proofs_dir=ext_proof).entries[0].proofs[0].status == "external"
+    assert search_repo(repo, "./refs/tags/draft1").entries[0].digest_hex == m2
+
     # 2. Ordinary file and nested Unicode directory colliding with tags fail closed as ambiguous.
     for bare in ("notes.txt", "归档/初稿"):
         with pytest.raises(ConfigError, match="ambiguous"):
