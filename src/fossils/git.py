@@ -226,8 +226,10 @@ def _git_env(env: dict[str, str] | None) -> dict[str, str]:
     child_env["GIT_NO_REPLACE_OBJECTS"] = "1"
     ssh_key = _SSH_KEY.get()
     if ssh_key is not None:
+        escaped_key = ssh_key.as_posix().replace("%", "%%")
+        child_env["GIT_SSH_VARIANT"] = "ssh"
         child_env["GIT_SSH_COMMAND"] = (
-            f"ssh -i {shlex.quote(ssh_key.as_posix())} -o IdentitiesOnly=yes -o BatchMode=yes"
+            f"ssh -i {shlex.quote(escaped_key)} -o IdentitiesOnly=yes -o BatchMode=yes"
         )
     return child_env
 

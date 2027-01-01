@@ -794,3 +794,47 @@ def test_per_remote_ssh_key_context_and_git_ssh_command(
     assert "-o BatchMode=yes" in cmd
     assert seen_ssh_cmds[1] is None
     assert seen_ssh_cmds[2] is None
+
+
+def test_ssh_key_context_pins_ssh_variant_and_escapes_percent(
+    tmp_git_repo: Path,
+    bare_git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ssh_key_context` pins `GIT_SSH_VARIANT=ssh` and escapes `%` tokens in key paths."""
+    import fossils.git as git_mod
+
+    repo = Repo.open(tmp_git_repo)
+    key_dir = tmp_path / "my keys"
+    key_dir.mkdir()
+    key_file = key_dir / "id_%h_%u_key"
+    key_file.write_text("dummy", encoding="utf-8")
+
+    seen_envs: list[tuple[str | None, str | None]] = []
+    real_git_env = git_mod._git_env
+
+    def _spy_git_env(env):
+        out = real_git_env(env)
+        seen_envs.append((out.get("GIT_SSH_VARIANT"), out.get("GIT_SSH_COMMAND")))
+        return out
+
+    monkeypatch.setenv("GIT_SSH_VARIANT", "plink")
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.setattr(git_mod, "_git_env", _spy_git_env)
+
+    with repo.ssh_key_context(str(key_file), "[sync].ssh_key"):
+        assert git_mod.ls_remote_head(str(bare_git_repo), "main") is None
+        with repo.ssh_key_context(None, "[publish].ssh_key"):
+            assert git_mod.ls_remote_head(str(bare_git_repo), "main") is None
+    assert git_mod.ls_remote_head(str(bare_git_repo), "main") is None
+
+    assert len(seen_envs) == 3
+    variant, cmd = seen_envs[0]
+    assert variant == "ssh"
+    assert cmd is not None
+    expected_path = key_file.resolve().as_posix().replace("%", "%%")
+    assert f"'{expected_path}'" in cmd
+    assert "id_%%h_%%u_key" in cmd
+    assert seen_envs[1] == ("plink", None)
+    assert seen_envs[2] == ("plink", None)
