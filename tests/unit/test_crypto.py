@@ -449,3 +449,13 @@ def test_age_recipient_targets_digest_rejects_non_utf8_keygen_output(
     msg = str(exc_info.value)
     assert str(id_file.resolve()) in msg
     assert "age-keygen -y" in msg
+
+
+def test_frozen_age_targets_v2_golden_vector() -> None:
+    """Frozen cross-version golden vector for `fossils-age-targets-v2` recipient sealing."""
+    age_rec = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+    ssh_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGoldenTestKeyPayload0000000000000000000000"
+    expected = "a7c925c430afcfb8320bcf9837f148b3d8a9cada99fc8d1ff6dc10ef8026aeee"
+
+    assert age_recipient_targets_digest([f"  {ssh_key} laptop@example  ", age_rec, age_rec], []) == expected
+    assert age_recipient_targets_digest([age_rec, f"{ssh_key} desktop@example"], []) == expected

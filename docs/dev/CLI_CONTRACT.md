@@ -104,6 +104,7 @@ When `--json` is active:
   - `request_id`: `str | null` (`null` when `status == "already_stamped"`)
   - `digest_hex`: `str` (64-char hex)
   - `commit_oid`: `str`
+  - `signer_fingerprint`: `str` (`SHA256:...` Ed25519 signing key fingerprint)
   - `pending_remaining`: `list[PendingRef]`
 - `fossils stamp --update [--strict] --json` (`action = "update"`):
   - `action`: `"update"`

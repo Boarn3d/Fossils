@@ -223,12 +223,15 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
         "request_id",
         "digest_hex",
         "commit_oid",
+        "signer_fingerprint",
         "pending_remaining",
     }
     assert res["data"]["action"] == "stamp"
     assert res["data"]["status"] == "created"
     req_id = res["data"]["request_id"]
     target_digest = res["data"]["digest_hex"]
+    signer_fp = res["data"]["signer_fingerprint"]
+    assert isinstance(signer_fp, str) and signer_fp.startswith("SHA256:")
     assert res["data"]["commit_oid"] == oid
 
     code, dup_res = _run_json(capsys, ["stamp", "--json"])
@@ -236,6 +239,7 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
     assert dup_res["data"]["action"] == "stamp"
     assert dup_res["data"]["status"] == "already_pending"
     assert dup_res["data"]["request_id"] == req_id
+    assert dup_res["data"]["signer_fingerprint"] == signer_fp
 
     code, waiting = _run_json(capsys, ["stamp", "--update", "--json"])
     assert code == 0
@@ -288,6 +292,7 @@ def test_stamp_export_verify_search_publish_fsck_json_round_trip(
     assert reuse_res["data"]["status"] == "already_stamped"
     assert reuse_res["data"]["request_id"] is None
     assert reuse_res["data"]["digest_hex"] == target_digest
+    assert reuse_res["data"]["signer_fingerprint"] == signer_fp
 
     # 3. export + verify (selective non-ASCII path + require-signer failure).
     export_dir = tmp_path / "bundle"

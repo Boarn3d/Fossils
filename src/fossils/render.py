@@ -458,7 +458,15 @@ def _json_unwrap_report(report: StampReport | UpdatePendingReport | PublishRepor
 def _json_stamp_result(result: StampResult) -> dict[str, object]:
     return {
         "action": "stamp",
-        **_pick(result, "status", "request_id", "digest_hex", "commit_oid", "pending_remaining"),
+        **_pick(
+            result,
+            "status",
+            "request_id",
+            "digest_hex",
+            "commit_oid",
+            "signer_fingerprint",
+            "pending_remaining",
+        ),
     }
 
 
