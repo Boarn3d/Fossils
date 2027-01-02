@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 
 from fossils.config import Config
@@ -18,7 +20,7 @@ from fossils.git import (
     ls_remote_head,
     redact_url,
 )
-from fossils.merkle import DIGEST_SCHEME
+from fossils.merkle import DIGEST_FILENAME, DIGEST_SCHEME
 from fossils.ots import OtsBackend, build_ots_backend
 from fossils.progress import report_progress
 from fossils.records import (
@@ -31,7 +33,6 @@ from fossils.records import (
     select_earliest_proof,
     validate_digest_merkle_v1,
     verify_proof_materials,
-    write_proof_tree,
 )
 from fossils.signing import trusted_fingerprint_set
 from fossils.templates import PUBLISH_README_MD, VERIFY_MD
@@ -39,6 +40,7 @@ from fossils.templates import PUBLISH_README_MD, VERIFY_MD
 _PUBLIC_REQUIRED_ROOT = frozenset({b"README.md", b"VERIFY.md", b"proofs"})
 _PUBLIC_ALLOWED_ROOT = _PUBLIC_REQUIRED_ROOT | {b".gitattributes"}
 _PUBLISH_GITATTRIBUTES = b"* -text\n"
+_DIGEST_FILENAME_BYTES = DIGEST_FILENAME.encode("ascii")
 
 
 @dataclass(frozen=True)
@@ -216,16 +218,50 @@ def _build_public_root_tree(
     existing_tree_oids: Mapping[tuple[str, str], str],
 ) -> str:
     by_hash: dict[str, dict[str, str]] = {}
+    new_proofs: list[tuple[str, str, ProofMaterials]] = []
     for key, mat in merged_proofs.items():
         h_hex, pid = key
         # Reuse existing remote proof tree OIDs directly; only hash-object newly added proofs.
-        ptree_oid = existing_tree_oids.get(key) or write_proof_tree(pub_repo, mat)
-        by_hash.setdefault(h_hex, {})[pid] = ptree_oid
+        ptree_oid = existing_tree_oids.get(key)
+        if ptree_oid is not None:
+            by_hash.setdefault(h_hex, {})[pid] = ptree_oid
+        else:
+            new_proofs.append((h_hex, pid, mat))
+
+    root_docs = (
+        _PUBLISH_GITATTRIBUTES,
+        PUBLISH_README_MD.encode("utf-8"),
+        VERIFY_MD.encode("utf-8"),
+    )
+    with tempfile.TemporaryDirectory(prefix="fossils-publish-blobs-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        staged_paths: list[Path] = []
+        for idx, data in enumerate(root_docs):
+            path = tmp_dir / f"doc-{idx}"
+            path.write_bytes(data)
+            staged_paths.append(path)
+        for idx, (_, _, mat) in enumerate(new_proofs):
+            for part_idx, data in enumerate(
+                (mat.author_pub, mat.digest_merkle_v1, mat.signed_ots, mat.work_sig)
+            ):
+                path = tmp_dir / f"proof-{idx}-{part_idx}"
+                path.write_bytes(data)
+                staged_paths.append(path)
+        oids = pub_repo.hash_files_write(staged_paths)
+
+    gitattributes_oid, readme_oid, verify_oid = oids[:3]
+    for idx, (h_hex, pid, _) in enumerate(new_proofs):
+        author_oid, digest_oid, ots_oid, sig_oid = oids[3 + idx * 4 : 3 + (idx + 1) * 4]
+        by_hash.setdefault(h_hex, {})[pid] = pub_repo.mktree(
+            [
+                TreeEntry("100644", "blob", author_oid, b"author.pub"),
+                TreeEntry("100644", "blob", digest_oid, _DIGEST_FILENAME_BYTES),
+                TreeEntry("100644", "blob", ots_oid, b"signed.ots"),
+                TreeEntry("100644", "blob", sig_oid, b"work.sig"),
+            ]
+        )
 
     proofs_tree = build_proofs_subtree(pub_repo, by_hash)
-    gitattributes_oid = pub_repo.hash_object_write(_PUBLISH_GITATTRIBUTES)
-    readme_oid = pub_repo.hash_object_write(PUBLISH_README_MD.encode("utf-8"))
-    verify_oid = pub_repo.hash_object_write(VERIFY_MD.encode("utf-8"))
     return pub_repo.mktree(
         [
             TreeEntry("100644", "blob", gitattributes_oid, b".gitattributes"),

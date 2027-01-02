@@ -1157,3 +1157,91 @@ def test_publish_message_option_default_custom_and_validation(
         assert main(["publish", "v0.2", "-m", bad_msg]) == 2
         assert "--message" in capsys.readouterr().err
 
+
+def test_publish_all_bulk_incremental_and_idempotent_tree_layout(
+    tmp_path: Path,
+    bare_git_repo: Path,
+    ssh_ed25519_key: Path,
+) -> None:
+    """Bulk `publish --all`, incremental updates, and repeat no-ops produce exact `100644` trees."""
+    from fossils.publish import audit_public_branch
+    from fossils.templates import PUBLISH_README_MD, VERIFY_MD
+
+    dev = _init_repo(tmp_path / "dev")
+    write_config(
+        dev,
+        signing_key=ssh_ed25519_key,
+        publish_remote=bare_git_repo,
+        publish_branch="proofs",
+    )
+    backend = FakeOtsBackend(confirmed=True)
+
+    c1 = _commit_file(dev, "doc.md", b"v1\n", "v1")
+    c2 = _commit_file(dev, "doc.md", b"v2\n", "v2")
+    c3 = _commit_file(dev, "doc.md", b"v3\n", "v3")
+    initial_proofs = [
+        _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=899400),
+        _admit_commit(dev, c1, ssh_ed25519_key, backend, block_height=899401),
+        _admit_commit(dev, c2, ssh_ed25519_key, backend, block_height=899402),
+        _admit_commit(dev, c3, ssh_ed25519_key, backend, block_height=899403),
+    ]
+
+    repo = Repo.open(dev)
+    cfg = Config.from_repo(repo)
+    bare_repo = Repo(toplevel=bare_git_repo, common_dir=bare_git_repo)
+
+    # 1. Bulk publish of 4 new proofs across 3 snapshots.
+    res1 = publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
+    assert not res1.nothing_to_publish
+    assert len(res1.published_paths) == 4
+
+    entries1 = {e.path.decode(): e for e in bare_repo.ls_tree_recursive(res1.commit_oid)}
+    expected_docs = {
+        ".gitattributes": b"* -text\n",
+        "README.md": PUBLISH_README_MD.encode("utf-8"),
+        "VERIFY.md": VERIFY_MD.encode("utf-8"),
+    }
+    doc_blobs = bare_repo.read_blobs_batch([entries1[name].oid for name in expected_docs])
+    for name, expected_bytes in expected_docs.items():
+        assert entries1[name].mode == "100644"
+        assert doc_blobs[entries1[name].oid] == expected_bytes
+
+    proof_files = ("author.pub", "digest.merkle-v1", "signed.ots", "work.sig")
+    initial_tree_oids: dict[tuple[str, str], str] = {}
+    for h_hex, pid in initial_proofs:
+        prefix = f"proofs/merkle-v1/{h_hex}/{pid}"
+        tree_oid = bare_repo.resolve_ref(f"{res1.commit_oid}:{prefix}")
+        assert tree_oid is not None
+        initial_tree_oids[(h_hex, pid)] = tree_oid
+        for fname in proof_files:
+            assert entries1[f"{prefix}/{fname}"].mode == "100644"
+
+    audit1 = audit_public_branch(repo, cfg, strict_ots=True, ots_backend=backend)
+    assert audit1.snapshot_count == 3
+    assert audit1.proof_count == 4
+
+    # 2. Repeat publish is an idempotent no-op.
+    res_noop = publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
+    assert res_noop.nothing_to_publish is True
+    assert res_noop.commit_oid == res1.commit_oid
+    assert res_noop.published_paths == ()
+
+    # 3. Incremental publish reuses existing proof trees and adds only the new proof.
+    c4 = _commit_file(dev, "doc.md", b"v4\n", "v4")
+    h4, pid4 = _admit_commit(dev, c4, ssh_ed25519_key, backend, block_height=899404)
+    res2 = publish_proofs(repo, cfg, publish_all=True, ots_backend=backend)
+    assert not res2.nothing_to_publish
+    assert res2.published_paths == (f"proofs/merkle-v1/{h4}/{pid4}/",)
+
+    entries2 = {e.path.decode(): e for e in bare_repo.ls_tree_recursive(res2.commit_oid)}
+    for (h_hex, pid), prev_tree_oid in initial_tree_oids.items():
+        prefix = f"proofs/merkle-v1/{h_hex}/{pid}"
+        assert bare_repo.resolve_ref(f"{res2.commit_oid}:{prefix}") == prev_tree_oid
+    for fname in proof_files:
+        assert entries2[f"proofs/merkle-v1/{h4}/{pid4}/{fname}"].mode == "100644"
+
+    audit2 = audit_public_branch(repo, cfg, strict_ots=True, ots_backend=backend)
+    assert audit2.snapshot_count == 4
+    assert audit2.proof_count == 5
+
+
