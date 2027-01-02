@@ -36,13 +36,13 @@ jobs:
         run: ruff check src tests
 
   test:
-    name: Offline Test Suite (Py ${{ matrix.python-version }}, git/ssh/age/ots)
+    name: Offline Test Suite (Py ${{ matrix.python-version }}, Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
       - name: Checkout repository
@@ -62,8 +62,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git openssh-client age
 
-      - name: Install Fossils, pytest, pytest-xdist, and opentimestamps-client
-        run: pip install -e ".[dev]" pytest-xdist opentimestamps-client
+      - name: Install Fossils, pytest, and pytest-xdist
+        run: pip install -e ".[dev]" pytest-xdist
+
+      - name: Install opentimestamps-client (Py 3.11–3.13 interop)
+        if: matrix.python-version == '3.11' || matrix.python-version == '3.12' || matrix.python-version == '3.13'
+        run: pip install opentimestamps-client
 
       - name: Run unit, guardrail, and integration tests (offline)
         run: pytest -n auto -v

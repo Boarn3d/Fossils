@@ -12,6 +12,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -59,7 +60,15 @@ def rmtree_force(path: Path, *, ignore_errors: bool = False) -> None:
     if not path.exists() and not path.is_symlink():
         return
     try:
-        shutil.rmtree(path, onexc=_remove_readonly)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_remove_readonly)
+        else:
+            shutil.rmtree(
+                path,
+                onerror=lambda func, target, exc_info: _remove_readonly(
+                    func, target, exc_info[1]
+                ),
+            )
     except OSError:
         if not ignore_errors:
             raise

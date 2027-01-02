@@ -1,7 +1,7 @@
 # Fossils
 
 [![CI](https://github.com/Boarn3d/Fossils/actions/workflows/ci.yml/badge.svg)](https://github.com/Boarn3d/Fossils/actions/workflows/ci.yml)
-![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![无需第三方 Python 依赖](https://img.shields.io/badge/Python%20runtime%20deps-0-brightgreen)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
@@ -60,7 +60,7 @@ irm https://raw.githubusercontent.com/Boarn3d/Fossils/main/install/install.ps1 |
 
 ```sh
 uv tool install --python 3.12 --managed-python fossils
-# 如果本机已有 Python 3.12+，也可以：
+# 如果本机已有 Python 3.11+，也可以：
 pipx install fossils
 ```
 

@@ -9,7 +9,7 @@ description = "A Git-native tool that timestamps private work on Bitcoin, syncs 
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = []
 keywords = [
     "git",
@@ -31,8 +31,11 @@ classifiers = [
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Security :: Cryptography",
     "Topic :: Software Development :: Version Control :: Git",
     "Topic :: System :: Archiving :: Backup",
@@ -61,7 +64,7 @@ markers = [
 ]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py311"
 
 [tool.ruff.lint]
 # Only catch real bugs and dead code (Pyflakes + Bugbear), never force stylistic contortions.

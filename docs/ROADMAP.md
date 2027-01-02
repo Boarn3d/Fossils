@@ -5,7 +5,7 @@ This document outlines the completed milestones and remaining engineering priori
 ## Current Baseline (`v0.9.3`)
 
 - Complete core workflow: Git-native Bitcoin timestamping (`stamp`, `merkle-v1` / `fossils-v2` with built-in pure-Python OTS v1 client + `BitcoinVerifier` RPC/quorum backends), `age`-encrypted multi-device sync (`epush` / `epull`), append-only G-Set proof records (`refs/fossils/records`), zero-leakage proof publishing (`publish` with `.gitattributes` LF protection), full & selective standalone evidence export/verification (`export` / `verify`), offline bidirectional lookup (`search`), interactive setup (`init`), structured `--json` output across non-interactive commands, inline TTY verification progress, and disaster-recovery drills (`fsck`).
-- Zero third-party Python runtime dependencies, PyPI Trusted Publishing releases + cross-platform `uv` installer scripts, native Linux / macOS (CI-verified) / Windows support (verified on Linux Python 3.12/3.13, `macos-latest`, and sharded `windows-latest` CI), executable state-transition sync test matrix ([docs/dev/SYNC_MATRIX.md](./dev/SYNC_MATRIX.md)), hardened crash/fault/host-Git/adversarial-input resilience, dual-verifier conformance tests (`fossils verify` vs. standalone `VERIFY.md`), frozen cross-version golden vectors, automated GitHub release-proof attachment, an interactive static `Try it` verification demo, entry-level [README.zh-CN.md](../README.zh-CN.md), and practical troubleshooting docs ([docs/FAQ.md](./FAQ.md)).
+- Zero third-party Python runtime dependencies, PyPI Trusted Publishing releases + cross-platform `uv` installer scripts, native Linux / macOS (CI-verified) / Windows support (verified on Linux Python 3.11–3.15, `macos-latest`, and sharded `windows-latest` CI), executable state-transition sync test matrix ([docs/dev/SYNC_MATRIX.md](./dev/SYNC_MATRIX.md)), hardened crash/fault/host-Git/adversarial-input resilience, dual-verifier conformance tests (`fossils verify` vs. standalone `VERIFY.md`), frozen cross-version golden vectors, automated GitHub release-proof attachment, an interactive static `Try it` verification demo, entry-level [README.zh-CN.md](../README.zh-CN.md), and practical troubleshooting docs ([docs/FAQ.md](./FAQ.md)).
 
 ## Scope Freeze & Anti-Bloat Principle
 
@@ -35,7 +35,7 @@ Fossils' core functional scope is **feature-complete**. Every additional subsyst
 
 - Portable repo locking (`fcntl` / `msvcrt` with fail-closed `EACCES` handling), stdlib capability detection (zero `sys.platform` branches in `src/fossils/`), read-only `.git/objects/*` temp cleanup (`onexc`), `os.O_BINARY` file hashing, Windows drive-letter/`file://` URL normalization, `export` directory replacement, and safe non-UTF-8 (GBK/cp1252) stdio handling.
 - Cross-platform line-ending defense-in-depth: public `proofs` branches ship root `.gitattributes` (`* -text`), `fsck --publish` audits its content, both verifiers emit explicit CRLF diagnostics, and `docs/FAQ.md` documents Windows/CRLF pitfalls.
-- Sharded `windows-latest` CI coverage alongside Linux Python 3.12/3.13, Ruff lint, and wheel build checks.
+- Sharded `windows-latest` CI coverage alongside Linux Python 3.11–3.15, Ruff lint, and wheel build checks.
 
 ### 4. Distribution, Platform Closure & Onboarding *(Completed)*
 
