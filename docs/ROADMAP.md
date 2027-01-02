@@ -2,7 +2,7 @@
 
 This document outlines the completed milestones and remaining engineering priorities. It focuses on **what we are working on next and what we deliberately choose NOT to expand**, rather than speculative release dates.
 
-## Current Baseline (`v0.9.6`)
+## Current Baseline (`v0.9.7`)
 
 - Complete core workflow: Git-native Bitcoin timestamping (`stamp`, `merkle-v1` / `fossils-v2` with built-in pure-Python OTS v1 client + `BitcoinVerifier` RPC/quorum backends), `age`-encrypted multi-device sync (`epush` / `epull`), append-only G-Set proof records (`refs/fossils/records`), zero-leakage proof publishing (`publish` with `.gitattributes` LF protection), full & selective standalone evidence export/verification (`export` / `verify`), offline bidirectional lookup (`search`), interactive setup (`init`), structured `--json` output across non-interactive commands, inline TTY verification progress, and disaster-recovery drills (`fsck`).
 - Zero third-party Python runtime dependencies, PyPI Trusted Publishing releases + cross-platform `uv` installer scripts, native Linux / macOS (CI-verified) / Windows support (verified on Linux Python 3.11–3.15, `macos-latest`, and sharded `windows-latest` CI), executable state-transition sync test matrix ([docs/dev/SYNC_MATRIX.md](./dev/SYNC_MATRIX.md)), hardened crash/fault/host-Git/adversarial-input resilience, dual-verifier conformance tests (`fossils verify` vs. standalone `VERIFY.md`), frozen cross-version golden vectors, automated GitHub release-proof attachment, an interactive static `Try it` verification demo, entry-level [README.zh-CN.md](../README.zh-CN.md), and practical troubleshooting docs ([docs/FAQ.md](./FAQ.md)).
