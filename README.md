@@ -10,6 +10,14 @@ English | [简体中文](./README.zh-CN.md)
 <br>
 
 <p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/icon-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/icon-light.svg" />
+    <img alt="Fossils" src="./docs/assets/icon-light.svg" width="180" />
+  </picture>
+</p>
+
+<p align="center">
   <em>"Poetry is as useful as a machine."</em><br>
   <sub>— Frank O'Hara, 1950</sub>
 </p>
