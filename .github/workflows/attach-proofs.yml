@@ -57,7 +57,7 @@ jobs:
           sudo apt-get install -y git openssh-client
           pip install --no-deps ./work
 
-      - name: Align, strictly verify, and attach proofs to GitHub Releases
+      - name: Align, verify, export, and attach evidence to GitHub Releases
         if: steps.checkout_proofs.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -75,8 +75,6 @@ jobs:
           import tempfile
           from pathlib import Path
 
-          from fossils.git import Repo
-
           DEFAULT_SIGNER = "SHA256:h/U2n91AoXT3fCRRTJm/X+9mC7NyOjgUjepR6BMifx8"
           TAG_RE = re.compile(r"\Av\d+\.\d+\.\d+(?:[.-]?[0-9A-Za-z.]+)?\Z")
           SECTION_MARKER = "### Timestamp Proof (Fossils)"
@@ -87,6 +85,41 @@ jobs:
           work_dir = Path("work").resolve()
           proofs_root = Path("public-proofs").resolve()
           csv_path = Path("alignment.csv").resolve()
+
+          def download_source_tarball(repo: str, tag: str, dest: Path) -> None:
+              with dest.open("wb") as out:
+                  subprocess.run(
+                      ["gh", "api", f"repos/{repo}/tarball/{tag}"],
+                      stdout=out,
+                      check=True,
+                  )
+
+          def extract_single_root(archive_path: Path, dest_dir: Path) -> Path:
+              dest_dir.mkdir(parents=True, exist_ok=True)
+              with tarfile.open(archive_path, "r:gz") as tf:
+                  tf.extractall(dest_dir, filter="data")
+              roots = list(dest_dir.iterdir())
+              if len(roots) != 1 or not roots[0].is_dir() or roots[0].is_symlink():
+                  sys.exit(
+                      f"error: expected a single top-level directory in {archive_path.name}, "
+                      f"got {[p.name for p in roots]!r}"
+                  )
+              return roots[0]
+
+          def pack_evidence_tarball(bundle_dir: Path, tarball_path: Path) -> None:
+              def _normalize(ti: tarfile.TarInfo) -> tarfile.TarInfo:
+                  ti.uid = 0
+                  ti.gid = 0
+                  ti.uname = ""
+                  ti.gname = ""
+                  ti.mode = 0o755 if ti.isdir() else (0o755 if (ti.mode & 0o111) else 0o644)
+                  return ti
+
+              with tarfile.open(tarball_path, "w:gz") as tf:
+                  tf.add(bundle_dir, arcname=bundle_dir.name, recursive=False, filter=_normalize)
+                  for path in sorted(bundle_dir.rglob("*")):
+                      rel = path.relative_to(bundle_dir.parent).as_posix()
+                      tf.add(path, arcname=rel, recursive=False, filter=_normalize)
 
           # 1. Offline batch reverse-match all proofs on `proofs` branch against tagged commits.
           subprocess.run(
@@ -118,12 +151,13 @@ jobs:
               print(f"No release-tag proofs found for signer {signer_fp}.")
               sys.exit(0)
 
-          work_repo = Repo.open(work_dir)
           attached_any = False
 
           for tag in sorted(best_by_tag):
               block_height, proof_id, row = best_by_tag[tag]
-              asset_name = f"fossils-proof-{tag}.tar.gz"
+              stem = f"fossils-evidence-{tag}"
+              asset_name = f"{stem}.tar.gz"
+              legacy_asset_name = f"fossils-proof-{tag}.tar.gz"
 
               rel_proc = subprocess.run(
                   ["gh", "release", "view", tag, "--repo", gh_repo, "--json", "assets,body"],
@@ -139,10 +173,11 @@ jobs:
               existing_assets = {a["name"] for a in rel_data.get("assets", [])}
               existing_body = rel_data.get("body") or ""
               has_asset = asset_name in existing_assets
+              has_legacy = legacy_asset_name in existing_assets
               has_notes = SECTION_MARKER in existing_body
 
-              if has_asset and has_notes:
-                  print(f"{tag}: proof asset and release notes already up to date.")
+              if has_legacy or (has_asset and has_notes):
+                  print(f"{tag}: evidence/proof asset and release notes already up to date.")
                   continue
 
               proof_rel = row["proof_source"]
@@ -152,36 +187,47 @@ jobs:
 
               with tempfile.TemporaryDirectory(prefix=f"fossils-attach-{tag}-") as tmp:
                   tmp_path = Path(tmp)
-                  extracted_work = tmp_path / "work"
-                  extracted_work.mkdir()
 
-                  entries = work_repo.ls_tree_recursive(tag)
-                  work_repo.extract_blobs_batch(
-                      [(entry.oid, extracted_work / entry.path.decode("utf-8")) for entry in entries]
-                  )
+                  # Download and extract GitHub's auto-generated Source code (tar.gz) for this tag.
+                  source_tarball = tmp_path / f"source-{tag}.tar.gz"
+                  print(f"{tag}: downloading GitHub Source code (tar.gz)...")
+                  download_source_tarball(gh_repo, tag, source_tarball)
+                  source_tree = extract_single_root(source_tarball, tmp_path / "github-source")
 
-                  # Strictly verify proof signature, required release signer, Bitcoin block, and tree bytes.
-                  print(f"{tag}: verifying {proof_rel} against tagged source tree...")
+                  # Strictly verify proof signature, required signer, Bitcoin block, and GitHub Source code tree.
+                  print(f"{tag}: verifying {proof_rel} against GitHub Source code (tar.gz)...")
                   subprocess.run(
                       [
                           "fossils",
                           "verify",
                           str(proof_dir),
-                          str(extracted_work),
+                          str(source_tree),
                           "--require-signer",
                           signer_fp,
                       ],
+                      cwd=tmp_path,
                       check=True,
                   )
 
                   if not has_asset:
+                      bundle_dir = tmp_path / stem
+                      print(f"{tag}: exporting self-contained evidence bundle via `fossils export`...")
+                      subprocess.run(
+                          [
+                              "fossils",
+                              "export",
+                              "--work",
+                              str(source_tree),
+                              "--proof",
+                              str(proof_dir),
+                              str(bundle_dir),
+                          ],
+                          cwd=tmp_path,
+                          check=True,
+                      )
+
                       tarball = tmp_path / asset_name
-                      with tarfile.open(tarball, "w:gz") as tf:
-                          for fname in PROOF_FILES:
-                              tf.add(proof_dir / fname, arcname=f"proof/{fname}")
-                          verify_md = proofs_root / "VERIFY.md"
-                          if verify_md.is_file():
-                              tf.add(verify_md, arcname="VERIFY.md")
+                      pack_evidence_tarball(bundle_dir, tarball)
 
                       subprocess.run(
                           ["gh", "release", "upload", tag, str(tarball), "--repo", gh_repo],
@@ -189,7 +235,64 @@ jobs:
                       )
                       print(f"{tag}: uploaded {asset_name}.")
 
+                  # Post-upload end-to-end check: download the attached asset as a user would and verify it.
+                  downloaded_dir = tmp_path / "downloaded"
+                  downloaded_dir.mkdir()
+                  subprocess.run(
+                      [
+                          "gh",
+                          "release",
+                          "download",
+                          tag,
+                          "--repo",
+                          gh_repo,
+                          "--pattern",
+                          asset_name,
+                          "--dir",
+                          str(downloaded_dir),
+                      ],
+                      check=True,
+                  )
+                  unpacked_root = extract_single_root(
+                      downloaded_dir / asset_name,
+                      tmp_path / "unpacked",
+                  )
+                  if unpacked_root.name != stem:
+                      sys.exit(
+                          f"error: expected top-level directory {stem!r} in {asset_name}, "
+                          f"got {unpacked_root.name!r}"
+                      )
+                  if not (unpacked_root / "VERIFY.md").is_file():
+                      sys.exit(f"error: missing VERIFY.md in {asset_name}")
+
+                  unpacked_proof = unpacked_root / "proof"
+                  if not unpacked_proof.is_dir() or unpacked_proof.is_symlink():
+                      sys.exit(f"error: missing proof/ directory in {asset_name}")
+                  unpacked_proof_files = sorted(p.name for p in unpacked_proof.iterdir())
+                  if unpacked_proof_files != sorted(PROOF_FILES):
+                      sys.exit(
+                          f"error: unexpected proof files in {asset_name}: {unpacked_proof_files!r}"
+                      )
+                  for fname in PROOF_FILES:
+                      if (unpacked_proof / fname).read_bytes() != (proof_dir / fname).read_bytes():
+                          sys.exit(f"error: downloaded proof/{fname} differs from verified proof")
+
+                  print(f"{tag}: post-upload verifying downloaded {asset_name}...")
+                  subprocess.run(
+                      [
+                          "fossils",
+                          "verify",
+                          str(unpacked_proof),
+                          str(unpacked_root / "work"),
+                          "--require-signer",
+                          signer_fp,
+                      ],
+                      cwd=tmp_path,
+                      check=True,
+                  )
+
                   if not has_notes:
+                      version = tag.removeprefix("v")
                       m_hex = row["digest_hex"]
                       m_wire = row["digest_merkle_v1"]
                       proof_url = (
@@ -197,16 +300,19 @@ jobs:
                       )
                       section = (
                           f"\n\n---\n\n{SECTION_MARKER}\n\n"
-                          f"- **Archive**: `{asset_name}` (contains `proof/` + standalone `VERIFY.md`)\n"
+                          f"- **Evidence archive**: `{asset_name}` (self-contained `work/`, `proof/`, and standalone `VERIFY.md`)\n"
                           f"- **Digest (`merkle-v1`)**: `{m_hex}` (`{m_wire}`)\n"
                           f"- **Signer fingerprint**: `{signer_fp}`\n"
                           f"- **Bitcoin block**: `{block_height}`\n"
                           f"- **Proof branch**: [`proofs`]({proof_url})\n\n"
-                          f"Verify locally against the tagged source tree:\n"
+                          f"Verify the self-contained evidence archive locally:\n"
                           f"```sh\n"
                           f"tar -xzf {asset_name}\n"
-                          f"fossils verify ./proof /path/to/source --require-signer {signer_fp}\n"
-                          f"```\n"
+                          f"cd {stem}\n"
+                          f"fossils verify ./proof ./work --require-signer {signer_fp}\n"
+                          f"```\n\n"
+                          f"You can also verify `./proof` directly against GitHub's `Source code (tar.gz)` for `{tag}` "
+                          f"(the full tagged repository tree, not the PyPI sdist `fossils-{version}.tar.gz`).\n"
                       )
                       notes_file = tmp_path / "notes.md"
                       notes_file.write_text(existing_body.rstrip() + section, encoding="utf-8")
@@ -223,7 +329,7 @@ jobs:
                           ],
                           check=True,
                       )
-                      print(f"{tag}: appended proof details and signer fingerprint to Release notes.")
+                      print(f"{tag}: appended evidence details and signer fingerprint to Release notes.")
 
                   attached_any = True
 
