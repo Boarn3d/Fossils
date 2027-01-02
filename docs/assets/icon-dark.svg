@@ -1,8 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="144" height="84" viewBox="0 0 48 28" fill="none" stroke="#e6edf3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Fossils">
   <rect x="2" y="2" width="44" height="24" rx="2.5"/>
-  <circle cx="6" cy="6" r="1" fill="#e6edf3" stroke="none"/>
-  <circle cx="42" cy="6" r="1" fill="#e6edf3" stroke="none"/>
-  <circle cx="6" cy="22" r="1" fill="#e6edf3" stroke="none"/>
-  <circle cx="42" cy="22" r="1" fill="#e6edf3" stroke="none"/>
+  <path d="M4.7 5.1h2M4.7 6.9h2M41.3 5.1h2M41.3 6.9h2M4.7 21.1h2M4.7 22.9h2M41.3 21.1h2M41.3 22.9h2" stroke-width="0.95"/>
   <path d="M9 19.5V12a30 30 0 0 1 30 0v7.5h-3a5 5.25 0 0 0-10 0h-4a5 5.25 0 0 0-10 0Z"/>
 </svg>
