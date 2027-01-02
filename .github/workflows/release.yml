@@ -87,14 +87,125 @@ jobs:
       - name: Install build
         run: pip install build
 
+      - name: Rewrite relative README links for PyPI
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, posixpath, re, sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG_NAME"]
+          root = pathlib.Path(".").resolve()
+          readme = pathlib.Path("README.md")
+          rewritten = 0
+
+          def rewrite_url(url: str, *, raw: bool) -> str:
+              global rewritten
+              if url.startswith(("http://", "https://", "#", "mailto:", "data:")):
+                  return url
+              parts = re.split(r"([?#].*)", url, maxsplit=1)
+              path_part = parts[0]
+              suffix = parts[1] if len(parts) > 1 else ""
+              norm = posixpath.normpath(path_part)
+              if norm in ("", ".", "..") or norm.startswith(("/", "../")):
+                  sys.exit(f"error: invalid relative README target: {url!r}")
+              target = root / norm
+              if not target.exists():
+                  sys.exit(f"error: README relative target not found: {url!r}")
+              rewritten += 1
+              if raw:
+                  return f"https://raw.githubusercontent.com/{repo}/{tag}/{norm}{suffix}"
+              kind = "tree" if target.is_dir() else "blob"
+              return f"https://github.com/{repo}/{kind}/{tag}/{norm}{suffix}"
+
+          def rewrite_srcset(value: str) -> str:
+              items = []
+              for entry in value.split(","):
+                  stripped = entry.strip()
+                  if not stripped:
+                      continue
+                  tokens = stripped.split(None, 1)
+                  tokens[0] = rewrite_url(tokens[0], raw=True)
+                  items.append(" ".join(tokens))
+              return ", ".join(items)
+
+          lines = readme.read_text(encoding="utf-8").splitlines(keepends=True)
+          out = []
+          fence = None
+          for line in lines:
+              stripped = line.lstrip()
+              if fence is None:
+                  m = re.match(r"(`{3,}|~{3,})", stripped)
+                  if m:
+                      fence = m.group(1)
+                      out.append(line)
+                      continue
+              else:
+                  token = stripped.strip()
+                  if token.startswith(fence) and set(token) == {fence[0]}:
+                      fence = None
+                  out.append(line)
+                  continue
+
+              line = re.sub(
+                  r"(!\[[^\]]*\]\()([^)\s]+)([^)]*\))",
+                  lambda m: f"{m.group(1)}{rewrite_url(m.group(2), raw=True)}{m.group(3)}",
+                  line,
+              )
+              line = re.sub(
+                  r"(\]\()([^)\s]+)([^)]*\))",
+                  lambda m: f"{m.group(1)}{rewrite_url(m.group(2), raw=False)}{m.group(3)}",
+                  line,
+              )
+              line = re.sub(
+                  r"""\bsrc=(["'])([^"']+)\1""",
+                  lambda m: f"src={m.group(1)}{rewrite_url(m.group(2), raw=True)}{m.group(1)}",
+                  line,
+              )
+              line = re.sub(
+                  r"""\bsrcset=(["'])([^"']+)\1""",
+                  lambda m: f"srcset={m.group(1)}{rewrite_srcset(m.group(2))}{m.group(1)}",
+                  line,
+              )
+              line = re.sub(
+                  r"""\bhref=(["'])([^"']+)\1""",
+                  lambda m: f"href={m.group(1)}{rewrite_url(m.group(2), raw=False)}{m.group(1)}",
+                  line,
+              )
+              out.append(line)
+
+          result = "".join(out)
+          readme.write_text(result, encoding="utf-8")
+          print(f"Rewrote {rewritten} relative README URL(s) for {repo}@{tag}")
+          PY
+
       - name: Build sdist and wheel
         run: python -m build
 
       - name: Smoke-check built wheel in clean virtualenv
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
         run: |
           python -m venv /tmp/fossils-release-test
           /tmp/fossils-release-test/bin/pip install --no-deps dist/*.whl
           /tmp/fossils-release-test/bin/fossils --version
+          /tmp/fossils-release-test/bin/python - <<'PY'
+          import importlib.metadata, os, re, sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG_NAME"]
+          desc = importlib.metadata.metadata("fossils").get_payload()
+          expected_img = f"https://raw.githubusercontent.com/{repo}/{tag}/docs/assets/architecture-light.svg"
+          if expected_img not in desc:
+              sys.exit(f"error: built wheel metadata missing rewritten image URL: {expected_img}")
+          leftover = re.findall(r"""(?:\]\(|\b(?:src|srcset|href)=["'])\.\.?/""", desc)
+          if leftover:
+              sys.exit(f"error: built wheel metadata still has relative README URLs: {leftover}")
+          print("Verified wheel metadata README URLs are absolute")
+          PY
 
       - name: Generate SHA256SUMS
         run: |
