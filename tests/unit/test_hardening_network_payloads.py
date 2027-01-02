@@ -174,11 +174,12 @@ def test_n01_n03_n04_n06_real_tcp_blackhole_rst_oversize_and_deep_json(
         server.shutdown()
         server.server_close()
 
-    # BlockCypher deep JSON must also become VerificationError (and not crash a healthy 3-of-4 quorum!)
+    # BlockCypher deep JSON must also become VerificationError (and not crash a healthy 3-of-4 quorum!).
+    # Python <=3.13 raises RecursionError ("invalid JSON"); Python 3.14+ parses iteratively and fails type check.
     import fossils.ots.verifier as verifier_mod
 
     monkeypatch.setattr(verifier_mod, "http_request", lambda *_a, **_kw: deep_json)
-    with pytest.raises(VerificationError, match="invalid JSON"):
+    with pytest.raises(VerificationError, match="invalid JSON|unexpected JSON payload"):
         _fetch_blockcypher_header(800000, 2.0)
 
     good_hdr = BlockHeader(800000, "a" * 64, b"\x11" * 32, 1700000000, "ok")
