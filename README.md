@@ -74,9 +74,9 @@ fossils init
 
 ### 1. Commit and stamp
 
-- **Commit as usual** with git commit, then run fossils stamp. It signs the full snapshot at HEAD, sends only a salted hash to OpenTimestamps, and saves a local receipt.
+- **Commit as usual** with `git commit`, then run `fossils stamp`. It signs the full snapshot at `HEAD`, sends only a salted hash to OpenTimestamps, and saves a local receipt.
 - **Keep working.** Further edits and commits leave the pending request unchanged. Bitcoin confirmation typically takes 10 minutes to 2 hours.
-- If you use encrypted sync, fossils epush backs up committed work and confirmed proofs. **Pending receipts remain local to the repository where you stamped the snapshot.**
+- If you use encrypted sync, `fossils epush` backs up committed work and confirmed proofs. **Pending receipts remain local to the repository where you stamped the snapshot.**
 
 ### 2. Confirm your proof
 

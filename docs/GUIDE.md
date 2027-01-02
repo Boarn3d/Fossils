@@ -59,7 +59,8 @@ Configuration is repository-local, stored inside `.git/fossils/config.toml`, and
 Create or inspect it with:
 
 ```sh
-fossils config init   # writes an annotated template
+fossils init          # interactive setup (creates or updates config.toml)
+fossils config init   # writes a blank annotated template (non-interactive)
 fossils config path   # prints the path to .git/fossils/config.toml
 fossils config        # prints effective settings (including defaults)
 ```
@@ -445,6 +446,7 @@ For the full per-command `--json` field reference and `search --csv` column cont
 | Command | Description |
 | --- | --- |
 | `fossils --version` | Print Fossils version |
+| `fossils init` | Interactively create or update `.git/fossils/config.toml` (generates or reuses keys and optionally configures sync/publish; interactive-only, does not accept `--json`) |
 | `fossils status [--json]` | Read-only offline check of tools, trust configuration, formal/pending proofs, and sync state |
 | `fossils config [init \| path] [--json]` | Inspect effective settings, initialize a blank template, or print the path of `.git/fossils/config.toml` |
 | `fossils stamp [<commit>]` / `fossils stamp --update [--strict]` | Create a new timestamp request (default `HEAD`) without contacting calendars for unrelated pending items; use `--update` to upgrade and admit existing pending OTS receipts. `--update --strict` exits `0` when all pending items are admitted (or queue is empty), `5` when waiting for Bitcoin confirmation without errors, `1` on network/I/O errors, and `3` on corrupt receipts or verification/trust failures (`3` takes precedence over `1` and `5`) |

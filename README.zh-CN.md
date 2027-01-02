@@ -32,7 +32,7 @@ Fossils 对已 Commit 的内容进行签名，再通过 [OpenTimestamps](https:/
 
 ## 快速开始
 
-假设你刚在 `paper/derivation.tex` 里写完一段推导，想在继续修改论文之前为这一版存证。以后，合作者可以单独核对这份推导是否在这个这个时间点已经存在，而你无需提供整本笔记。
+假设你刚在 `paper/derivation.tex` 里写完一段推导，想在继续修改论文之前为这一版存证。以后，合作者可以单独核对这份推导是否在这个时间点已经存在，而你无需提供整本笔记。
 
 ### 安装与初始化
 
@@ -123,7 +123,7 @@ fossils verify ../evidence/proof ../evidence/work
 
 Fossils 根据文件路径和内容构建 Merkle 树，用 Ed25519 对根摘要（前缀为 `merkle-v1:`）签名。随后，将摘要与签名拼接并计算哈希，仅将加盐后的哈希值提交给 OpenTimestamps 申请时间戳。只要快照中所有文件的路径和内容相同，算出的 Merkle 根就相同。提交的元数据和祖先关系都不影响结果。
 
-Fossils 在 refs/fossils/records 中维护一条独立于工作分支的存证历史。每当一份证明得到时间戳确认，Fossils 就会将它和对应的快照追加到这条历史中，并保留所有的旧记录。快照直接复用 Git 已有的 blob 对象，无需重复存储文件内容。即使日后通过 rebase 改写了工作分支的历史，你依然可以找回当初存证的快照。
+Fossils 在 `refs/fossils/records` 中维护一条独立于工作分支的存证历史。每当一份证明得到时间戳确认，Fossils 就会将它和对应的快照追加到这条历史中，并保留所有的旧记录。快照直接复用 Git 已有的 blob 对象，无需重复存储文件内容。即使日后通过 rebase 改写了工作分支的历史，你依然可以找回当初存证的快照。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/architecture-dark.svg" />

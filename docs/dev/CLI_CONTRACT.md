@@ -79,7 +79,7 @@ When `--json` is active:
 | `config_path` | `str \| null` | `.git/fossils/config.toml` path |
 | `config_exists` | `bool` | Whether config file exists |
 | `work_branch` | `str \| null` | Configured `[sync].work_branch` |
-| `tools` | `list[ToolStatus]` | `git`, `ssh-keygen`, `age` (and `ots` when `[ots].backend = "cli"`) |
+| `tools` | `list[ToolStatus]` | `git`, `ssh-keygen`, `age`, and `ots` (built-in native by default, or external `[tools].ots_bin` when `[ots].backend = "cli"`) |
 | `signing_key_exists` | `bool` | Whether `[keys].signing_key` file exists |
 | `signing_key_fingerprint` | `str \| null` | `SHA256:...` fingerprint of `[keys].signing_key` |
 | `effective_trusted_fingerprints` | `list[str]` | Deduplicated trusted `SHA256:...` fingerprints |
